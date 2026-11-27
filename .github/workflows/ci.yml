@@ -12,31 +12,85 @@ concurrency:
 permissions:
   contents: read
 
+# Every action is pinned to a commit SHA (zizmor: unpinned-uses); Dependabot keeps the pins current.
+# Checkouts use persist-credentials: false so the token never lands on disk (zizmor: artipacked).
+
 jobs:
   security:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      # Registry ruleset, no Semgrep account needed. Only ERROR-severity findings fail the job.
+      - name: Semgrep
+        run: >-
+          uvx semgrep==1.186.0 scan --config p/default --metrics=off
+          --severity ERROR --error backend/app frontend/src .github
+
+  workflows-audit:
+    name: Workflow audit (zizmor)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@bd12b495c90993a4301c73398142281a61499af3 # v0.9.0
+        with:
+          version: 1.30.1
+          advanced-security: false
+
+  dependency-audit:
+    name: Dependency audit (pip-audit + npm audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+          python-version: "3.11"
+      - name: pip-audit (backend)
+        run: uvx pip-audit==2.9.0 -r backend/requirements.txt --progress-spinner off
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # Production dependencies only; dev tooling (Vite, esbuild) is tracked separately.
+      - name: npm audit (frontend, production)
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
 
   backend-ci:
     name: Backend (ruff + pytest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: backend/requirements.txt
           python-version: "3.11"
       # uv-managed interpreters are marked externally managed, so install into a venv
-      # and put it first on PATH for the following steps. Recent setup-uv releases already
-      # create and activate .venv, so reuse it when present.
+      # and put it first on PATH for the following steps.
       - name: Install dependencies
         run: |
           uv venv --allow-existing .venv
@@ -53,14 +107,60 @@ jobs:
           PYTHONPATH: .
         run: python -m pytest -q
 
+  api-contract:
+    name: API contract (Schemathesis)
+    needs: [backend-ci]
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: sqlite+aiosqlite:///./ci-schemathesis.db
+      SECRET_KEY: ci-only-schemathesis-key-not-a-secret-0123456789
+      ENVIRONMENT: test
+      PYTHONPATH: .
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/requirements.txt
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          uv venv --allow-existing .venv
+          uv pip install --python .venv -r requirements.txt
+      - name: Start API
+        run: |
+          .venv/bin/python -m uvicorn app.main:app --port 8000 > uvicorn.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf -o /dev/null http://127.0.0.1:8000/api/v1/openapi.json && exit 0
+            sleep 1
+          done
+          cat uvicorn.log
+          exit 1
+      # Market endpoints call external price providers, so they are excluded to keep CI deterministic.
+      - name: Schemathesis
+        run: >-
+          uvx schemathesis@4.34.0 run http://127.0.0.1:8000/api/v1/openapi.json
+          --checks not_a_server_error --exclude-path-regex '^/api/v1/market/'
+          --max-examples 25
+      - name: API log
+        if: failure()
+        run: cat uvicorn.log
+
   frontend-ci:
     name: Frontend (biome + build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
           cache: npm
           cache-dependency-path: |
             package-lock.json
@@ -78,27 +178,29 @@ jobs:
         run: npm run build
 
   e2e-playwright:
-    name: E2E (Playwright)
+    name: E2E + accessibility (Playwright + axe)
     needs: [frontend-ci]
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
-      - name: Run E2E tests
+      - name: Run E2E and axe tests
         run: npm run test:e2e
       - name: Upload Playwright report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-report
           path: frontend/playwright-report/
