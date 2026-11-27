@@ -1,0 +1,6 @@
+# Store and check out text files with LF, matching biome and the mixed-line-ending hook.
+* text=auto eol=lf
+
+# cmd.exe can misparse labels and goto in LF batch files.
+*.bat text eol=crlf
+*.cmd text eol=crlf
