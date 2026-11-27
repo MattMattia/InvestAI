@@ -282,7 +282,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
             <button
               type="submit"
               disabled={saving}
-              className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white flex items-center gap-2 shadow-lg shadow-sky-600/30 transition disabled:opacity-50"
+              className="px-4 py-2 rounded-lg bg-sky-700 hover:bg-sky-800 text-xs font-semibold text-white flex items-center gap-2 shadow-lg shadow-sky-600/30 transition disabled:opacity-50"
             >
               {saving ? (
                 <>

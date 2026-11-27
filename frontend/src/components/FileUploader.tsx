@@ -157,7 +157,7 @@ export const FileUploader: React.FC<FileUploaderProps> = ({
               type="button"
               onClick={handleUpload}
               disabled={uploading || !portfolioId}
-              className="bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold px-4 py-2 rounded-lg transition flex items-center space-x-1"
+              className="bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white text-xs font-semibold px-4 py-2 rounded-lg transition flex items-center space-x-1"
             >
               {uploading ? "Procesando..." : "Subir e Ingerir"}
             </button>

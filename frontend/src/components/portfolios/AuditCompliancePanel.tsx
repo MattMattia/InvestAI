@@ -111,7 +111,7 @@ export const AuditCompliancePanel: React.FC<AuditCompliancePanelProps> = ({ port
                 type="button"
                 onClick={() => auditMutation.mutate()}
                 disabled={auditMutation.isPending}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shadow-md shadow-sky-600/30 transition-all active:scale-95 disabled:opacity-50"
+                className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium shadow-md shadow-sky-600/30 transition-all active:scale-95 disabled:opacity-50"
               >
                 {auditMutation.isPending ? (
                   <>

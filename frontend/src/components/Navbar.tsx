@@ -153,7 +153,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               type="button"
               onClick={() => setShowModal(true)}
-              className="flex items-center space-x-1 bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium px-3 py-2 rounded-lg transition shadow-sm"
+              className="flex items-center space-x-1 bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium px-3 py-2 rounded-lg transition shadow-sm"
             >
               <Plus className="w-4 h-4" />
               <span className="hidden sm:inline">Nueva Cartera</span>
@@ -309,7 +309,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold rounded-lg transition shadow-md shadow-sky-600/20"
+                  className="px-4 py-2 bg-sky-700 hover:bg-sky-800 text-white text-xs font-semibold rounded-lg transition shadow-md shadow-sky-600/20"
                 >
                   Crear Portafolio
                 </button>

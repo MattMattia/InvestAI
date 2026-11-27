@@ -162,7 +162,7 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
                           e.stopPropagation();
                           if (onTradeTicker) onTradeTicker(q);
                         }}
-                        className="px-2.5 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 text-[11px] font-medium transition-all shadow-sm active:scale-95"
+                        className="px-2.5 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-800 text-sky-300 hover:text-white border border-sky-500/30 text-[11px] font-medium transition-all shadow-sm active:scale-95"
                       >
                         Operar
                       </button>

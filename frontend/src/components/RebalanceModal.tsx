@@ -184,7 +184,7 @@ export const RebalanceModal: React.FC<RebalanceModalProps> = ({
               type="button"
               onClick={handleCalculate}
               disabled={loading || targets.length === 0}
-              className="bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold px-4 py-2 rounded-lg transition flex items-center space-x-1.5"
+              className="bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white text-xs font-semibold px-4 py-2 rounded-lg transition flex items-center space-x-1.5"
             >
               <span>{loading ? "Calculando Órdenes..." : "Calcular Plan de Rebalanceo"}</span>
               <ArrowRight className="w-4 h-4" />

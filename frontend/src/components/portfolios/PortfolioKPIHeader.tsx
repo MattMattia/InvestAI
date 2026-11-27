@@ -144,7 +144,7 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
             <button
               type="button"
               onClick={onNewOrder}
-              className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-medium text-xs shadow-lg shadow-sky-600/20 transition-all flex items-center gap-1.5 active:scale-95"
+              className="px-3.5 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 text-white font-medium text-xs shadow-lg shadow-sky-600/20 transition-all flex items-center gap-1.5 active:scale-95"
             >
               <Plus className="h-4 w-4" />
               <span>Nueva Orden</span>

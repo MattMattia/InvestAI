@@ -106,7 +106,7 @@ export const PortfoliosView: React.FC<PortfoliosViewProps> = ({
             <button
               type="button"
               onClick={() => setIsCreateModalOpen(true)}
-              className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shadow-md shadow-sky-600/30 transition-all active:scale-95"
+              className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium shadow-md shadow-sky-600/30 transition-all active:scale-95"
             >
               <Plus className="h-4 w-4" />
               <span>Nueva Cartera</span>
@@ -150,7 +150,7 @@ export const PortfoliosView: React.FC<PortfoliosViewProps> = ({
           <button
             type="button"
             onClick={onOpenAuthModal}
-            className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium transition-colors shrink-0 self-start sm:self-auto"
+            className="px-3.5 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium transition-colors shrink-0 self-start sm:self-auto"
           >
             Iniciar Sesión
           </button>
@@ -292,7 +292,7 @@ export const PortfoliosView: React.FC<PortfoliosViewProps> = ({
             <button
               type="button"
               onClick={() => setIsCreateModalOpen(true)}
-              className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shadow-md shadow-sky-600/30 transition-all inline-flex items-center gap-2"
+              className="px-4 py-2 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium shadow-md shadow-sky-600/30 transition-all inline-flex items-center gap-2"
             >
               <Plus className="h-4 w-4" />
               <span>Crear Primera Cartera</span>

@@ -314,7 +314,7 @@ export const IngestionView: React.FC = () => {
                   className={`px-5 py-2.5 rounded-xl text-xs font-semibold shadow-lg transition-all flex items-center gap-2 ${
                     !selectedFile || !canUpload || isUploading
                       ? "bg-slate-800 text-slate-400 cursor-not-allowed border border-slate-700"
-                      : "bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white shadow-sky-600/20 active:scale-[0.98]"
+                      : "bg-gradient-to-r from-sky-700 to-indigo-600 hover:from-sky-800 hover:to-indigo-700 text-white shadow-sky-600/20 active:scale-[0.98]"
                   }`}
                 >
                   <UploadCloud className="h-4 w-4" />

@@ -70,7 +70,7 @@ export const IngestionSummaryCard: React.FC<IngestionSummaryCardProps> = ({
           <button
             type="button"
             onClick={() => onNavigateToPortfolio(result.portfolio_id!)}
-            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-medium text-xs shadow-lg shadow-sky-600/20 transition-all flex items-center justify-center gap-2 group self-start sm:self-auto"
+            className="px-4 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 text-white font-medium text-xs shadow-lg shadow-sky-600/20 transition-all flex items-center justify-center gap-2 group self-start sm:self-auto"
           >
             <span>Ver Cartera Impactada</span>
             <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />

@@ -366,7 +366,7 @@ export const App: React.FC = () => {
               type="button"
               onClick={handleFullSubsystemSync}
               disabled={healthQuery.isFetching || metricsQuery.isFetching}
-              className="py-2 px-4 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-xs font-semibold text-white shadow-lg shadow-sky-900/30 flex items-center gap-2 transition"
+              className="py-2 px-4 rounded-lg bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-xs font-semibold text-white shadow-lg shadow-sky-900/30 flex items-center gap-2 transition"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${
@@ -636,7 +636,7 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={() => metricsQuery.refetch()}
                 disabled={metricsQuery.isFetching}
-                className="py-1.5 px-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white flex items-center gap-1.5 transition shadow"
+                className="py-1.5 px-3.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-xs font-semibold text-white flex items-center gap-1.5 transition shadow"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${metricsQuery.isFetching ? "animate-spin" : ""}`}

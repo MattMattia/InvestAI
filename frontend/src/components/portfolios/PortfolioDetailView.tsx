@@ -242,7 +242,7 @@ export const PortfolioDetailView: React.FC<PortfolioDetailViewProps> = ({ portfo
             type="button"
             onClick={() => refetch()}
             disabled={isFetching}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs text-white font-medium transition-colors"
+            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-700 hover:bg-sky-800 text-xs text-white font-medium transition-colors"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? "animate-spin" : ""}`} />
             <span>Reintentar</span>
@@ -596,7 +596,7 @@ export const PortfolioDetailView: React.FC<PortfolioDetailViewProps> = ({ portfo
                       <button
                         type="submit"
                         disabled={!canManage || isSavingManagement}
-                        className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                        className="px-4 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
                       >
                         {isSavingManagement && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                         <span>Guardar Cambios</span>

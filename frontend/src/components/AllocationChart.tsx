@@ -273,7 +273,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({ portfolio, fxC
             }}
             className={`flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
               viewMode === "asset"
-                ? "bg-sky-600 text-white shadow-sm"
+                ? "bg-sky-700 text-white shadow-sm"
                 : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60"
             }`}
           >
@@ -289,7 +289,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({ portfolio, fxC
             }}
             className={`flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
               viewMode === "sector"
-                ? "bg-sky-600 text-white shadow-sm"
+                ? "bg-sky-700 text-white shadow-sm"
                 : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60"
             }`}
           >
@@ -305,7 +305,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({ portfolio, fxC
             }}
             className={`flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
               viewMode === "assetType"
-                ? "bg-sky-600 text-white shadow-sm"
+                ? "bg-sky-700 text-white shadow-sm"
                 : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/60"
             }`}
           >

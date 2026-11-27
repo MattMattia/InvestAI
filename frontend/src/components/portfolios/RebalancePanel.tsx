@@ -563,7 +563,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
                 type="button"
                 onClick={handleSimulate}
                 disabled={isSimulating || isExecutingBatch}
-                className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shadow-lg shadow-sky-600/30 transition-all disabled:opacity-50 active:scale-95 shrink-0"
+                className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium shadow-lg shadow-sky-600/30 transition-all disabled:opacity-50 active:scale-95 shrink-0"
               >
                 {isSimulating ? (
                   <>

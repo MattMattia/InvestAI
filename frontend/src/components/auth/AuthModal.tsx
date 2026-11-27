@@ -408,7 +408,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, initialMo
           <button
             type="submit"
             disabled={submitting || (mode === "register" && !passwordChecks.isValid)}
-            className="mt-2 w-full py-2.5 px-4 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-sky-600/30 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="mt-2 w-full py-2.5 px-4 rounded-lg bg-sky-700 hover:bg-sky-800 text-white font-medium text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-sky-600/30 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {submitting ? (
               <>

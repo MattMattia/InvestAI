@@ -236,7 +236,7 @@ export const CreatePortfolioModal: React.FC<CreatePortfolioModalProps> = ({ isOp
             <button
               type="submit"
               disabled={createMutation.isPending}
-              className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shadow-md shadow-sky-600/30 transition-all flex items-center gap-2 disabled:opacity-50"
+              className="px-4 py-2 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium shadow-md shadow-sky-600/30 transition-all flex items-center gap-2 disabled:opacity-50"
             >
               {createMutation.isPending ? (
                 <>
