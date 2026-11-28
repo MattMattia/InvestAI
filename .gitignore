@@ -122,3 +122,6 @@ coverage/
 .cursor/
 .antigravity/
 .engram/
+
+# Stage 1 documentation and thesis material, kept locally only
+información/
