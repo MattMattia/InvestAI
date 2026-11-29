@@ -11,12 +11,18 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_active_user, get_db, get_market_service, require_admin
+from app.api.deps import (
+    get_current_active_user,
+    get_db,
+    get_market_service,
+    get_optional_active_user,
+    require_admin,
+)
 from app.api.middleware.trace import get_current_request_id
 from app.domain.services.fx_calculator import (
     FXCalculatorError,
@@ -29,6 +35,7 @@ from app.domain.services.market_connector import (
     TickerNotFoundError,
 )
 from app.domain.services.market_data_provider import (
+    BYMA_CURATED_UNIVERSE_MAP,
     CALIBRATED_10Y_METRICS_CATALOG,
     PublicMarket10YProvider,
 )
@@ -69,6 +76,9 @@ _IDENTITY_FIELDS = frozenset(
 )
 # Stored payloads also hold keys outside the DTO contract (e.g. current_price)
 _OVERLAY_FIELDS = frozenset(AssetFundamentalQuantMetricsDTO.model_fields) - _IDENTITY_FIELDS
+
+# Chart timeframes of the live history mode; each one is a provider cache key
+_LIVE_TIMEFRAMES = frozenset({"1D", "1W", "1M", "1Y"})
 
 # Patrón regex canónico para símbolos / tickers financieros institucionales
 TICKER_REGEX = re.compile(r"^[A-Z0-9.\-]+$")
@@ -111,7 +121,8 @@ def _error_response(
         "Cotizaciones multi-fuente en tiempo real (Yahoo Finance .BA, Google Finance :BCBA y "
         "DolarApi) con micro-ticks de 5s. Endpoint público y de solo lectura: el Mark-To-Market "
         "de las tenencias lo persiste exclusivamente la sincronización de fondo del backend con "
-        "el último precio real descargado."
+        "el último precio real descargado. refresh=true solo aplica a usuarios autenticados; "
+        "para llamadas anónimas se ignora."
     ),
 )
 async def get_live_market_quotes(
@@ -119,13 +130,18 @@ async def get_live_market_quotes(
         default=None, description="Filtro opcional: ALL | STOCK | CEDEAR | BOND"
     ),
     refresh: bool = Query(
-        default=False, description="Forzar actualización en vivo sin usar la caché TTL"
+        default=False,
+        description="Forzar actualización en vivo sin usar la caché TTL (requiere autenticación)",
     ),
+    current_user: UserModel | None = Depends(get_optional_active_user),
 ):
     """
     Endpoint de solo lectura para cotizaciones de mercado en tiempo real multi-fuente.
     """
-    batch = await PublicMarket10YProvider.fetch_live_quotes_batch(force_refresh=refresh)
+    # Ignored rather than rejected: the public market view sends it on manual refresh
+    batch = await PublicMarket10YProvider.fetch_live_quotes_batch(
+        force_refresh=refresh and current_user is not None
+    )
     quotes_list: list[dict[str, Any]] = batch.get("quotes", [])
 
     # Filtrar por categoría si se especifica
@@ -158,7 +174,10 @@ async def get_live_market_quotes(
     status_code=status.HTTP_200_OK,
     summary="Obtener cotización en tiempo real",
     description="Recupera la cotización atómica en vivo para el ticker especificado, utilizando caché en memoria.",
+    dependencies=[Depends(get_current_active_user)],
     responses={
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
         404: {"model": APIErrorResponse},
         422: {"model": APIErrorResponse},
         429: {"model": APIErrorResponse},
@@ -212,8 +231,14 @@ async def get_market_quote(
     response_model=APIResponse[list[Any]],
     status_code=status.HTTP_200_OK,
     summary="Consultar serie temporal histórica OHLCV",
-    description="Retorna barras históricas con persistencia relacional o descarga en vivo multi-timeframe de Yahoo Finance v8.",
+    description=(
+        "Retorna barras históricas con persistencia relacional o descarga en vivo "
+        "multi-timeframe de Yahoo Finance v8. El modo en vivo es público solo para el universo "
+        "BYMA curado. El modo por rango de fechas (persiste barras) y los demás tickers "
+        "requieren autenticación."
+    ),
     responses={
+        401: {"model": APIErrorResponse},
         404: {"model": APIErrorResponse},
         422: {"model": APIErrorResponse},
         429: {"model": APIErrorResponse},
@@ -230,6 +255,7 @@ async def get_market_history(
     end_date: date | None = Query(
         default=None, description="Fecha final inclusiva opcional (YYYY-MM-DD)"
     ),
+    current_user: UserModel | None = Depends(get_optional_active_user),
     market_service: MarketHistoryService = Depends(get_market_service),
 ):
     """
@@ -246,6 +272,14 @@ async def get_market_history(
                     issue=f"El valor '{ticker}' no cumple con el patrón ^[A-Z0-9.-]+$",
                 )
             ],
+        )
+
+    persists_bars = start_date is not None and end_date is not None
+    if current_user is None and (persists_bars or ticker not in BYMA_CURATED_UNIVERSE_MAP):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
     if start_date is not None and end_date is not None:
@@ -293,7 +327,10 @@ async def get_market_history(
             )
     else:
         # Modo multi-timeframe en tiempo real para gráficos interactivos (1D, 1W, 1M, 1Y)
-        tf_str = timeframe.upper() if isinstance(timeframe, str) else "1M"
+        tf_str = timeframe.upper()
+        # An arbitrary value would mint a new cache key and force an outbound fetch
+        if tf_str not in _LIVE_TIMEFRAMES:
+            tf_str = "1M"
         bars_raw = await PublicMarket10YProvider.fetch_live_historical_bars(
             ticker, timeframe=tf_str
         )
@@ -306,7 +343,10 @@ async def get_market_history(
     status_code=status.HTTP_200_OK,
     summary="Calcular tipo de cambio implícito Dólar MEP",
     description="Determina el tipo de cambio financiero MEP en tiempo real a partir de cotizaciones en ARS y USD.",
+    dependencies=[Depends(get_current_active_user)],
     responses={
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
         404: {"model": APIErrorResponse},
         422: {"model": APIErrorResponse},
     },
@@ -370,7 +410,10 @@ async def get_fx_mep(
     status_code=status.HTTP_200_OK,
     summary="Calcular tipo de cambio implícito Dólar CCL",
     description="Determina el tipo de cambio financiero Contado con Liquidación en tiempo real a partir de activo local y ADR.",
+    dependencies=[Depends(get_current_active_user)],
     responses={
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
         404: {"model": APIErrorResponse},
         422: {"model": APIErrorResponse},
     },

@@ -11,7 +11,12 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import httpx
-from app.api.deps import get_db_session, get_market_service
+from app.api.deps import (
+    get_current_active_user,
+    get_db_session,
+    get_market_service,
+    get_optional_active_user,
+)
 from app.core.database import Base
 from app.domain.services.backtest_engine import BacktestEngine, bars_to_price_history
 from app.domain.services.market_connector import (
@@ -22,6 +27,7 @@ from app.domain.services.market_connector import (
 from app.domain.services.market_history_service import MarketHistoryService
 from app.infrastructure.market_data.quote_cache import InMemoryQuoteCache
 from app.main import app as fastapi_app
+from app.models.user import UserModel
 from app.schemas.backtest import BacktestConfig, RebalanceFrequency
 from app.schemas.market_data import (
     MarketBarDTO,
@@ -188,6 +194,10 @@ class TestApiMarketIntegration(unittest.IsolatedAsyncioTestCase):
 
         fastapi_app.dependency_overrides[get_db_session] = _override_get_db
         fastapi_app.dependency_overrides[get_market_service] = _override_get_market_service
+        # Authentication is covered by test_api_market_quotes_perimeter.py
+        user = UserModel(email="market_tests@investai.com", is_active=True)
+        fastapi_app.dependency_overrides[get_current_active_user] = lambda: user
+        fastapi_app.dependency_overrides[get_optional_active_user] = lambda: user
 
         self.transport = httpx.ASGITransport(app=fastapi_app)
         self.client = httpx.AsyncClient(transport=self.transport, base_url="http://test")

@@ -55,6 +55,12 @@ oauth2_scheme = OAuth2PasswordBearer(
     auto_error=True,
 )
 
+# Same scheme for endpoints that stay public: a missing header is not an error
+optional_oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl="/api/v1/auth/login",
+    auto_error=False,
+)
+
 
 async def get_current_token_payload(
     token: Annotated[str, Depends(oauth2_scheme)],
@@ -124,6 +130,24 @@ async def get_current_active_user(
             detail="Inactive user account",
         )
     return current_user
+
+
+async def get_optional_active_user(
+    token: Annotated[str | None, Depends(optional_oauth2_scheme)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> UserModel | None:
+    """
+    Resolves the user on public endpoints that unlock extra behaviour when authenticated.
+    A missing, invalid or inactive identity is treated as anonymous; the endpoint decides
+    whether that deserves a 401 (which makes the client refresh an expired token).
+    """
+    if token is None:
+        return None
+    try:
+        payload = await get_current_token_payload(token)
+        return await get_current_active_user(await get_current_user(payload, db))
+    except HTTPException:
+        return None
 
 
 class RoleChecker:
@@ -264,6 +288,7 @@ __all__ = [
     "get_current_token_payload",
     "get_current_user",
     "get_current_active_user",
+    "get_optional_active_user",
     "RoleChecker",
     "require_trader_or_admin",
     "require_admin",
