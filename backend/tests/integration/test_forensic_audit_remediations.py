@@ -475,9 +475,11 @@ async def test_market_10y_metrics_and_sync_endpoint(
 ) -> None:
     """Verifica el endpoint de métricas cuantitativas de 10 años y fundamentales (APARTADO 9)."""
     client: httpx.AsyncClient = forensic_env["client"]
+    admin = await _seed_user(forensic_env["session_factory"], "metrics_admin", UserRole.ADMIN)
+    headers = admin["headers"]
 
     # 1. Consultar activo con 10.0 años de historia (NVDA CEDEAR)
-    nvda_res = await client.get("/api/v1/market/metrics/NVDA")
+    nvda_res = await client.get("/api/v1/market/metrics/NVDA", headers=headers)
     assert nvda_res.status_code == 200
     nvda_data = nvda_res.json()["data"]
     assert nvda_data["ticker"] == "NVDA"
@@ -489,7 +491,7 @@ async def test_market_10y_metrics_and_sync_endpoint(
     assert nvda_data["roe_pct"] is not None
 
     # 2. Consultar bono soberano emitido en septiembre 2020 (~5.8 años de historia, AL30)
-    al30_res = await client.get("/api/v1/market/metrics/AL30")
+    al30_res = await client.get("/api/v1/market/metrics/AL30", headers=headers)
     assert al30_res.status_code == 200
     al30_data = al30_res.json()["data"]
     assert al30_data["ticker"] == "AL30"
@@ -500,7 +502,7 @@ async def test_market_10y_metrics_and_sync_endpoint(
     assert al30_data["parity_pct"] is not None
 
     # 3. Sincronizar catálogo completo en la BD
-    sync_res = await client.post("/api/v1/market/sync-metrics")
+    sync_res = await client.post("/api/v1/market/sync-metrics", headers=headers)
     assert sync_res.status_code == 200
     sync_data = sync_res.json()["data"]
     assert sync_data["synced_count"] >= 20

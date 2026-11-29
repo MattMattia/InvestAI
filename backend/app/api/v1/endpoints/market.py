@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, get_market_service
+from app.api.deps import get_current_active_user, get_db, get_market_service, require_admin
 from app.api.middleware.trace import get_current_request_id
 from app.domain.services.fx_calculator import (
     FXCalculatorError,
@@ -34,6 +34,7 @@ from app.domain.services.market_data_provider import (
 )
 from app.domain.services.market_history_service import MarketHistoryService
 from app.models.asset import AssetModel
+from app.models.user import UserModel
 from app.schemas.envelope import (
     APIErrorResponse,
     APIResponse,
@@ -50,6 +51,24 @@ from app.schemas.market_data import (
 )
 
 router = APIRouter()
+
+# Identity fields always come from the calibrated catalog: a stored payload may carry text
+# taken from another user's uploaded statement.
+_IDENTITY_FIELDS = frozenset(
+    {
+        "ticker",
+        "name",
+        "asset_type",
+        "currency",
+        "sector",
+        "cedear_ratio",
+        "underlying_ticker",
+        "yahoo_symbol",
+        "adr_symbol",
+    }
+)
+# Stored payloads also hold keys outside the DTO contract (e.g. current_price)
+_OVERLAY_FIELDS = frozenset(AssetFundamentalQuantMetricsDTO.model_fields) - _IDENTITY_FIELDS
 
 # Patrón regex canónico para símbolos / tickers financieros institucionales
 TICKER_REGEX = re.compile(r"^[A-Z0-9.\-]+$")
@@ -479,17 +498,29 @@ async def _upsert_asset_metrics_in_db(
     status_code=status.HTTP_200_OK,
     summary="Obtener métricas cuantitativas de 10 años y fundamentales de un activo",
     description=(
-        "Retorna y persiste las métricas históricas de hasta 10 años (o máxima antigüedad "
-        "desde su emisión) e indicadores fundamentales / renta fija en tiempo real."
+        "Retorna las métricas históricas de hasta 10 años (o máxima antigüedad "
+        "desde su emisión) e indicadores fundamentales / renta fija. Solo lectura: devuelve "
+        "lo persistido sobre la base calibrada. live=true requiere rol ADMIN y no persiste."
     ),
+    responses={
+        401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
+        422: {"model": APIErrorResponse},
+    },
 )
 async def get_asset_10y_metrics(
     ticker: str,
     live: bool = Query(
-        default=False, description="Intentar enriquecimiento desde Yahoo Finance v8 en vivo"
+        default=False,
+        description="Enriquecer desde Yahoo Finance v8 en vivo sin persistir (solo ADMIN)",
     ),
+    current_user: UserModel = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
+    # T-1.0.1: el acceso a proveedores externos disparado por el cliente queda reservado a ADMIN
+    if live:
+        await require_admin(current_user)
+
     normalized = ticker.strip().upper()
     if not TICKER_REGEX.match(normalized):
         return _error_response(
@@ -503,8 +534,15 @@ async def get_asset_10y_metrics(
         normalized,
         attempt_network=live,
     )
-    await _upsert_asset_metrics_in_db(db, meta)
-    await db.commit()
+    if not live:
+        # Lectura pura: lo persistido pisa la base calibrada (un payload puede ser parcial)
+        stored = await db.scalar(
+            select(AssetModel.metrics_payload).where(AssetModel.ticker == meta["ticker"])
+        )
+        meta = {
+            **meta,
+            **{k: v for k, v in (stored or {}).items() if k in _OVERLAY_FIELDS and v is not None},
+        }
 
     dto = AssetFundamentalQuantMetricsDTO(**meta)
     return APIResponse[AssetFundamentalQuantMetricsDTO](data=dto, meta=_build_meta())
@@ -516,6 +554,8 @@ async def get_asset_10y_metrics(
     status_code=status.HTTP_200_OK,
     summary="Sincronizar y persistir métricas cuantitativas 10Y y fundamentales en la Base de Datos",
     description="Actualiza todos los activos del catálogo institucional BYMA y la tabla assets con métricas de 10 años.",
+    dependencies=[Depends(require_admin)],
+    responses={401: {"model": APIErrorResponse}, 403: {"model": APIErrorResponse}},
 )
 async def sync_all_market_metrics(
     live: bool = Query(default=False, description="Intentar conexión a Yahoo Finance v8 en vivo"),
