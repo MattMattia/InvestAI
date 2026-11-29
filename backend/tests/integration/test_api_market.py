@@ -34,6 +34,7 @@ from app.schemas.market_data import (
     MarketQuoteDTO,
     Timeframe,
 )
+from app.schemas.user import UserRole
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -195,7 +196,8 @@ class TestApiMarketIntegration(unittest.IsolatedAsyncioTestCase):
         fastapi_app.dependency_overrides[get_db_session] = _override_get_db
         fastapi_app.dependency_overrides[get_market_service] = _override_get_market_service
         # Authentication is covered by test_api_market_quotes_perimeter.py
-        user = UserModel(email="market_tests@investai.com", is_active=True)
+        # TRADER: the date-range history mode persists bars and rejects VIEWER
+        user = UserModel(email="market_tests@investai.com", is_active=True, role=UserRole.TRADER)
         fastapi_app.dependency_overrides[get_current_active_user] = lambda: user
         fastapi_app.dependency_overrides[get_optional_active_user] = lambda: user
 

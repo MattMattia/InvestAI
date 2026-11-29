@@ -7,7 +7,7 @@ the caller choose what is fetched from an external provider, or persists data, n
 
 import uuid
 from collections.abc import AsyncGenerator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -132,7 +132,11 @@ def provider_calls(monkeypatch) -> list[tuple[Any, ...]]:
 
 
 async def _auth_headers(
-    session_factory: async_sessionmaker, *, is_active: bool = True
+    session_factory: async_sessionmaker,
+    *,
+    is_active: bool = True,
+    expires_delta: timedelta | None = None,
+    role: UserRole = UserRole.VIEWER,
 ) -> dict[str, str]:
     async with session_factory() as session:
         user = UserModel(
@@ -140,13 +144,13 @@ async def _auth_headers(
             hashed_password=get_password_hash("StrongPassword123!"),
             full_name="Perimeter Test User",
             investor_profile="MODERATE",
-            role=UserRole.VIEWER,
+            role=role,
             is_active=is_active,
         )
         session.add(user)
         await session.commit()
         await session.refresh(user)
-    token = create_access_token(subject=str(user.id), role=UserRole.VIEWER.value)
+    token = create_access_token(subject=str(user.id), role=role.value, expires_delta=expires_delta)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -168,7 +172,7 @@ async def test_anonymous_gets_401_without_fetching_or_persisting(env, url) -> No
     assert await _bar_count(session_factory) == 0
 
 
-@pytest.mark.parametrize("url", PROTECTED_URLS)
+@pytest.mark.parametrize("url", [url for url in PROTECTED_URLS if url != RANGE_URL])
 async def test_authenticated_user_can_use_protected_urls(env, url) -> None:
     client, session_factory, connector_calls = env
 
@@ -176,7 +180,29 @@ async def test_authenticated_user_can_use_protected_urls(env, url) -> None:
 
     assert response.status_code == 200
     assert connector_calls
-    assert await _bar_count(session_factory) == (1 if url == RANGE_URL else 0)
+    assert await _bar_count(session_factory) == 0
+
+
+async def test_viewer_cannot_persist_bars(env) -> None:
+    client, session_factory, connector_calls = env
+
+    response = await client.get(RANGE_URL, headers=await _auth_headers(session_factory))
+
+    assert response.status_code == 403
+    assert response.json()["success"] is False
+    assert connector_calls == []
+    assert await _bar_count(session_factory) == 0
+
+
+@pytest.mark.parametrize("role", [UserRole.TRADER, UserRole.ADMIN])
+async def test_trader_and_admin_can_persist_bars(env, role) -> None:
+    client, session_factory, connector_calls = env
+
+    response = await client.get(RANGE_URL, headers=await _auth_headers(session_factory, role=role))
+
+    assert response.status_code == 200
+    assert connector_calls == ["GGAL"]
+    assert await _bar_count(session_factory) == 1
 
 
 @pytest.mark.parametrize("query", ["", "?refresh=true"])
@@ -198,6 +224,48 @@ async def test_authenticated_user_can_force_a_refresh(env, provider_calls) -> No
 
     assert response.status_code == 200
     assert provider_calls == [("quotes", True)]
+
+
+@pytest.mark.parametrize("kind", ["expired", "invalid"])
+async def test_refresh_with_a_bad_token_returns_401_without_fetching(
+    env, provider_calls, kind
+) -> None:
+    client, session_factory, _ = env
+    headers = (
+        await _auth_headers(session_factory, expires_delta=timedelta(minutes=-1))
+        if kind == "expired"
+        else {"Authorization": "Bearer not-a-token"}
+    )
+
+    response = await client.get(f"{LIVE_QUOTES_URL}?refresh=true", headers=headers)
+
+    assert response.status_code == 401
+    assert response.json()["success"] is False
+    assert 'error="invalid_token"' in response.headers["WWW-Authenticate"]
+    assert provider_calls == []
+
+
+async def test_refresh_by_an_inactive_user_returns_403_without_fetching(
+    env, provider_calls
+) -> None:
+    client, session_factory, _ = env
+    headers = await _auth_headers(session_factory, is_active=False)
+
+    response = await client.get(f"{LIVE_QUOTES_URL}?refresh=true", headers=headers)
+
+    assert response.status_code == 403
+    assert response.json()["success"] is False
+    assert provider_calls == []
+
+
+async def test_cached_live_quotes_stay_public_with_an_expired_token(env, provider_calls) -> None:
+    client, session_factory, _ = env
+    headers = await _auth_headers(session_factory, expires_delta=timedelta(minutes=-1))
+
+    response = await client.get(LIVE_QUOTES_URL, headers=headers)
+
+    assert response.status_code == 200
+    assert provider_calls == [("quotes", False)]
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer not-a-token"}])
@@ -229,8 +297,8 @@ async def test_authenticated_user_can_read_unlisted_history(env, provider_calls)
     assert provider_calls == [("bars", "ZZZZ", "1M")]
 
 
-@pytest.mark.parametrize(("requested", "forwarded"), [("1d", "1D"), ("X1", "1M"), ("D1", "1M")])
-async def test_live_history_timeframe_cannot_mint_new_cache_keys(
+@pytest.mark.parametrize(("requested", "forwarded"), [("1d", "1D"), ("1y", "1Y")])
+async def test_live_history_accepts_chart_timeframes_in_any_case(
     env, provider_calls, requested, forwarded
 ) -> None:
     client, _, _ = env
@@ -239,6 +307,22 @@ async def test_live_history_timeframe_cannot_mint_new_cache_keys(
 
     assert response.status_code == 200
     assert provider_calls == [("bars", "GGAL", forwarded)]
+
+
+@pytest.mark.parametrize("requested", ["X1", "D1", "3M"])
+async def test_live_history_rejects_unknown_timeframe_without_fetching(
+    env, provider_calls, requested
+) -> None:
+    client, _, _ = env
+
+    response = await client.get(f"/api/v1/market/history/GGAL?timeframe={requested}")
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["success"] is False
+    assert body["error"]["code"] == "INVALID_TIMEFRAME"
+    assert body["error"]["details"][0]["field"] == "timeframe"
+    assert provider_calls == []
 
 
 async def test_inactive_user_cannot_persist_bars(env) -> None:

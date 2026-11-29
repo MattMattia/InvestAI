@@ -5,6 +5,7 @@ validaciones defensivas de entrada (regex de tickers, consistencia cronológica,
 y endpoints de cotizaciones, series OHLCV históricas y tipos de cambio implícitos (MEP / CCL).
 """
 
+import logging
 import re
 import uuid
 from datetime import UTC, date, datetime
@@ -13,6 +14,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +23,10 @@ from app.api.deps import (
     get_db,
     get_market_service,
     get_optional_active_user,
+    optional_oauth2_scheme,
     require_admin,
+    require_trader_or_admin,
+    resolve_active_user,
 )
 from app.api.middleware.trace import get_current_request_id
 from app.domain.services.fx_calculator import (
@@ -58,6 +63,7 @@ from app.schemas.market_data import (
 )
 
 router = APIRouter()
+logger = logging.getLogger("investai.market")
 
 # Identity fields always come from the calibrated catalog: a stored payload may carry text
 # taken from another user's uploaded statement.
@@ -76,6 +82,16 @@ _IDENTITY_FIELDS = frozenset(
 )
 # Stored payloads also hold keys outside the DTO contract (e.g. current_price)
 _OVERLAY_FIELDS = frozenset(AssetFundamentalQuantMetricsDTO.model_fields) - _IDENTITY_FIELDS
+# A stored payload labels the response only when it carries the whole metric set
+_REQUIRED_METRIC_FIELDS = (
+    frozenset(
+        name
+        for name, field in AssetFundamentalQuantMetricsDTO.model_fields.items()
+        if field.is_required()
+    )
+    - _IDENTITY_FIELDS
+)
+_PROVENANCE_FIELDS = frozenset({"data_source", "updated_at"})
 
 # Chart timeframes of the live history mode; each one is a provider cache key
 _LIVE_TIMEFRAMES = frozenset({"1D", "1W", "1M", "1Y"})
@@ -122,8 +138,10 @@ def _error_response(
         "DolarApi) con micro-ticks de 5s. Endpoint público y de solo lectura: el Mark-To-Market "
         "de las tenencias lo persiste exclusivamente la sincronización de fondo del backend con "
         "el último precio real descargado. refresh=true solo aplica a usuarios autenticados; "
-        "para llamadas anónimas se ignora."
+        "para llamadas anónimas se ignora. Con un token vencido o inválido responde 401 y con "
+        "una cuenta inactiva, 403."
     ),
+    responses={401: {"model": APIErrorResponse}, 403: {"model": APIErrorResponse}},
 )
 async def get_live_market_quotes(
     category: str | None = Query(
@@ -133,15 +151,18 @@ async def get_live_market_quotes(
         default=False,
         description="Forzar actualización en vivo sin usar la caché TTL (requiere autenticación)",
     ),
-    current_user: UserModel | None = Depends(get_optional_active_user),
+    token: str | None = Depends(optional_oauth2_scheme),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Endpoint de solo lectura para cotizaciones de mercado en tiempo real multi-fuente.
     """
-    # Ignored rather than rejected: the public market view sends it on manual refresh
-    batch = await PublicMarket10YProvider.fetch_live_quotes_batch(
-        force_refresh=refresh and current_user is not None
-    )
+    # Without a token refresh is ignored rather than rejected: the public market view sends
+    # it on manual refresh. A bad token gets 401 so the client refreshes it.
+    force_refresh = refresh and token is not None
+    if force_refresh:
+        await resolve_active_user(token, db)
+    batch = await PublicMarket10YProvider.fetch_live_quotes_batch(force_refresh=force_refresh)
     quotes_list: list[dict[str, Any]] = batch.get("quotes", [])
 
     # Filtrar por categoría si se especifica
@@ -234,11 +255,12 @@ async def get_market_quote(
     description=(
         "Retorna barras históricas con persistencia relacional o descarga en vivo "
         "multi-timeframe de Yahoo Finance v8. El modo en vivo es público solo para el universo "
-        "BYMA curado. El modo por rango de fechas (persiste barras) y los demás tickers "
-        "requieren autenticación."
+        "BYMA curado. Los demás tickers requieren autenticación. El modo por rango de fechas "
+        "persiste barras y requiere rol TRADER o ADMIN."
     ),
     responses={
         401: {"model": APIErrorResponse},
+        403: {"model": APIErrorResponse},
         404: {"model": APIErrorResponse},
         422: {"model": APIErrorResponse},
         429: {"model": APIErrorResponse},
@@ -247,7 +269,11 @@ async def get_market_quote(
 async def get_market_history(
     ticker: str,
     timeframe: str = Query(
-        default="1M", description="Granularidad temporal: 1D | 1W | 1M | 1Y o D1"
+        default="1M",
+        description=(
+            "Granularidad temporal. Modo en vivo: 1D | 1W | 1M | 1Y (otro valor responde 422). "
+            "Modo por rango de fechas: un valor de Timeframe (p. ej. 1d)"
+        ),
     ),
     start_date: date | None = Query(
         default=None, description="Fecha inicial inclusiva opcional (YYYY-MM-DD)"
@@ -281,6 +307,9 @@ async def get_market_history(
             detail="Not authenticated",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    # R1-001: self-registered VIEWER accounts must not trigger fetches that persist bars
+    if persists_bars:
+        await require_trader_or_admin(current_user)
 
     if start_date is not None and end_date is not None:
         if start_date > end_date:
@@ -330,7 +359,19 @@ async def get_market_history(
         tf_str = timeframe.upper()
         # An arbitrary value would mint a new cache key and force an outbound fetch
         if tf_str not in _LIVE_TIMEFRAMES:
-            tf_str = "1M"
+            return _error_response(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                code="INVALID_TIMEFRAME",
+                message="Granularidad inválida para el modo en vivo. Valores admitidos: "
+                + ", ".join(sorted(_LIVE_TIMEFRAMES))
+                + ".",
+                details=[
+                    SubErrorDetail(
+                        field="timeframe",
+                        issue=f"El valor '{timeframe}' no es 1D, 1W, 1M ni 1Y",
+                    )
+                ],
+            )
         bars_raw = await PublicMarket10YProvider.fetch_live_historical_bars(
             ticker, timeframe=tf_str
         )
@@ -577,18 +618,41 @@ async def get_asset_10y_metrics(
         normalized,
         attempt_network=live,
     )
-    if not live:
+    if live:
+        dto = AssetFundamentalQuantMetricsDTO(**meta)
+    else:
         # Lectura pura: lo persistido pisa la base calibrada (un payload puede ser parcial)
         stored = await db.scalar(
             select(AssetModel.metrics_payload).where(AssetModel.ticker == meta["ticker"])
         )
-        meta = {
-            **meta,
-            **{k: v for k, v in (stored or {}).items() if k in _OVERLAY_FIELDS and v is not None},
-        }
-
-    dto = AssetFundamentalQuantMetricsDTO(**meta)
+        dto = _overlay_stored_metrics(meta, stored)
     return APIResponse[AssetFundamentalQuantMetricsDTO](data=dto, meta=_build_meta())
+
+
+def _overlay_stored_metrics(
+    base: dict[str, Any], stored: dict[str, Any] | None
+) -> AssetFundamentalQuantMetricsDTO:
+    """
+    Overlays a stored metrics payload onto the calibrated base. Values that fail the DTO
+    contract are dropped and fall back to the base. Provenance fields only come from a stored
+    payload that holds the whole metric set: a price-only payload must not relabel it.
+    """
+    overlay = {k: v for k, v in (stored or {}).items() if k in _OVERLAY_FIELDS and v is not None}
+    try:
+        return AssetFundamentalQuantMetricsDTO(**{**base, **_without_partial_provenance(overlay)})
+    except ValidationError as exc:
+        invalid = {err["loc"][0] for err in exc.errors() if err["loc"]}
+        logger.warning(
+            "stored_metrics_dropped ticker=%s fields=%s", base.get("ticker"), sorted(invalid)
+        )
+        valid = {k: v for k, v in overlay.items() if k not in invalid}
+        return AssetFundamentalQuantMetricsDTO(**{**base, **_without_partial_provenance(valid)})
+
+
+def _without_partial_provenance(overlay: dict[str, Any]) -> dict[str, Any]:
+    if _REQUIRED_METRIC_FIELDS <= overlay.keys():
+        return overlay
+    return {k: v for k, v in overlay.items() if k not in _PROVENANCE_FIELDS}
 
 
 @router.post(

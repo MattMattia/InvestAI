@@ -144,10 +144,19 @@ async def get_optional_active_user(
     if token is None:
         return None
     try:
-        payload = await get_current_token_payload(token)
-        return await get_current_active_user(await get_current_user(payload, db))
+        return await resolve_active_user(token, db)
     except HTTPException:
         return None
+
+
+async def resolve_active_user(token: str, db: AsyncSession) -> UserModel:
+    """
+    Strictly resolves the active user behind a bearer token sent to a public endpoint.
+    Raises 401 for an expired or invalid token (so the client refreshes it) and 403 for an
+    inactive account.
+    """
+    payload = await get_current_token_payload(token)
+    return await get_current_active_user(await get_current_user(payload, db))
 
 
 class RoleChecker:

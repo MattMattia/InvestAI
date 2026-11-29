@@ -171,7 +171,8 @@ async def test_viewer_gets_persisted_metrics_without_rewriting_them(env) -> None
     data = response.json()["data"]
     assert data["ticker"] == "NVDA"
     assert data["reference_price"] == 12345.5
-    assert data["data_source"] == "YAHOO_FINANCE"
+    # A partial payload does not relabel the calibrated metrics around it
+    assert data["data_source"] == "BYMA_CALIBRATED_10Y_ENGINE"
     assert data["cagr_annualized"] > 0
     assert await _stored_payload(session_factory) == persisted
 
@@ -215,7 +216,38 @@ async def test_get_metrics_after_background_price_sync(env) -> None:
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["reference_price"] == 15000.0
-    assert data["data_source"] == "YAHOO_FINANCE"
+    # Only the price is live; the 10Y metrics are still the calibrated ones
+    assert data["data_source"] == "BYMA_CALIBRATED_10Y_ENGINE"
+
+
+async def test_get_metrics_keeps_the_source_of_a_complete_stored_set(env, network_calls) -> None:
+    client, session_factory = env
+    admin = await _auth_headers(session_factory, UserRole.ADMIN)
+    await client.post(f"{SYNC_URL}?live=true", headers=admin)
+    headers = await _auth_headers(session_factory, UserRole.VIEWER)
+
+    response = await client.get(METRICS_URL, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["data"]["data_source"] == "YAHOO_FINANCE_V8_LIVE_10Y"
+
+
+async def test_get_metrics_falls_back_to_calibrated_for_malformed_stored_values(env) -> None:
+    client, session_factory = env
+    headers = await _auth_headers(session_factory, UserRole.VIEWER)
+    base = await PublicMarket10YProvider.fetch_live_or_calibrated_metrics("NVDA")
+    await _seed_asset(
+        session_factory,
+        {"cagr_annualized": "not-a-number", "data_points_count": [1], "reference_price": 12345.5},
+    )
+
+    response = await client.get(METRICS_URL, headers=headers)
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["cagr_annualized"] == base["cagr_annualized"]
+    assert data["data_points_count"] == base["data_points_count"]
+    assert data["reference_price"] == 12345.5
 
 
 async def test_get_metrics_ignores_stored_identity_and_null_fields(env) -> None:
