@@ -646,7 +646,12 @@ def _overlay_stored_metrics(
             "stored_metrics_dropped ticker=%s fields=%s", base.get("ticker"), sorted(invalid)
         )
         valid = {k: v for k, v in overlay.items() if k not in invalid}
+    try:
         return AssetFundamentalQuantMetricsDTO(**{**base, **_without_partial_provenance(valid)})
+    except ValidationError:
+        # A model-level rule blames no single field: serve the calibrated base unchanged
+        logger.warning("stored_metrics_ignored ticker=%s", base.get("ticker"))
+        return AssetFundamentalQuantMetricsDTO(**base)
 
 
 def _without_partial_provenance(overlay: dict[str, Any]) -> dict[str, Any]:

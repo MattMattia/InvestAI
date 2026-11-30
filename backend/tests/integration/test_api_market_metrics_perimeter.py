@@ -10,14 +10,17 @@ import httpx
 import pytest
 import pytest_asyncio
 from app.api.deps import get_db_session
+from app.api.v1.endpoints import market as market_endpoints
 from app.core.database import Base
 from app.core.security import create_access_token, get_password_hash
 from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.main import app
 from app.models.asset import AssetModel
 from app.models.user import UserModel
+from app.schemas.market_data import AssetFundamentalQuantMetricsDTO
 from app.schemas.user import UserRole
 from app.services.market_price_sync import MarketPriceSync
+from pydantic import model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -248,6 +251,33 @@ async def test_get_metrics_falls_back_to_calibrated_for_malformed_stored_values(
     assert data["cagr_annualized"] == base["cagr_annualized"]
     assert data["data_points_count"] == base["data_points_count"]
     assert data["reference_price"] == 12345.5
+
+
+class _RejectsHighSharpeDTO(AssetFundamentalQuantMetricsDTO):
+    """A model-level rule: its validation error has an empty loc, so no single field is blamed."""
+
+    @model_validator(mode="after")
+    def _reject_implausible_sharpe(self) -> "_RejectsHighSharpeDTO":
+        if self.sharpe_ratio > 50:
+            raise ValueError("implausible sharpe ratio")
+        return self
+
+
+async def test_get_metrics_falls_back_to_calibrated_on_model_level_errors(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, session_factory = env
+    headers = await _auth_headers(session_factory, UserRole.VIEWER)
+    monkeypatch.setattr(market_endpoints, "AssetFundamentalQuantMetricsDTO", _RejectsHighSharpeDTO)
+    base = await PublicMarket10YProvider.fetch_live_or_calibrated_metrics("NVDA")
+    await _seed_asset(session_factory, {"sharpe_ratio": 99.0, "reference_price": 12345.5})
+
+    response = await client.get(METRICS_URL, headers=headers)
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["sharpe_ratio"] == base["sharpe_ratio"]
+    assert data["reference_price"] == base["reference_price"]
 
 
 async def test_get_metrics_ignores_stored_identity_and_null_fields(env) -> None:
