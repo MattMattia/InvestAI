@@ -27,6 +27,14 @@ export type MarketCloseTriggerType =
   | "BACKTEST_SIMULATION";
 
 // Canonical Entity Contracts
+export interface HealthResponse {
+  status: string;
+  database: string;
+  latency_ms: number;
+  timestamp: string;
+  environment: string;
+}
+
 export interface User {
   id: string;
   email: string;

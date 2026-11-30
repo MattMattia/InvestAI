@@ -3,6 +3,7 @@
  * High-density institutional dark table for real-time BYMA market data.
  * Displays tickers, asset classifications, tabular pricing, semaphoric daily changes,
  * intradiary highs/lows, and volume with interactive row selection.
+ * The ticker button is the keyboard and screen reader path; the row click is a mouse shortcut.
  */
 
 import { ArrowDownRight, ArrowUpRight, Minus } from "lucide-react";
@@ -77,7 +78,17 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
                   >
                     {/* Ticker */}
                     <td className="py-3 px-4 font-bold text-white text-xs tracking-tight">
-                      {q.ticker}
+                      <button
+                        type="button"
+                        aria-current={isSelected ? "true" : undefined}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectTicker(q.ticker);
+                        }}
+                        className="rounded font-bold cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                      >
+                        {q.ticker}
+                      </button>
                     </td>
 
                     {/* Company / Instrument Name */}

@@ -18,7 +18,7 @@ import {
   Wallet,
 } from "lucide-react";
 import type React from "react";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useAuth } from "@/hooks/useAuth";
 import { usePortfolios } from "@/hooks/usePortfolios";
 import { formatMoney, parseDecimalSafe } from "@/lib/formatters";
@@ -39,6 +39,7 @@ export const PortfoliosView: React.FC<PortfoliosViewProps> = ({
   const { isAuthenticated, isTrader, isAdmin, isViewer } = useAuth();
   const { data: portfolios = [], isLoading, isError, error, refetch, isFetching } = usePortfolios();
 
+  const uid = useId();
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [profileFilter, setProfileFilter] = useState<string>("ALL");
   const [isCreateModalOpen, setIsCreateModalOpen] = useState<boolean>(false);
@@ -213,7 +214,11 @@ export const PortfoliosView: React.FC<PortfoliosViewProps> = ({
         <div className="flex flex-col sm:flex-row items-center gap-3">
           <div className="relative flex-1 w-full">
             <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <label htmlFor={`${uid}-search`} className="sr-only">
+              Buscar cartera por nombre
+            </label>
             <input
+              id={`${uid}-search`}
               type="text"
               placeholder="Buscar por nombre de cartera..."
               value={searchQuery}
@@ -224,7 +229,11 @@ export const PortfoliosView: React.FC<PortfoliosViewProps> = ({
 
           <div className="flex items-center gap-1.5 w-full sm:w-auto">
             <Filter className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            <label htmlFor={`${uid}-profile`} className="sr-only">
+              Filtrar por perfil
+            </label>
             <select
+              id={`${uid}-profile`}
               value={profileFilter}
               onChange={(e) => setProfileFilter(e.target.value)}
               className="bg-slate-900 border border-slate-800 text-slate-300 text-xs rounded-lg px-2.5 py-2 focus:outline-none focus:border-sky-500"

@@ -783,7 +783,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                     hasInsufficientCash
                       ? "bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700"
                       : side === "BUY"
-                        ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/20"
+                        ? "bg-emerald-700 hover:bg-emerald-800 text-white shadow-emerald-600/20"
                         : "bg-rose-600 hover:bg-rose-500 text-white shadow-rose-600/20"
                   }`}
                 >

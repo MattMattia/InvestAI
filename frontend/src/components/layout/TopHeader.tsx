@@ -4,8 +4,6 @@
  * and interactive session / RBAC profile controls.
  */
 
-import { useQuery } from "@tanstack/react-query";
-import axios from "axios";
 import {
   AlertCircle,
   ChevronRight,
@@ -17,8 +15,8 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { useAuth } from "@/hooks/useAuth";
+import { useSystemHealth } from "@/hooks/useSystem";
 import { navigateToPortfoliosList } from "@/lib/navigation";
-import { systemKeys } from "@/lib/queryKeys";
 import type { NavSection } from "./Sidebar";
 
 interface TopHeaderProps {
@@ -26,14 +24,6 @@ interface TopHeaderProps {
   portfolioId?: string | null;
   onOpenAuthModal: () => void;
   onOpenProfileModal?: () => void;
-}
-
-interface HealthResponse {
-  status: string;
-  database: string;
-  latency_ms: number;
-  timestamp: string;
-  environment: string;
 }
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
@@ -44,27 +34,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 }) => {
   const { user, isAuthenticated, isLoading: authLoading, logout, isAdmin, isTrader } = useAuth();
 
-  // Query Backend Health endpoint every 10 seconds with fallback
-  const healthQuery = useQuery({
-    queryKey: systemKeys.health(),
-    queryFn: async (): Promise<HealthResponse> => {
-      try {
-        const res = await axios.get<HealthResponse>("/health", {
-          headers: { Accept: "application/json" },
-        });
-        if (res.data && typeof res.data === "object" && typeof res.data.status === "string") {
-          return res.data;
-        }
-      } catch {
-        // Fallback
-      }
-      const directRes = await axios.get<HealthResponse>("http://127.0.0.1:8000/health", {
-        headers: { Accept: "application/json" },
-      });
-      return directRes.data;
-    },
-    refetchInterval: 10000,
-  });
+  const healthQuery = useSystemHealth();
 
   const sectionTitles: Record<NavSection, { title: string; subtitle: string }> = {
     portfolios: {

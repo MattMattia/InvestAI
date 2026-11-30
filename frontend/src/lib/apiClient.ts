@@ -199,13 +199,16 @@ apiClient.interceptors.response.use(
     }
 
     const requestUrl = originalRequest.url || "";
-    const isAuthEndpoint =
+    // Exact match for the probes: "/market/metrics/{ticker}" is a regular authenticated call.
+    const skipsSessionRefresh =
+      requestUrl === "/health" ||
+      requestUrl === "/metrics" ||
       requestUrl.includes("/auth/token") ||
       requestUrl.includes("/auth/refresh") ||
       requestUrl.includes("/auth/register");
 
-    // If 401 and not an authentication endpoint
-    if (error.response?.status === 401 && !isAuthEndpoint) {
+    // A 401 from an auth endpoint or a system probe says nothing about the user session
+    if (error.response?.status === 401 && !skipsSessionRefresh) {
       if (originalRequest._retry) {
         // Already retried once and still 401: clear session
         authStorage.clearTokens();

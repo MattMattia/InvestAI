@@ -320,8 +320,12 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({ portfolio, fxC
         {/* SVG Interactive Donut Chart */}
         <div className="md:col-span-5 flex flex-col items-center justify-center relative p-2">
           <div className="relative w-52 h-52 flex items-center justify-center">
-            <svg viewBox="0 0 160 160" className="w-full h-full -rotate-90 transform">
-              <title>Portfolio allocation donut chart</title>
+            {/* Decorative: the breakdown list below carries the same data and the controls */}
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 160 160"
+              className="w-full h-full -rotate-90 transform"
+            >
               <circle cx="80" cy="80" r="64" fill="transparent" stroke="#1e293b" strokeWidth="24" />
               {donutSegments.map((segment) => {
                 const isHovered = activeSlice?.key === segment.key;
@@ -336,18 +340,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({ portfolio, fxC
                     strokeWidth={isHovered ? 26 : 22}
                     strokeDasharray={segment.strokeDasharray}
                     strokeDashoffset={segment.strokeDashoffset}
-                    className="cursor-pointer transition-all duration-200 hover:opacity-90"
-                    role="option"
-                    tabIndex={0}
-                    aria-label={segment.label}
-                    onMouseEnter={() => setHoveredSlice(segment)}
-                    onClick={() => setClickedSlice(segment)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setClickedSlice(segment);
-                      }
-                    }}
+                    className="transition-all duration-200"
                   />
                 );
               })}
@@ -429,7 +422,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({ portfolio, fxC
                           </span>
                         )}
                         {slice.count > 0 && viewMode !== "asset" && slice.key !== "CASH" && (
-                          <span className="text-[10px] text-slate-500 flex-shrink-0">
+                          <span className="text-[10px] text-slate-400 flex-shrink-0">
                             ({slice.count} {slice.count === 1 ? "activo" : "activos"})
                           </span>
                         )}
@@ -484,7 +477,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({ portfolio, fxC
         </div>
         <div className="flex items-center justify-between text-[11px] text-slate-400 mt-1.5 px-0.5">
           <span>Total Consolidado Cartera: {formatCurrency(totalValueArs)}</span>
-          <span className="text-slate-500 font-medium">100% Ponderado</span>
+          <span className="text-slate-400 font-medium">100% Ponderado</span>
         </div>
       </div>
     </div>

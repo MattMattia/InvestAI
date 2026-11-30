@@ -28,7 +28,8 @@ export const IngestionSummaryCard: React.FC<IngestionSummaryCardProps> = ({
   onUploadAnother,
   onNavigateToPortfolio,
 }) => {
-  const hasWarnings = (result.warnings && result.warnings.length > 0) || false;
+  const warnings = result.warnings ?? [];
+  const portfolioId = result.portfolio_id;
   const reconciliation = result.reconciliation;
 
   return (
@@ -66,10 +67,10 @@ export const IngestionSummaryCard: React.FC<IngestionSummaryCardProps> = ({
           </div>
         </div>
 
-        {result.portfolio_id && (
+        {portfolioId && (
           <button
             type="button"
-            onClick={() => onNavigateToPortfolio(result.portfolio_id!)}
+            onClick={() => onNavigateToPortfolio(portfolioId)}
             className="px-4 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 text-white font-medium text-xs shadow-lg shadow-sky-600/20 transition-all flex items-center justify-center gap-2 group self-start sm:self-auto"
           >
             <span>Ver Cartera Impactada</span>
@@ -178,14 +179,14 @@ export const IngestionSummaryCard: React.FC<IngestionSummaryCardProps> = ({
       )}
 
       {/* Warnings Section (if any) */}
-      {hasWarnings && (
+      {warnings.length > 0 && (
         <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-800/40 text-xs text-amber-300 space-y-1.5">
           <div className="flex items-center gap-2 font-semibold">
             <AlertTriangle className="h-4 w-4 text-amber-400" />
             <span>Advertencias durante el saneamiento contable:</span>
           </div>
           <ul className="list-disc list-inside space-y-1 text-amber-200/90 font-mono text-[11px] pl-1">
-            {result.warnings!.map((w) => (
+            {warnings.map((w) => (
               <li key={w}>{w}</li>
             ))}
           </ul>
@@ -208,10 +209,10 @@ export const IngestionSummaryCard: React.FC<IngestionSummaryCardProps> = ({
             <RotateCcw className="h-3.5 w-3.5" />
             <span>Cargar Otro Extracto</span>
           </button>
-          {result.portfolio_id && (
+          {portfolioId && (
             <button
               type="button"
-              onClick={() => onNavigateToPortfolio(result.portfolio_id!)}
+              onClick={() => onNavigateToPortfolio(portfolioId)}
               className="w-full sm:w-auto px-4 py-2 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/40 text-xs font-medium transition-colors flex items-center justify-center gap-2"
             >
               <Briefcase className="h-3.5 w-3.5" />

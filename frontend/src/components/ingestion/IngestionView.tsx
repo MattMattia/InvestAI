@@ -17,7 +17,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useAuth } from "@/hooks/useAuth";
 import { usePortfolios } from "@/hooks/usePortfolios";
 import { ApiError, extractErrorMessage } from "@/lib/apiClient";
@@ -41,6 +41,7 @@ const SAMPLE_BALANZ_CSV_CONTENT = [
 export const IngestionView: React.FC = () => {
   const { isAuthenticated, isTrader, isAdmin, user } = useAuth();
   const queryClient = useQueryClient();
+  const portfolioSelectId = useId();
 
   const { data: portfolios = [], isLoading: portfoliosLoading } = usePortfolios();
 
@@ -271,7 +272,7 @@ export const IngestionView: React.FC = () => {
                     <Sparkles className="h-3 w-3" />
                     Precargar Extracto Demo Balanz
                   </button>
-                  <span className="text-[11px] font-mono text-slate-500">
+                  <span className="text-[11px] font-mono text-slate-400">
                     CSV • XLSX (hasta 10 MB)
                   </span>
                 </div>
@@ -342,13 +343,13 @@ export const IngestionView: React.FC = () => {
               ) : (
                 <div className="space-y-2">
                   <label
-                    htmlFor="portfolio-selector"
+                    htmlFor={portfolioSelectId}
                     className="text-xs text-slate-300 block font-medium"
                   >
                     Seleccionar portafolio:
                   </label>
                   <select
-                    id="portfolio-selector"
+                    id={portfolioSelectId}
                     value={selectedPortfolioId}
                     onChange={(e) => setSelectedPortfolioId(e.target.value)}
                     disabled={!canUpload || isUploading}

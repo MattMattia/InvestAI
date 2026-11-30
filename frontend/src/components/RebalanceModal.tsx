@@ -1,6 +1,6 @@
-﻿import { AlertTriangle, ArrowRight, CheckCircle2, Scale, X } from "lucide-react";
+import { AlertTriangle, ArrowRight, CheckCircle2, Scale, X } from "lucide-react";
 import type React from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { extractErrorMessage } from "../lib/apiClient";
 import type {
   Holding,
@@ -22,6 +22,7 @@ export const RebalanceModal: React.FC<RebalanceModalProps> = ({
   holdings,
   onGeneratePlan,
 }) => {
+  const uid = useId();
   const [targets, setTargets] = useState<TargetAllocationInput[]>([]);
   const [plan, setPlan] = useState<RebalancePlan | null>(null);
   const [loading, setLoading] = useState(false);
@@ -43,16 +44,8 @@ export const RebalanceModal: React.FC<RebalanceModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleWeightChange = (index: number, val: number) => {
-    const updated = [...targets];
-    updated[index].target_weight = val;
-    setTargets(updated);
-  };
-
-  const handleBandChange = (index: number, val: number) => {
-    const updated = [...targets];
-    updated[index].tolerance_band = val;
-    setTargets(updated);
+  const updateTarget = (ticker: string, changes: Partial<TargetAllocationInput>) => {
+    setTargets((current) => current.map((t) => (t.ticker === ticker ? { ...t, ...changes } : t)));
   };
 
   const totalTargetWeight = targets.reduce((acc, t) => acc + (t.target_weight || 0), 0);
@@ -105,6 +98,7 @@ export const RebalanceModal: React.FC<RebalanceModalProps> = ({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Cerrar rebalanceo"
             className="text-slate-400 hover:text-white p-1 rounded transition"
           >
             <X className="w-5 h-5" />
@@ -139,7 +133,7 @@ export const RebalanceModal: React.FC<RebalanceModalProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-700/60">
-                  {targets.map((t, idx) => {
+                  {targets.map((t) => {
                     const h = holdings.find((item) => item.asset_ticker === t.ticker);
                     return (
                       <tr key={t.ticker}>
@@ -148,26 +142,40 @@ export const RebalanceModal: React.FC<RebalanceModalProps> = ({
                           {h?.weight_pct ? `${h.weight_pct.toFixed(1)}%` : "0.0%"}
                         </td>
                         <td className="py-2.5 px-3">
+                          <label htmlFor={`${uid}-weight-${t.ticker}`} className="sr-only">
+                            Ponderación objetivo de {t.ticker} (%)
+                          </label>
                           <input
+                            id={`${uid}-weight-${t.ticker}`}
                             type="number"
                             min="0"
                             max="100"
                             step="0.5"
                             value={t.target_weight}
                             onChange={(e) =>
-                              handleWeightChange(idx, parseFloat(e.target.value) || 0)
+                              updateTarget(t.ticker, {
+                                target_weight: parseFloat(e.target.value) || 0,
+                              })
                             }
                             className="w-24 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-white font-mono focus:outline-none focus:border-sky-500"
                           />
                         </td>
                         <td className="py-2.5 px-3">
+                          <label htmlFor={`${uid}-band-${t.ticker}`} className="sr-only">
+                            Banda de tolerancia de {t.ticker} (%)
+                          </label>
                           <input
+                            id={`${uid}-band-${t.ticker}`}
                             type="number"
                             min="0"
                             max="20"
                             step="0.5"
                             value={t.tolerance_band}
-                            onChange={(e) => handleBandChange(idx, parseFloat(e.target.value) || 0)}
+                            onChange={(e) =>
+                              updateTarget(t.ticker, {
+                                tolerance_band: parseFloat(e.target.value) || 0,
+                              })
+                            }
                             className="w-20 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-white font-mono focus:outline-none focus:border-sky-500"
                           />
                         </td>

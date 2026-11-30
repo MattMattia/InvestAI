@@ -541,7 +541,7 @@ export const PortfolioDetailView: React.FC<PortfolioDetailViewProps> = ({ portfo
                     <button
                       type="submit"
                       disabled={!canManage || isSavingManagement}
-                      className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                      className="px-5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
                     >
                       {isSavingManagement && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                       <span>Aplicar Movimiento en Caja</span>

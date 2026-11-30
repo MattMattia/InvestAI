@@ -1,4 +1,4 @@
-﻿import { AlertTriangle, CheckCircle2, Info, Play, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, Play, ShieldAlert, ShieldCheck } from "lucide-react";
 import type React from "react";
 import type { RiskAssessmentReport, RuleResult } from "../types/portfolio";
 
@@ -61,7 +61,7 @@ export const RiskAlertsPanel: React.FC<RiskAlertsPanelProps> = ({
           type="button"
           onClick={onEvaluate}
           disabled={loading}
-          className="flex items-center space-x-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-4 py-2 rounded-lg transition shadow-md shadow-emerald-700/20"
+          className="flex items-center space-x-1.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-semibold px-4 py-2 rounded-lg transition shadow-md shadow-emerald-700/20"
         >
           <Play className="w-3.5 h-3.5 fill-current" />
           <span>{loading ? "Evaluando..." : "Evaluar Riesgo en Vivo"}</span>

@@ -4,8 +4,7 @@
  * Portfolios Dashboard, System Health Diagnostics, and Prometheus Telemetry.
  */
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import axios from "axios";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   BarChart3,
@@ -21,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import type React from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { AuthModal } from "@/components/auth/AuthModal";
 import { IngestionView } from "@/components/ingestion/IngestionView";
 import { AppLayout } from "@/components/layout/AppLayout";
@@ -29,18 +28,11 @@ import { MarketDataView } from "@/components/market/MarketDataView";
 import { PortfolioDetailView } from "@/components/portfolios/PortfolioDetailView";
 import { PortfoliosView } from "@/components/portfolios/PortfoliosView";
 import { usePortfolios } from "@/hooks/usePortfolios";
+import { useSystemHealth, useSystemMetrics } from "@/hooks/useSystem";
 import { authStorage } from "@/lib/authStorage";
 import { useHashRoute } from "@/lib/navigation";
-import { marketKeys, systemKeys } from "@/lib/queryKeys";
+import { marketKeys } from "@/lib/queryKeys";
 import { marketService } from "@/services/marketService";
-
-interface HealthResponse {
-  status: string;
-  database: string;
-  latency_ms: number;
-  timestamp: string;
-  environment: string;
-}
 
 interface ParsedMetricSample {
   name: string;
@@ -179,6 +171,16 @@ function parsePrometheusPayload(rawText: string): {
   };
 }
 
+// Raw OpenMetrics output repeats lines (blank ones at least): key = text + occurrence number.
+function withUniqueKeys(lines: string[]): { key: string; line: string }[] {
+  const seen = new Map<string, number>();
+  return lines.map((line) => {
+    const occurrence = seen.get(line) ?? 0;
+    seen.set(line, occurrence + 1);
+    return { key: `${line}#${occurrence}`, line };
+  });
+}
+
 export const App: React.FC = () => {
   const {
     section: activeSection,
@@ -189,6 +191,7 @@ export const App: React.FC = () => {
 
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
   const [metricsFilter, setMetricsFilter] = useState<string>("");
+  const metricsFilterId = useId();
   const [showRawMetrics, setShowRawMetrics] = useState<boolean>(false);
   const [syncSuccessBanner, setSyncSuccessBanner] = useState<string | null>(null);
 
@@ -211,54 +214,8 @@ export const App: React.FC = () => {
     });
   }, [queryClient]);
 
-  // Query Backend Health endpoint with direct fallback if proxy wasn't hot-reloaded
-  const healthQuery = useQuery({
-    queryKey: systemKeys.health(),
-    queryFn: async (): Promise<HealthResponse> => {
-      try {
-        const res = await axios.get<HealthResponse>("/health", {
-          headers: { Accept: "application/json" },
-        });
-        if (res.data && typeof res.data === "object" && typeof res.data.status === "string") {
-          return res.data;
-        }
-      } catch {
-        // Fallback to direct backend URL
-      }
-      const directRes = await axios.get<HealthResponse>("http://127.0.0.1:8000/health", {
-        headers: { Accept: "application/json" },
-      });
-      return directRes.data;
-    },
-    refetchInterval: 10000,
-  });
-
-  // Query Prometheus Metrics endpoint with defensive HTML detection & direct fallback
-  const metricsQuery = useQuery({
-    queryKey: systemKeys.metrics(),
-    queryFn: async (): Promise<string> => {
-      try {
-        const res = await axios.get<string>("/metrics", {
-          responseType: "text",
-        });
-        if (
-          typeof res.data === "string" &&
-          !res.data.trim().toLowerCase().startsWith("<!doctype") &&
-          !res.data.trim().toLowerCase().startsWith("<html")
-        ) {
-          return res.data;
-        }
-      } catch {
-        // Fallback to direct backend URL
-      }
-      const directRes = await axios.get<string>("http://127.0.0.1:8000/metrics", {
-        responseType: "text",
-      });
-      return directRes.data;
-    },
-    enabled: activeSection === "metrics" || activeSection === "health",
-    refetchInterval: 15000,
-  });
+  const healthQuery = useSystemHealth();
+  const metricsQuery = useSystemMetrics(activeSection === "metrics" || activeSection === "health");
 
   const hasAccessToken = !!authStorage.getAccessToken();
   const hasRefreshToken = !!authStorage.getRefreshToken();
@@ -284,11 +241,12 @@ export const App: React.FC = () => {
   }, [parsedMetrics.samples, metricsFilter]);
 
   const filteredRawLines = useMemo(() => {
-    if (!parsedMetrics.rawLines.length) return [];
-    if (!metricsFilter.trim()) return parsedMetrics.rawLines.slice(0, 150);
-    return parsedMetrics.rawLines.filter((line) =>
-      line.toLowerCase().includes(metricsFilter.toLowerCase()),
-    );
+    const lines = metricsFilter.trim()
+      ? parsedMetrics.rawLines.filter((line) =>
+          line.toLowerCase().includes(metricsFilter.toLowerCase()),
+        )
+      : parsedMetrics.rawLines.slice(0, 150);
+    return withUniqueKeys(lines);
   }, [parsedMetrics.rawLines, metricsFilter]);
 
   const handleFullSubsystemSync = async () => {
@@ -625,7 +583,11 @@ export const App: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-3">
+              <label htmlFor={metricsFilterId} className="sr-only">
+                Filtrar series de métricas
+              </label>
               <input
+                id={metricsFilterId}
                 type="text"
                 placeholder="Filtrar serie o etiqueta..."
                 value={metricsFilter}
@@ -800,9 +762,9 @@ export const App: React.FC = () => {
 
               {showRawMetrics && (
                 <div className="p-4 bg-slate-950 border-t border-slate-800 max-h-[320px] overflow-y-auto font-mono text-xs space-y-1">
-                  {filteredRawLines.map((line) => (
+                  {filteredRawLines.map(({ key, line }) => (
                     <div
-                      key={line}
+                      key={key}
                       className={
                         line.startsWith("# HELP")
                           ? "text-sky-400 font-semibold mt-2"

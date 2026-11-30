@@ -142,6 +142,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, initialMo
   };
 
   const handleFillDemoCredentials = () => {
+    // Public demo account created by backend/scripts/seed_smoke_test.py, not a real secret.
     setEmail("demo@investai.com");
     setPassword("InvestAI2026!");
     setErrorMessage(null);
