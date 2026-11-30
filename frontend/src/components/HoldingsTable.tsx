@@ -1,4 +1,4 @@
-﻿import { ArrowDownRight, ArrowUpRight, Plus, Trash2 } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, Plus, Trash2 } from "lucide-react";
 import type React from "react";
 import { useId, useState } from "react";
 import type { Holding, HoldingCreatePayload } from "../types/portfolio";

@@ -1,4 +1,4 @@
-﻿import { AlertCircle, CheckCircle2, FileSpreadsheet, UploadCloud, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, FileSpreadsheet, UploadCloud, X } from "lucide-react";
 import type React from "react";
 import { useRef, useState } from "react";
 import { extractErrorMessage } from "../lib/apiClient";
