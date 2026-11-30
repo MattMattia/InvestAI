@@ -80,6 +80,22 @@ jobs:
   backend-ci:
     name: Backend (ruff + pytest)
     runs-on: ubuntu-latest
+    # Integration tests run on PostgreSQL 16 (ADR-0007). Ephemeral service; postgres/postgres
+    # are public test values, not secrets. Image pinned by index digest (zizmor: unpinned-images).
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: investai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d investai_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,6 +121,8 @@ jobs:
         working-directory: backend
         env:
           PYTHONPATH: .
+          # The harness copies it into DATABASE_URL before importing the app (D6).
+          TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/investai_test
         run: python -m pytest -q
 
   api-contract:

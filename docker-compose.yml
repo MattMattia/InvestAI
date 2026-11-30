@@ -2,10 +2,15 @@ version: "3.8"
 
 services:
   # ==========================================
-  # Database Service: PostgreSQL 15
+  # Database Service: PostgreSQL 16
+  # investai_db holds development data (rebuilt by backend/scripts/seed_smoke_test.py);
+  # investai_test is created by docker/postgres-init/ for the pytest harness (ADR-0007).
+  # Init scripts run only on a fresh volume. PostgreSQL 16 cannot start on a 15 volume: recreate
+  # it once with `docker compose down -v` (deletes local data), `docker compose up -d db`, then
+  # re-run the seed from backend/.
   # ==========================================
   db:
-    image: postgres:15-alpine
+    image: postgres:16-alpine
     container_name: investai_db
     restart: unless-stopped
     environment:
@@ -16,6 +21,7 @@ services:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-investai_db}"]
       interval: 5s
