@@ -1,15 +1,15 @@
 """
 Pruebas de integración para la persistencia de series temporales, deduplicación e InMemoryQuoteCache (Módulo 6 - Fase 3).
-Utiliza SQLite en memoria (aiosqlite) y verifica la integridad relacional de MarketBarModel,
+Corre sobre el harness compartido de ``tests/conftest.py`` (PostgreSQL con ``TEST_DATABASE_URL``;
+si no, SQLite en memoria, ADR-0007) y verifica la integridad relacional de MarketBarModel,
 el servicio MarketHistoryService y el ciclo de vida del caché.
 """
 
 import asyncio
-import unittest
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
-from app.core.database import Base
+import pytest
 from app.domain.services.market_connector import BaseMarketConnector
 from app.domain.services.market_history_service import MarketHistoryService
 from app.infrastructure.db.models.market_data import MarketBarModel
@@ -17,8 +17,11 @@ from app.infrastructure.market_data.quote_cache import InMemoryQuoteCache
 from app.schemas.market_data import MarketBarDTO, MarketQuoteDTO, Timeframe
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+pytestmark = pytest.mark.integration
+
+SessionFactory = async_sessionmaker[AsyncSession]
 
 
 class MockMarketConnector(BaseMarketConnector):
@@ -67,197 +70,182 @@ class MockMarketConnector(BaseMarketConnector):
         return bars
 
 
-class TestMarketPersistenceIntegration(unittest.IsolatedAsyncioTestCase):
-    """Suite de integración con base de datos en memoria para el subsistema de datos de mercado."""
+async def test_direct_market_bar_model_crud_and_unique_constraint(
+    session_factory: SessionFactory,
+) -> None:
+    """Valida inserción, consulta y enforcement de la constraint única en MarketBarModel."""
+    ts = datetime(2026, 10, 8, 15, 0, 0, tzinfo=UTC)
 
-    async def asyncSetUp(self) -> None:
-        self.engine = create_async_engine(
-            "sqlite+aiosqlite:///:memory:",
-            poolclass=StaticPool,
-            connect_args={"check_same_thread": False},
+    # 1. Inserción exitosa
+    async with session_factory() as session:
+        bar = MarketBarModel(
+            ticker="AL30",
+            timeframe="1d",
+            timestamp=ts,
+            open_price=Decimal("120000.00"),
+            high_price=Decimal("125000.00"),
+            low_price=Decimal("119000.00"),
+            close_price=Decimal("124000.00"),
+            volume=Decimal("500000"),
+            vwap=Decimal("122500.00"),
         )
-        async with self.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        session.add(bar)
+        await session.commit()
 
-        self.SessionLocal = async_sessionmaker(
-            bind=self.engine,
-            class_=AsyncSession,
-            expire_on_commit=False,
+    # 2. Lectura en nueva sesión
+    async with session_factory() as session:
+        stmt = select(MarketBarModel).where(MarketBarModel.ticker == "AL30")
+        result = await session.execute(stmt)
+        persisted = result.scalar_one_or_none()
+        assert persisted is not None
+        assert persisted.ticker == "AL30"
+        assert persisted.close_price == Decimal("124000.00")
+        assert persisted.timeframe == "1d"
+
+    # 3. Violación de UniqueConstraint (mismo ticker, timeframe y timestamp)
+    async with session_factory() as session:
+        duplicate_bar = MarketBarModel(
+            ticker="AL30",
+            timeframe="1d",
+            timestamp=ts,
+            open_price=Decimal("120000.00"),
+            high_price=Decimal("125000.00"),
+            low_price=Decimal("119000.00"),
+            close_price=Decimal("124000.00"),
+            volume=Decimal("500000"),
+        )
+        session.add(duplicate_bar)
+        with pytest.raises(IntegrityError):
+            await session.commit()
+
+
+async def test_market_history_service_first_fetch_and_second_cached_read(
+    session_factory: SessionFactory,
+) -> None:
+    """Valida que la primera consulta invoque al conector y la segunda idéntica use la base de datos."""
+    mock_connector = MockMarketConnector()
+
+    start = date(2026, 10, 1)
+    end = date(2026, 10, 3)  # 3 días: 1, 2, 3
+
+    async with session_factory() as session:
+        service = MarketHistoryService(connector=mock_connector, session=session)
+
+        # Primera consulta: base vacía -> debe consultar conector
+        bars_first = await service.get_or_fetch_bars(
+            ticker="GGAL",
+            start_date=start,
+            end_date=end,
+            timeframe=Timeframe.D1,
+        )
+        await session.commit()
+
+        assert len(bars_first) == 3
+        assert mock_connector.bars_calls == 1
+        for b in bars_first:
+            assert isinstance(b, MarketBarDTO)
+            assert b.timestamp.tzinfo == UTC
+
+        # Verificar que se hayan persistido en base de datos
+        stmt = select(MarketBarModel).where(MarketBarModel.ticker == "GGAL")
+        res_db = await session.execute(stmt)
+        assert len(list(res_db.scalars().all())) == 3
+
+        # Segunda consulta: idéntica -> debe resolver desde base de datos sin llamar al conector
+        bars_second = await service.get_or_fetch_bars(
+            ticker="GGAL",
+            start_date=start,
+            end_date=end,
+            timeframe=Timeframe.D1,
+        )
+        assert len(bars_second) == 3
+        assert mock_connector.bars_calls == 1  # No incrementó
+
+
+async def test_market_history_service_partial_overlap_delta_ingestion(
+    session_factory: SessionFactory,
+) -> None:
+    """Valida que una consulta con solapamiento parcial solo inserte las barras delta nuevas."""
+    mock_connector = MockMarketConnector()
+
+    # Ingesta inicial: días 1 a 3
+    start_1 = date(2026, 10, 1)
+    end_1 = date(2026, 10, 3)
+
+    async with session_factory() as session:
+        service = MarketHistoryService(connector=mock_connector, session=session)
+        await service.get_or_fetch_bars("AAPL", start_1, end_1)
+        await session.commit()
+        assert mock_connector.bars_calls == 1
+
+        # Segunda consulta con rango extendido: días 1 a 5 (días 4 y 5 son nuevos)
+        start_2 = date(2026, 10, 1)
+        end_2 = date(2026, 10, 5)
+
+        bars_extended = await service.get_or_fetch_bars("AAPL", start_2, end_2)
+        await session.commit()
+
+        # Debe haber llamado al conector por segunda vez para traer el rango solicitado
+        assert mock_connector.bars_calls == 2
+        # Pero en base de datos debe haber exactamente 5 barras sin duplicados
+        assert len(bars_extended) == 5
+
+        stmt = select(MarketBarModel).where(MarketBarModel.ticker == "AAPL")
+        res_all = await session.execute(stmt)
+        db_bars = list(res_all.scalars().all())
+        assert len(db_bars) == 5
+
+
+async def test_in_memory_quote_cache_lifecycle(session_factory: SessionFactory) -> None:
+    """Valida hit, expiración por TTL y limpieza en InMemoryQuoteCache."""
+    cache = InMemoryQuoteCache(ttl_seconds=0.1)
+
+    quote = MarketQuoteDTO(
+        ticker="YPFD",
+        price=Decimal("25000.00"),
+        timestamp=datetime.now(UTC),
+    )
+
+    # Set y Hit inmediato
+    await cache.set("ypfd", quote)
+    cached = await cache.get("YPFD")
+    assert cached is not None
+    assert cached.price == Decimal("25000.00")
+
+    # Esperar expiración
+    await asyncio.sleep(0.12)
+    expired = await cache.get("YPFD")
+    assert expired is None
+
+    # Clear
+    await cache.set("YPFD", quote)
+    await cache.clear()
+    assert await cache.get("YPFD") is None
+
+
+async def test_market_history_service_quote_caching(session_factory: SessionFactory) -> None:
+    """Valida que get_quote_with_cache sirva cotizaciones desde el caché tras la primera llamada."""
+    mock_connector = MockMarketConnector()
+    cache = InMemoryQuoteCache(ttl_seconds=60.0)
+
+    async with session_factory() as session:
+        service = MarketHistoryService(
+            connector=mock_connector,
+            session=session,
+            cache=cache,
         )
 
-    async def asyncTearDown(self) -> None:
-        await self.engine.dispose()
+        # Primer llamada: cache miss -> consulta al conector
+        q1 = await service.get_quote_with_cache("GGAL")
+        assert mock_connector.quote_calls == 1
+        assert q1.ticker == "GGAL"
 
-    async def test_direct_market_bar_model_crud_and_unique_constraint(self) -> None:
-        """Valida inserción, consulta y enforcement de la constraint única en MarketBarModel."""
-        ts = datetime(2026, 10, 8, 15, 0, 0, tzinfo=UTC)
+        # Segunda llamada: cache hit -> sin nueva llamada al conector
+        q2 = await service.get_quote_with_cache("GGAL")
+        assert mock_connector.quote_calls == 1
+        assert q2.ticker == "GGAL"
 
-        # 1. Inserción exitosa
-        async with self.SessionLocal() as session:
-            bar = MarketBarModel(
-                ticker="AL30",
-                timeframe="1d",
-                timestamp=ts,
-                open_price=Decimal("120000.00"),
-                high_price=Decimal("125000.00"),
-                low_price=Decimal("119000.00"),
-                close_price=Decimal("124000.00"),
-                volume=Decimal("500000"),
-                vwap=Decimal("122500.00"),
-            )
-            session.add(bar)
-            await session.commit()
-
-        # 2. Lectura en nueva sesión
-        async with self.SessionLocal() as session:
-            stmt = select(MarketBarModel).where(MarketBarModel.ticker == "AL30")
-            result = await session.execute(stmt)
-            persisted = result.scalar_one_or_none()
-            self.assertIsNotNone(persisted)
-            self.assertEqual(persisted.ticker, "AL30")
-            self.assertEqual(persisted.close_price, Decimal("124000.00"))
-            self.assertEqual(persisted.timeframe, "1d")
-
-        # 3. Violación de UniqueConstraint (mismo ticker, timeframe y timestamp)
-        async with self.SessionLocal() as session:
-            duplicate_bar = MarketBarModel(
-                ticker="AL30",
-                timeframe="1d",
-                timestamp=ts,
-                open_price=Decimal("120000.00"),
-                high_price=Decimal("125000.00"),
-                low_price=Decimal("119000.00"),
-                close_price=Decimal("124000.00"),
-                volume=Decimal("500000"),
-            )
-            session.add(duplicate_bar)
-            with self.assertRaises(IntegrityError):
-                await session.commit()
-
-    async def test_market_history_service_first_fetch_and_second_cached_read(self) -> None:
-        """Valida que la primera consulta invoque al conector y la segunda idéntica use la base de datos."""
-        mock_connector = MockMarketConnector()
-
-        start = date(2026, 10, 1)
-        end = date(2026, 10, 3)  # 3 días: 1, 2, 3
-
-        async with self.SessionLocal() as session:
-            service = MarketHistoryService(connector=mock_connector, session=session)
-
-            # Primera consulta: base vacía -> debe consultar conector
-            bars_first = await service.get_or_fetch_bars(
-                ticker="GGAL",
-                start_date=start,
-                end_date=end,
-                timeframe=Timeframe.D1,
-            )
-            await session.commit()
-
-            self.assertEqual(len(bars_first), 3)
-            self.assertEqual(mock_connector.bars_calls, 1)
-            for b in bars_first:
-                self.assertIsInstance(b, MarketBarDTO)
-                self.assertEqual(b.timestamp.tzinfo, UTC)
-
-            # Verificar que se hayan persistido en base de datos
-            stmt = select(MarketBarModel).where(MarketBarModel.ticker == "GGAL")
-            res_db = await session.execute(stmt)
-            self.assertEqual(len(list(res_db.scalars().all())), 3)
-
-            # Segunda consulta: idéntica -> debe resolver desde base de datos sin llamar al conector
-            bars_second = await service.get_or_fetch_bars(
-                ticker="GGAL",
-                start_date=start,
-                end_date=end,
-                timeframe=Timeframe.D1,
-            )
-            self.assertEqual(len(bars_second), 3)
-            self.assertEqual(mock_connector.bars_calls, 1)  # No incrementó
-
-    async def test_market_history_service_partial_overlap_delta_ingestion(self) -> None:
-        """Valida que una consulta con solapamiento parcial solo inserte las barras delta nuevas."""
-        mock_connector = MockMarketConnector()
-
-        # Ingesta inicial: días 1 a 3
-        start_1 = date(2026, 10, 1)
-        end_1 = date(2026, 10, 3)
-
-        async with self.SessionLocal() as session:
-            service = MarketHistoryService(connector=mock_connector, session=session)
-            await service.get_or_fetch_bars("AAPL", start_1, end_1)
-            await session.commit()
-            self.assertEqual(mock_connector.bars_calls, 1)
-
-            # Segunda consulta con rango extendido: días 1 a 5 (días 4 y 5 son nuevos)
-            start_2 = date(2026, 10, 1)
-            end_2 = date(2026, 10, 5)
-
-            bars_extended = await service.get_or_fetch_bars("AAPL", start_2, end_2)
-            await session.commit()
-
-            # Debe haber llamado al conector por segunda vez para traer el rango solicitado
-            self.assertEqual(mock_connector.bars_calls, 2)
-            # Pero en base de datos debe haber exactamente 5 barras sin duplicados
-            self.assertEqual(len(bars_extended), 5)
-
-            stmt = select(MarketBarModel).where(MarketBarModel.ticker == "AAPL")
-            res_all = await session.execute(stmt)
-            db_bars = list(res_all.scalars().all())
-            self.assertEqual(len(db_bars), 5)
-
-    async def test_in_memory_quote_cache_lifecycle(self) -> None:
-        """Valida hit, expiración por TTL y limpieza en InMemoryQuoteCache."""
-        cache = InMemoryQuoteCache(ttl_seconds=0.1)
-
-        quote = MarketQuoteDTO(
-            ticker="YPFD",
-            price=Decimal("25000.00"),
-            timestamp=datetime.now(UTC),
-        )
-
-        # Set y Hit inmediato
-        await cache.set("ypfd", quote)
-        cached = await cache.get("YPFD")
-        self.assertIsNotNone(cached)
-        self.assertEqual(cached.price, Decimal("25000.00"))
-
-        # Esperar expiración
-        await asyncio.sleep(0.12)
-        expired = await cache.get("YPFD")
-        self.assertIsNone(expired)
-
-        # Clear
-        await cache.set("YPFD", quote)
-        await cache.clear()
-        self.assertIsNone(await cache.get("YPFD"))
-
-    async def test_market_history_service_quote_caching(self) -> None:
-        """Valida que get_quote_with_cache sirva cotizaciones desde el caché tras la primera llamada."""
-        mock_connector = MockMarketConnector()
-        cache = InMemoryQuoteCache(ttl_seconds=60.0)
-
-        async with self.SessionLocal() as session:
-            service = MarketHistoryService(
-                connector=mock_connector,
-                session=session,
-                cache=cache,
-            )
-
-            # Primer llamada: cache miss -> consulta al conector
-            q1 = await service.get_quote_with_cache("GGAL")
-            self.assertEqual(mock_connector.quote_calls, 1)
-            self.assertEqual(q1.ticker, "GGAL")
-
-            # Segunda llamada: cache hit -> sin nueva llamada al conector
-            q2 = await service.get_quote_with_cache("GGAL")
-            self.assertEqual(mock_connector.quote_calls, 1)
-            self.assertEqual(q2.ticker, "GGAL")
-
-            # Ticker distinto: cache miss -> nueva llamada
-            q3 = await service.get_quote_with_cache("AL30")
-            self.assertEqual(mock_connector.quote_calls, 2)
-            self.assertEqual(q3.ticker, "AL30")
-
-
-if __name__ == "__main__":
-    unittest.main()
+        # Ticker distinto: cache miss -> nueva llamada
+        q3 = await service.get_quote_with_cache("AL30")
+        assert mock_connector.quote_calls == 2
+        assert q3.ticker == "AL30"
