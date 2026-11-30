@@ -21,8 +21,13 @@ from __future__ import annotations
 
 import os
 
+from tests.db_guard import assert_test_database_url
+
 TEST_DATABASE_URL: str | None = os.environ.get("TEST_DATABASE_URL") or None
 SQLITE_MEMORY_URL = "sqlite+aiosqlite:///:memory:"
+# Validated before DATABASE_URL is pinned, so no app code ever sees a non-test database (D9).
+if TEST_DATABASE_URL is not None:
+    assert_test_database_url(TEST_DATABASE_URL)
 # Deliberately overrides any developer DATABASE_URL for the test process: tests never touch
 # the development database.
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL or SQLITE_MEMORY_URL
@@ -64,7 +69,6 @@ except ImportError:
     pytest = _MockPytest()
 
 USES_POSTGRES = TEST_DATABASE_URL is not None
-TEST_DATABASE_SUFFIX = "_test"
 SQLITE_MODE_WARNING = (
     "InvestAI DB harness: SQLite mode (TEST_DATABASE_URL is not set). "
     "postgres_only tests are skipped and PostgreSQL is NOT tested (ADR-0007, D2)."
@@ -87,16 +91,6 @@ def pytest_collection_modifyitems(config, items) -> None:
             item.add_marker(skip_marker)
 
 
-def _assert_test_database(url: str) -> None:
-    """Refuse to run against any database whose name does not end in ``_test`` (D9)."""
-    database = make_url(url).database or ""
-    if not database.endswith(TEST_DATABASE_SUFFIX):
-        raise RuntimeError(
-            f"TEST_DATABASE_URL must point at a database ending in '{TEST_DATABASE_SUFFIX}', "
-            f"got '{database}'. Refusing to run migrations or tests against it."
-        )
-
-
 @pytest.fixture(scope="session")
 def migrated_test_database() -> Generator[str | None, None, None]:
     """
@@ -106,7 +100,6 @@ def migrated_test_database() -> Generator[str | None, None, None]:
     if not USES_POSTGRES:
         yield None
         return
-    _assert_test_database(TEST_DATABASE_URL)
     cfg = build_alembic_config()
     cfg.set_main_option("sqlalchemy.url", TEST_DATABASE_URL.replace("%", "%%"))
     command.upgrade(cfg, "head")
