@@ -9,14 +9,10 @@ Valida:
 """
 
 import uuid
-from collections.abc import AsyncGenerator
 
 import app.models  # noqa: F401
 import httpx
 import pytest
-import pytest_asyncio
-from app.api.deps import get_db_session
-from app.core.database import Base
 from app.core.security import create_access_token, get_password_hash
 from app.domain.services.ingestion.csv_parser import CSVReportParser
 from app.domain.services.ingestion.data_cleaning_pipeline import DataCleaningPipeline
@@ -24,48 +20,20 @@ from app.domain.services.ingestion.schema_detector import (
     CanonicalReportField,
     SchemaDetector,
 )
-from app.main import app
 from app.models.user import UserModel
 from app.schemas.user import UserRole
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+pytestmark = pytest.mark.integration
 
 
-@pytest_asyncio.fixture
-async def forensic_env() -> AsyncGenerator[dict, None]:
-    """Entorno HTTP + DB aislado en memoria para pruebas de auditoría forense."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    session_factory = async_sessionmaker(
-        bind=engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-    )
-
-    async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
-        async with session_factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-            finally:
-                await session.close()
-
-    app.dependency_overrides[get_db_session] = _override_get_db_session
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        yield {"client": client, "session_factory": session_factory}
-
-    app.dependency_overrides.clear()
-    await engine.dispose()
+@pytest.fixture
+async def forensic_env(
+    async_client: httpx.AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> dict:
+    """Entorno HTTP + DB del harness compartido (tests/conftest.py) para auditoría forense."""
+    return {"client": async_client, "session_factory": session_factory}
 
 
 async def _seed_user(

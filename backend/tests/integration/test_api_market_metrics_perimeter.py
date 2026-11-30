@@ -3,18 +3,13 @@ Security perimeter of the 10Y market metrics endpoints (T-1.1.5, T-1.0.1).
 """
 
 import uuid
-from collections.abc import AsyncGenerator
 
 import app.models  # noqa: F401
 import httpx
 import pytest
-import pytest_asyncio
-from app.api.deps import get_db_session
 from app.api.v1.endpoints import market as market_endpoints
-from app.core.database import Base
 from app.core.security import create_access_token, get_password_hash
 from app.domain.services.market_data_provider import PublicMarket10YProvider
-from app.main import app
 from app.models.asset import AssetModel
 from app.models.user import UserModel
 from app.schemas.market_data import AssetFundamentalQuantMetricsDTO
@@ -22,36 +17,20 @@ from app.schemas.user import UserRole
 from app.services.market_price_sync import MarketPriceSync
 from pydantic import model_validator
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+pytestmark = pytest.mark.integration
 
 METRICS_URL = "/api/v1/market/metrics/NVDA"
 SYNC_URL = "/api/v1/market/sync-metrics"
 
 
-@pytest_asyncio.fixture
-async def env() -> AsyncGenerator[tuple[httpx.AsyncClient, async_sessionmaker], None]:
-    """Isolated in-memory database and HTTP client."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
-
-    async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
-        async with session_factory() as session:
-            yield session
-
-    app.dependency_overrides[get_db_session] = _override_get_db_session
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        yield client, session_factory
-
-    app.dependency_overrides.clear()
-    await engine.dispose()
+@pytest.fixture
+def env(
+    async_client: httpx.AsyncClient, session_factory: async_sessionmaker[AsyncSession]
+) -> tuple[httpx.AsyncClient, async_sessionmaker]:
+    """Cliente y fábrica de sesiones del harness compartido."""
+    return async_client, session_factory
 
 
 async def _auth_headers(session_factory: async_sessionmaker, role: UserRole) -> dict[str, str]:

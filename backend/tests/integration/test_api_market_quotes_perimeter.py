@@ -14,9 +14,7 @@ from typing import Any
 import app.models  # noqa: F401
 import httpx
 import pytest
-import pytest_asyncio
 from app.api.deps import get_db_session, get_market_service
-from app.core.database import Base
 from app.core.security import create_access_token, get_password_hash
 from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.domain.services.market_history_service import MarketHistoryService
@@ -27,8 +25,9 @@ from app.schemas.market_data import MarketBarDTO, MarketQuoteDTO, Timeframe
 from app.schemas.user import UserRole
 from fastapi import Depends
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+pytestmark = pytest.mark.integration
 
 LIVE_QUOTES_URL = "/api/v1/market/live-quotes"
 RANGE_URL = "/api/v1/market/history/GGAL?start_date=2024-01-02&end_date=2024-01-02&timeframe=1d"
@@ -80,37 +79,23 @@ class RecordingConnector:
         ]
 
 
-@pytest_asyncio.fixture
-async def env() -> AsyncGenerator[tuple[httpx.AsyncClient, async_sessionmaker, list[str]], None]:
-    """Isolated in-memory database, recording connector and HTTP client."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+@pytest.fixture
+async def env(
+    async_client: httpx.AsyncClient, session_factory: async_sessionmaker[AsyncSession]
+) -> AsyncGenerator[tuple[httpx.AsyncClient, async_sessionmaker, list[str]], None]:
+    """Cliente del harness compartido con un conector de mercado que registra cada llamada."""
     connector = RecordingConnector()
-
-    async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
-        async with session_factory() as session:
-            yield session
-            await session.commit()
 
     def _override_get_market_service(
         db: AsyncSession = Depends(get_db_session),
     ) -> MarketHistoryService:
         return MarketHistoryService(connector=connector, session=db)
 
-    app.dependency_overrides[get_db_session] = _override_get_db_session
     app.dependency_overrides[get_market_service] = _override_get_market_service
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        yield client, session_factory, connector.calls
-
-    app.dependency_overrides.clear()
-    await engine.dispose()
+    try:
+        yield async_client, session_factory, connector.calls
+    finally:
+        app.dependency_overrides.pop(get_market_service, None)
 
 
 @pytest.fixture
