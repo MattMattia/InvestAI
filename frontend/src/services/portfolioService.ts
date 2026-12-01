@@ -17,15 +17,18 @@ import type {
   RiskAuditSnapshot,
 } from "@/types/api";
 
+// Accounting fields arrive as decimal strings (ADR-0008); they are converted once, on receipt.
+type DecimalField = number | string;
+
 interface BackendRebalanceOrder {
   ticker: string;
   side: string;
-  current_weight: number;
-  target_weight: number;
-  delta_weight: number;
-  delta_amount: number;
+  current_weight: DecimalField;
+  target_weight: DecimalField;
+  delta_weight: DecimalField;
+  delta_amount: DecimalField;
   estimated_shares: number;
-  price_used: number;
+  price_used: DecimalField;
   justification: string;
 }
 
@@ -34,10 +37,10 @@ interface BackendRebalancePlan {
   strategy_used?: string;
   asset_metrics?: AssetFundamentalQuantMetrics[];
   orders: BackendRebalanceOrder[];
-  total_buy_amount: number;
-  total_sell_amount: number;
-  net_cash_flow: number;
-  available_cash: number;
+  total_buy_amount: DecimalField;
+  total_sell_amount: DecimalField;
+  net_cash_flow: DecimalField;
+  available_cash: DecimalField;
   is_liquidity_sufficient: boolean;
   liquidity_warning?: string | null;
 }
@@ -166,11 +169,13 @@ export const portfolioService = {
     const actionableOrders = (plan.orders || []).filter((o) => o.side !== "HOLD");
 
     const breachedTickers = actionableOrders.map((o) => o.ticker);
+    const availableCash = parseDecimalSafe(plan.available_cash);
+    const totalBuyAmount = parseDecimalSafe(plan.total_buy_amount);
 
     return {
       portfolio_id: plan.portfolio_id,
       needs_rebalancing: actionableOrders.length > 0,
-      total_portfolio_value: (plan.available_cash || 0) + (plan.total_buy_amount || 0),
+      total_portfolio_value: availableCash + totalBuyAmount,
       base_currency: params.base_currency || "ARS",
       breached_tickers: breachedTickers,
       strategy_used: plan.strategy_used || strategy,
@@ -179,21 +184,21 @@ export const portfolioService = {
         portfolio_id: plan.portfolio_id,
         ticker: o.ticker,
         side: o.side as OrderSide,
-        current_weight: o.current_weight,
-        target_weight: o.target_weight,
-        delta_weight: o.delta_weight,
-        delta_amount: o.delta_amount,
+        current_weight: parseDecimalSafe(o.current_weight),
+        target_weight: parseDecimalSafe(o.target_weight),
+        delta_weight: parseDecimalSafe(o.delta_weight),
+        delta_amount: parseDecimalSafe(o.delta_amount),
         estimated_shares: o.estimated_shares,
-        price_used: o.price_used,
+        price_used: parseDecimalSafe(o.price_used),
         status: "PENDING" as OrderStatus,
         justification: o.justification,
         created_at: new Date().toISOString(),
       })),
       generated_at: new Date().toISOString(),
-      total_buy_amount: plan.total_buy_amount,
-      total_sell_amount: plan.total_sell_amount,
-      net_cash_flow: plan.net_cash_flow,
-      available_cash: plan.available_cash,
+      total_buy_amount: totalBuyAmount,
+      total_sell_amount: parseDecimalSafe(plan.total_sell_amount),
+      net_cash_flow: parseDecimalSafe(plan.net_cash_flow),
+      available_cash: availableCash,
       is_liquidity_sufficient: plan.is_liquidity_sufficient,
       liquidity_warning: plan.liquidity_warning,
     };

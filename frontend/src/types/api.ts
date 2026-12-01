@@ -53,7 +53,8 @@ export interface Asset {
   currency: string;
   sector: string;
   market: string;
-  cedear_ratio?: number | null;
+  // Accounting field: the API serializes it as a decimal string (L-01, ADR-0008).
+  cedear_ratio?: number | string | null;
 }
 
 export interface Holding {
@@ -339,8 +340,10 @@ export interface CreateOrderPayload {
   ticker: string;
   side: "BUY" | "SELL";
   order_type: "MARKET" | "LIMIT";
+  /** Whole units only: the server rejects fractional quantities. */
   quantity: number;
-  price?: number;
+  /** Required and greater than zero: the server rejects orders without a price. */
+  price: number;
   currency?: "ARS" | "USD";
   justification?: string;
   idempotency_key?: string;

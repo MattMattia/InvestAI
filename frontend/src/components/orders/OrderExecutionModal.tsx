@@ -37,6 +37,10 @@ import { marketService } from "@/services/marketService";
 import { orderService } from "@/services/orderService";
 import type { CreateOrderPayload, OrderRecord, Portfolio } from "@/types/api";
 
+function formatPriceOrMissing(price: number | null, currency: "ARS" | "USD"): string {
+  return price !== null ? formatMoney(price, currency) : "sin precio";
+}
+
 interface OrderExecutionModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -72,7 +76,9 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
   const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
   const [quantity, setQuantity] = useState<number>(10);
-  const [customPrice, setCustomPrice] = useState<number>(initialPrice || 5120.0);
+  const [customPrice, setCustomPrice] = useState<number | null>(
+    initialPrice && initialPrice > 0 ? initialPrice : null,
+  );
   const [justification, setJustification] = useState<string>("");
   const [autoExecuteOnSubmit, setAutoExecuteOnSubmit] = useState<boolean>(true);
   const [successOrder, setSuccessOrder] = useState<OrderRecord | null>(null);
@@ -98,7 +104,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
         name: string;
         asset_type: string;
         currency: "ARS" | "USD";
-        price: number;
+        price: number | null;
       }
     >();
 
@@ -122,7 +128,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
             name: h.asset?.name || `${t} (Posición en Cartera)`,
             asset_type: h.asset?.asset_type || "STOCK",
             currency: cur,
-            price: parseDecimalSafe(h.current_price) || 100.0,
+            price: parseDecimalSafe(h.current_price) > 0 ? parseDecimalSafe(h.current_price) : null,
           });
         }
       }
@@ -139,7 +145,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
         name: clean,
         asset_type: "STOCK",
         currency: inferAssetNativeCurrency(clean, initialCurrency || "ARS"),
-        price: initialPrice && initialPrice > 0 ? initialPrice : 1000.0,
+        price: initialPrice && initialPrice > 0 ? initialPrice : null,
       }
     );
   }, [speciesOptions, selectedTicker, initialCurrency, initialPrice]);
@@ -155,10 +161,9 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
       setSelectedTicker(cleanInitTicker);
 
       const matched = curatedCatalog.find((q) => q.ticker === cleanInitTicker);
-      const resolvedPrice =
-        initialPrice && initialPrice > 0 ? initialPrice : matched?.last_price || 5120.0;
+      const resolvedPrice = initialPrice && initialPrice > 0 ? initialPrice : matched?.last_price;
 
-      setCustomPrice(resolvedPrice);
+      setCustomPrice(resolvedPrice && resolvedPrice > 0 ? resolvedPrice : null);
       setSuccessOrder(null);
       setSubmitError(null);
     }
@@ -169,9 +174,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
     const clean = newTicker.trim().toUpperCase();
     setSelectedTicker(clean);
     const found = speciesOptions.find((s) => s.ticker === clean);
-    if (found) {
-      setCustomPrice(found.price);
-    }
+    setCustomPrice(found?.price ?? null);
     setSubmitError(null);
   };
 
@@ -187,13 +190,21 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
 
   const marketReferencePrice = activeSpecies.price;
   const effectivePrice = orderType === "MARKET" ? marketReferencePrice : customPrice;
+  // No default prices: without a positive price the order cannot be sent.
+  const hasValidPrice =
+    effectivePrice !== null && Number.isFinite(effectivePrice) && effectivePrice > 0;
+  const priceBlockReason = hasValidPrice
+    ? null
+    : orderType === "MARKET"
+      ? `No hay precio de referencia para ${selectedTicker}. Cambie a orden LIMIT e ingrese un precio.`
+      : "Ingrese un precio límite mayor que cero.";
   const currency: "ARS" | "USD" = activeSpecies.currency;
 
   // Pre-Trade Cost Breakdown
   const breakdown = useMemo(() => {
     return calculateOrderCostBreakdown({
       quantity,
-      price: effectivePrice,
+      price: effectivePrice ?? 0,
       side,
     });
   }, [quantity, effectivePrice, side]);
@@ -255,8 +266,12 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canTrade || !activePortfolio) return;
-    if (quantity <= 0) {
+    if (!Number.isInteger(quantity) || quantity <= 0) {
       setSubmitError("La cantidad debe ser un entero estrictamente positivo.");
+      return;
+    }
+    if (!hasValidPrice || effectivePrice === null) {
+      setSubmitError(priceBlockReason);
       return;
     }
     if (hasInsufficientHoldings) {
@@ -328,7 +343,8 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                 </span>
               </h2>
               <p className="text-xs text-slate-400 font-mono truncate max-w-sm">
-                {activeSpecies.name} • Precio Ref: {formatMoney(marketReferencePrice, currency)}
+                {activeSpecies.name} • Precio Ref:{" "}
+                {formatPriceOrMissing(marketReferencePrice, currency)}
               </p>
             </div>
           </div>
@@ -472,7 +488,8 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                         .filter((s) => s.asset_type === "STOCK")
                         .map((s) => (
                           <option key={s.ticker} value={s.ticker}>
-                            {s.ticker} — {formatMoney(s.price, s.currency)} ({s.name.slice(0, 22)})
+                            {s.ticker} — {formatPriceOrMissing(s.price, s.currency)} (
+                            {s.name.slice(0, 22)})
                           </option>
                         ))}
                     </optgroup>
@@ -481,7 +498,8 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                         .filter((s) => s.asset_type === "CEDEAR")
                         .map((s) => (
                           <option key={s.ticker} value={s.ticker}>
-                            {s.ticker} — {formatMoney(s.price, s.currency)} ({s.name.slice(0, 22)})
+                            {s.ticker} — {formatPriceOrMissing(s.price, s.currency)} (
+                            {s.name.slice(0, 22)})
                           </option>
                         ))}
                     </optgroup>
@@ -490,7 +508,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                         .filter((s) => s.asset_type === "BOND")
                         .map((s) => (
                           <option key={s.ticker} value={s.ticker}>
-                            {s.ticker} ({s.currency}) — {formatMoney(s.price, s.currency)}
+                            {s.ticker} ({s.currency}) — {formatPriceOrMissing(s.price, s.currency)}
                           </option>
                         ))}
                     </optgroup>
@@ -637,8 +655,11 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                     type="number"
                     step="0.01"
                     min="0.01"
-                    value={customPrice}
-                    onChange={(e) => setCustomPrice(parseFloat(e.target.value) || 0)}
+                    value={customPrice ?? ""}
+                    onChange={(e) => {
+                      const parsed = parseFloat(e.target.value);
+                      setCustomPrice(Number.isFinite(parsed) ? parsed : null);
+                    }}
                     disabled={!canTrade || orderMutation.isPending}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:ring-1 focus:ring-sky-500"
                   />
@@ -689,7 +710,8 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                 <div className="space-y-1 text-xs font-mono text-slate-400">
                   <div className="flex justify-between">
                     <span>
-                      Subtotal Bruto ({quantity} x {formatMoney(effectivePrice, currency)}):
+                      Subtotal Bruto ({quantity} x {formatPriceOrMissing(effectivePrice, currency)}
+                      ):
                     </span>
                     <span className="text-slate-200 tabular-nums">
                       {formatMoney(breakdown.grossAmount, currency)}
@@ -730,6 +752,16 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
               </div>
 
               {/* Guard Warnings */}
+              {canTrade && priceBlockReason && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-amber-950/40 border border-amber-800/50 flex items-center gap-2 text-xs text-amber-200"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>{priceBlockReason}</span>
+                </div>
+              )}
+
               {hasInsufficientHoldings && (
                 <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/50 flex items-center gap-2 text-xs text-rose-300">
                   <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
@@ -773,12 +805,14 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   disabled={
                     !canTrade ||
                     orderMutation.isPending ||
+                    !hasValidPrice ||
                     hasInsufficientHoldings ||
                     hasInsufficientCash
                   }
                   className={`px-5 py-2.5 rounded-xl text-xs font-semibold shadow-lg transition-all flex items-center gap-2 ${
                     !canTrade ||
                     orderMutation.isPending ||
+                    !hasValidPrice ||
                     hasInsufficientHoldings ||
                     hasInsufficientCash
                       ? "bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700"

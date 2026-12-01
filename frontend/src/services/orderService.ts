@@ -5,7 +5,11 @@
  */
 
 import { apiClient } from "@/lib/apiClient";
-import { calculateOrderCostBreakdown, inferAssetNativeCurrency } from "@/lib/formatters";
+import {
+  calculateOrderCostBreakdown,
+  inferAssetNativeCurrency,
+  parseDecimalSafe,
+} from "@/lib/formatters";
 import type { CreateOrderPayload, OrderRecord, OrderStatus } from "@/types/api";
 
 interface BackendOrderDTO {
@@ -14,8 +18,9 @@ interface BackendOrderDTO {
   ticker: string;
   side: string;
   estimated_shares: number;
-  price_used: number;
-  delta_amount: number;
+  // Accounting fields arrive as decimal strings (ADR-0008).
+  price_used: number | string;
+  delta_amount: number | string;
   status: string;
   justification?: string;
   created_at: string;
@@ -25,9 +30,11 @@ function mapBackendOrderToRecord(
   item: BackendOrderDTO,
   orderTypeFallback: "MARKET" | "LIMIT" = "MARKET",
 ): OrderRecord {
-  const shares = item.estimated_shares || 1;
-  const price = item.price_used || 0;
+  // Zero units stay zero: the server rejects them, the client must not turn them into one.
+  const shares = item.estimated_shares ?? 0;
+  const price = parseDecimalSafe(item.price_used);
   const side = (item.side || "BUY").toUpperCase() as "BUY" | "SELL";
+  // Non-authoritative preview: the ledger amounts are computed server-side at settlement.
   const breakdown = calculateOrderCostBreakdown({
     quantity: shares,
     price,

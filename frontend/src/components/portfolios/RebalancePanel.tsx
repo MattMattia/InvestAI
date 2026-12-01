@@ -25,6 +25,7 @@ import {
 import type React from "react";
 import { useId, useMemo, useState } from "react";
 import { useAuth } from "@/hooks/useAuth";
+import { extractErrorMessage } from "@/lib/apiClient";
 import { inferAssetNativeCurrency, parseDecimalSafe } from "@/lib/formatters";
 import { orderKeys, portfolioKeys } from "@/lib/queryKeys";
 import { marketService } from "@/services/marketService";
@@ -275,7 +276,9 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
     }
   };
 
-  // Handle 1-Click Batch Execution & Settlement of Proposed Rebalance Orders
+  // Handle 1-Click Batch Execution & Settlement of Proposed Rebalance Orders.
+  // Sells run first so their proceeds can fund the buys; the batch stops at the first
+  // rejected order and reports what was executed, what failed and what was not attempted.
   const handleExecuteRebalanceOrders = async () => {
     if (
       !canRebalance ||
@@ -290,46 +293,94 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
     setSimulationError(null);
     setExecutionSuccessMsg(null);
 
-    try {
-      let executedCount = 0;
-      for (const proposed of simulationResult.orders) {
-        if (proposed.side !== "BUY" && proposed.side !== "SELL") continue;
-        const shares = Math.max(1, Math.round(parseDecimalSafe(proposed.estimated_shares) || 1));
-        const price = Math.max(0.01, parseDecimalSafe(proposed.price_used) || 1.0);
-        const cur = inferAssetNativeCurrency(proposed.ticker, "ARS");
+    const proposals = simulationResult.orders.map((order, index) => ({
+      order,
+      index,
+      shares: parseDecimalSafe(order.estimated_shares),
+      price: parseDecimalSafe(order.price_used),
+    }));
+    // Lines with zero units or without a price are never sent (the server would answer 422).
+    const executable = proposals.filter(
+      (p) =>
+        (p.order.side === "BUY" || p.order.side === "SELL") &&
+        Number.isInteger(p.shares) &&
+        p.shares > 0 &&
+        p.price > 0,
+    );
+    const queue = [
+      ...executable.filter((p) => p.order.side === "SELL"),
+      ...executable.filter((p) => p.order.side === "BUY"),
+    ];
 
+    const executedIndexes = new Set<number>();
+    let failure: { index: number; ticker: string; reason: string } | null = null;
+
+    for (const proposed of queue) {
+      let createdId: string | null = null;
+      try {
         const created = await orderService.createOrder({
           portfolio_id: portfolio.id,
-          ticker: proposed.ticker,
-          side: proposed.side,
+          ticker: proposed.order.ticker,
+          side: proposed.order.side as "BUY" | "SELL",
           order_type: "MARKET",
-          quantity: shares,
-          price,
-          currency: cur,
+          quantity: proposed.shares,
+          price: proposed.price,
+          currency: inferAssetNativeCurrency(proposed.order.ticker, "ARS"),
           justification:
-            proposed.justification ||
+            proposed.order.justification ||
             `Rebalanceo cuantitativo 10Y (${selectedStrategy}, ±${tolerancePct.toFixed(1)}%)`,
         });
+        createdId = created.id;
         await orderService.executeOrder(created.id);
-        executedCount += 1;
+        executedIndexes.add(proposed.index);
+      } catch (err: unknown) {
+        failure = {
+          index: proposed.index,
+          ticker: proposed.order.ticker,
+          reason: extractErrorMessage(err, "Error al ejecutar y liquidar la orden."),
+        };
+        if (createdId) {
+          // Best effort: do not leave the rejected line as an active order.
+          await orderService.cancelOrder(createdId, "Rebalanceo detenido").catch(() => undefined);
+        }
+        break;
       }
+    }
 
+    const notAttemptedTickers = queue
+      .filter((p) => !executedIndexes.has(p.index) && p.index !== failure?.index)
+      .map((p) => p.order.ticker);
+
+    if (executedIndexes.size > 0) {
       setSimulationResult((prev) =>
         prev
           ? {
               ...prev,
-              orders: prev.orders.map((o) => ({
-                ...o,
-                status: "EXECUTED",
-              })),
+              orders: prev.orders.map((o, i) =>
+                executedIndexes.has(i) ? { ...o, status: "EXECUTED" } : o,
+              ),
             }
           : null,
       );
+    }
 
-      setExecutionSuccessMsg(
-        `Se ejecutaron y liquidaron ${executedCount} órdenes de rebalanceo cuantitativo en la cartera (Estado FSM: EXECUTED).`,
+    if (failure) {
+      const pending = notAttemptedTickers.length
+        ? ` No se intentaron: ${notAttemptedTickers.join(", ")}.`
+        : "";
+      setSimulationError(
+        `Se ejecutaron ${executedIndexes.size} de ${queue.length} órdenes. Falló ${failure.ticker}: ${failure.reason}.${pending}`,
       );
+    } else {
+      const skipped = proposals.length - queue.length;
+      const skippedNote =
+        skipped > 0 ? ` ${skipped} línea(s) sin unidades o sin precio no se enviaron.` : "";
+      setExecutionSuccessMsg(
+        `Se ejecutaron y liquidaron ${executedIndexes.size} órdenes de rebalanceo cuantitativo en la cartera (Estado FSM: EXECUTED).${skippedNote}`,
+      );
+    }
 
+    if (executedIndexes.size > 0) {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: portfolioKeys.lists() }),
         queryClient.invalidateQueries({
@@ -337,15 +388,9 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
         }),
         queryClient.invalidateQueries({ queryKey: orderKeys.all }),
       ]);
-    } catch (err: unknown) {
-      setSimulationError(
-        err instanceof Error
-          ? err.message
-          : "Error al ejecutar y liquidar las órdenes de rebalanceo.",
-      );
-    } finally {
-      setIsExecutingBatch(false);
     }
+
+    setIsExecutingBatch(false);
   };
 
   if (holdingsCount === 0 || totalValuation <= 0) {
