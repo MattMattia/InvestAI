@@ -45,7 +45,6 @@ from app.domain.services.ingestion.data_cleaning_pipeline import (
 from app.domain.services.portfolio_reconciliation import (
     EmptyReconciliationSnapshotError,
     PortfolioReconciliationError,
-    PortfolioReconciliationService,
     ReconciliationMode,
     ReconciliationPortfolioNotFoundError,
 )
@@ -53,6 +52,7 @@ from app.models.portfolio import PortfolioModel
 from app.models.user import UserModel
 from app.schemas.envelope import APIErrorResponse, APIResponse
 from app.schemas.ingestion import IngestionReportSummary
+from app.services.portfolio_reconciliation_service import PortfolioReconciliationService
 
 logger = logging.getLogger(__name__)
 router = APIRouter()

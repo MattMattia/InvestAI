@@ -1,33 +1,28 @@
 """
-Portfolio reconciliation service and transactional holding synchronization
-engine (Module 6.3 - Phase 1).
+Pure portfolio reconciliation logic (Module 6.3 - Phase 1).
 
-Compares persisted database holdings (`PortfolioModel` / `HoldingModel`) against
-validated records (`CleanHoldingRecord`) extracted from broker statements,
-generating deterministic inventory adjustment events under `SNAPSHOT` or `MERGE`
-reconciliation modes.
+Compares snapshots of persisted holdings against validated records
+(`CleanHoldingRecord`) extracted from broker statements and produces a
+deterministic `ReconciliationPlan` (additions, updates, removals and audit
+events) under `SNAPSHOT` or `MERGE` reconciliation modes.
+
+This module is framework-free: loading and writing ORM rows lives in
+`app.services.portfolio_reconciliation_service`, which applies the plan.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
-from datetime import UTC, datetime
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from typing import Any
-from uuid import UUID
 
 from pydantic import Field, field_validator, model_validator
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.domain.services.ingestion.data_cleaning_pipeline import CleanHoldingRecord
 from app.domain.services.market_data_provider import infer_instrument_metadata
-from app.models.asset import AssetModel
-from app.models.holding import HoldingModel
-from app.models.portfolio import PortfolioModel
 from app.schemas.envelope import BaseSchema
 
 # ============================================================================
@@ -222,12 +217,64 @@ class ReconciliationReport(BaseSchema):
 
 
 # ============================================================================
-# Portfolio Reconciliation Domain Service
+# Persistence-agnostic Plan DTOs
 # ============================================================================
-class PortfolioReconciliationService:
+DbNumeric = Decimal | float | int | None
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedHoldingSnapshot:
+    """Read-only view of a persisted holding, keyed by its normalized ticker."""
+
+    ticker: str
+    quantity: DbNumeric
+    average_buy_price: DbNumeric
+    current_price: DbNumeric
+    has_asset: bool
+    asset_currency: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class HoldingAddition:
+    """New holding to insert for a consolidated record absent from the portfolio."""
+
+    record: CleanHoldingRecord
+    average_buy_price: Decimal
+    current_price: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class HoldingUpdate:
     """
-    Domain service that consolidates duplicate holding lots from broker reports
-    and synchronizes them transactionally against persisted portfolio holdings.
+    New values for an existing holding. `None` in `current_price` or
+    `asset_currency` means the persisted value is kept.
+    """
+
+    ticker: str
+    quantity: Decimal
+    average_buy_price: Decimal
+    current_price: Decimal | None
+    asset_currency: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReconciliationPlan:
+    """Changes and audit events a reconciliation applies to a portfolio."""
+
+    additions: tuple[HoldingAddition, ...]
+    updates: tuple[HoldingUpdate, ...]
+    removals: tuple[str, ...]
+    events: tuple[HoldingReconciliationEvent, ...]
+    warnings: tuple[str, ...]
+
+
+# ============================================================================
+# Portfolio Reconciliation Planner (pure domain logic)
+# ============================================================================
+class PortfolioReconciliationPlanner:
+    """
+    Consolidates duplicate holding lots from broker reports and decides how
+    persisted holdings must change, without touching any storage.
     """
 
     @staticmethod
@@ -260,19 +307,16 @@ class PortfolioReconciliationService:
             return "EQUITY"
         return "CEDEAR"
 
-    async def _ensure_asset_model(
-        self,
-        db: AsyncSession,
-        ticker: str,
+    @staticmethod
+    def resolve_asset_metadata(
+        normalized_ticker: str,
         currency: str,
-        raw_fields: dict[str, Any] | None = None,
-    ) -> AssetModel:
+        raw_fields: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """
-        Ensure an `AssetModel` row exists in the database for `ticker` before
-        inserting a `HoldingModel` (satisfying foreign key constraints), populating
-        10Y historical & fundamental metrics and inferring asset_type from description.
+        Infer instrument metadata (10Y historical & fundamental metrics, asset
+        type) for a ticker from the broker description columns of its record.
         """
-        normalized_ticker = ticker.strip().upper()
         raw_desc = ""
         raw_type_hint = ""
         if raw_fields:
@@ -286,61 +330,62 @@ class PortfolioReconciliationService:
             raw_type_hint = str(
                 raw_fields.get("Tipo") or raw_fields.get("tipo") or raw_fields.get("Clase") or ""
             )
-        meta = infer_instrument_metadata(
+        return infer_instrument_metadata(
             raw_desc or normalized_ticker,
             raw_type_hint=raw_type_hint,
             raw_currency_hint=currency,
         )
 
-        stmt = select(AssetModel).where(AssetModel.ticker == normalized_ticker)
-        result = await db.execute(stmt)
-        asset = result.scalar_one_or_none()
-        if asset is None:
-            raw_ratio = meta.get("cedear_ratio")
-            cedear_ratio_dec: Decimal | None = None
-            if raw_ratio is not None:
-                try:
-                    parsed_ratio = coerce_finite_decimal(raw_ratio, "cedear_ratio").quantize(
-                        RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP
-                    )
-                    if abs(parsed_ratio) < MAX_RECONCILED_DECIMAL:
-                        cedear_ratio_dec = parsed_ratio
-                except ValueError:
-                    cedear_ratio_dec = None
+    @classmethod
+    def build_asset_attributes(
+        cls, normalized_ticker: str, currency: str, meta: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """
+        Build the attributes of a newly registered asset from its inferred
+        metadata (`resolve_asset_metadata`).
+        """
+        raw_ratio = meta.get("cedear_ratio")
+        cedear_ratio_dec: Decimal | None = None
+        if raw_ratio is not None:
+            try:
+                parsed_ratio = coerce_finite_decimal(raw_ratio, "cedear_ratio").quantize(
+                    RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP
+                )
+                if abs(parsed_ratio) < MAX_RECONCILED_DECIMAL:
+                    cedear_ratio_dec = parsed_ratio
+            except ValueError:
+                cedear_ratio_dec = None
 
-            asset = AssetModel(
-                ticker=normalized_ticker,
-                name=meta.get("name", normalized_ticker),
-                asset_type=meta.get("asset_type") or self._infer_asset_type(normalized_ticker),
-                currency=currency,
-                sector=meta.get("sector", "OTHER"),
-                market="BYMA",
-                cedear_ratio=cedear_ratio_dec,
-                underlying_ticker=meta.get("underlying_ticker"),
-                history_start_date=meta.get("history_start_date", "2016-11-01"),
-                history_years_available=float(meta.get("history_years_available", 10.0)),
-                data_points_count=int(meta.get("data_points_count", 2520)),
-                cagr_annualized=float(meta.get("cagr_annualized", 0.14)),
-                volatility_annualized=float(meta.get("volatility_annualized", 0.25)),
-                sharpe_ratio=float(meta.get("sharpe_ratio", 0.48)),
-                sortino_ratio=float(meta.get("sortino_ratio", 0.68)),
-                max_drawdown=float(meta.get("max_drawdown", 0.28)),
-                beta_market=float(meta.get("beta_market", 1.0)),
-                var_95_daily=float(meta.get("var_95_daily", 0.026)),
-                pe_ratio=meta.get("pe_ratio"),
-                pb_ratio=meta.get("pb_ratio"),
-                roe_pct=meta.get("roe_pct"),
-                debt_to_equity=meta.get("debt_to_equity"),
-                dividend_yield_pct=meta.get("dividend_yield_pct"),
-                market_cap_usd=meta.get("market_cap_usd"),
-                ytm_tir_pct=meta.get("ytm_tir_pct"),
-                modified_duration=meta.get("modified_duration"),
-                parity_pct=meta.get("parity_pct"),
-                metrics_payload=meta,
-            )
-            db.add(asset)
-            await db.flush()
-        return asset
+        return {
+            "ticker": normalized_ticker,
+            "name": meta.get("name", normalized_ticker),
+            "asset_type": meta.get("asset_type") or cls._infer_asset_type(normalized_ticker),
+            "currency": currency,
+            "sector": meta.get("sector", "OTHER"),
+            "market": "BYMA",
+            "cedear_ratio": cedear_ratio_dec,
+            "underlying_ticker": meta.get("underlying_ticker"),
+            "history_start_date": meta.get("history_start_date", "2016-11-01"),
+            "history_years_available": float(meta.get("history_years_available", 10.0)),
+            "data_points_count": int(meta.get("data_points_count", 2520)),
+            "cagr_annualized": float(meta.get("cagr_annualized", 0.14)),
+            "volatility_annualized": float(meta.get("volatility_annualized", 0.25)),
+            "sharpe_ratio": float(meta.get("sharpe_ratio", 0.48)),
+            "sortino_ratio": float(meta.get("sortino_ratio", 0.68)),
+            "max_drawdown": float(meta.get("max_drawdown", 0.28)),
+            "beta_market": float(meta.get("beta_market", 1.0)),
+            "var_95_daily": float(meta.get("var_95_daily", 0.026)),
+            "pe_ratio": meta.get("pe_ratio"),
+            "pb_ratio": meta.get("pb_ratio"),
+            "roe_pct": meta.get("roe_pct"),
+            "debt_to_equity": meta.get("debt_to_equity"),
+            "dividend_yield_pct": meta.get("dividend_yield_pct"),
+            "market_cap_usd": meta.get("market_cap_usd"),
+            "ytm_tir_pct": meta.get("ytm_tir_pct"),
+            "modified_duration": meta.get("modified_duration"),
+            "parity_pct": meta.get("parity_pct"),
+            "metrics_payload": meta,
+        }
 
     def consolidate_clean_records(
         self, records: Sequence[CleanHoldingRecord]
@@ -444,249 +489,233 @@ class PortfolioReconciliationService:
 
         return consolidated, warnings
 
-    async def reconcile_portfolio(
-        self,
-        db: AsyncSession,
-        portfolio_id: str,
-        clean_records: Sequence[CleanHoldingRecord],
-        mode: ReconciliationMode = ReconciliationMode.SNAPSHOT,
-        user_id: str | UUID | None = None,
-        allow_empty_snapshot: bool = False,
-        preserve_tickers: Collection[str] | None = None,
-    ) -> ReconciliationReport:
-        """
-        Reconcile persisted holdings of `portfolio_id` against `clean_records`
-        within the active database transaction.
-        """
-        preserved_tickers: set[str] = {
-            str(t).strip().upper() for t in (preserve_tickers or ()) if str(t).strip()
-        }
-        # 1. Accidental Full-Portfolio Wipeout Guard
-        if (
-            mode == ReconciliationMode.SNAPSHOT
-            and len(clean_records) == 0
-            and not allow_empty_snapshot
-        ):
+    @staticmethod
+    def ensure_snapshot_allowed(
+        mode: ReconciliationMode, record_count: int, allow_empty_snapshot: bool
+    ) -> None:
+        """Accidental full-portfolio wipeout guard."""
+        if mode == ReconciliationMode.SNAPSHOT and record_count == 0 and not allow_empty_snapshot:
             raise EmptyReconciliationSnapshotError(
                 "Cannot execute SNAPSHOT reconciliation with zero valid records "
                 "unless allow_empty_snapshot=True"
             )
 
-        # 2. Load PortfolioModel with eager-loaded holdings & assets + Anti-IDOR check
-        stmt = (
-            select(PortfolioModel)
-            .where(PortfolioModel.id == str(portfolio_id))
-            .options(selectinload(PortfolioModel.holdings).selectinload(HoldingModel.asset))
+    @staticmethod
+    def _initial_current_price(ticker: str, currency: str, avg_price: Decimal) -> Decimal:
+        """Current price of a new holding: its average price, else the reference price."""
+        if avg_price > Decimal("0"):
+            return avg_price
+        ref_meta = infer_instrument_metadata(ticker, raw_currency_hint=currency)
+        raw_ref_price = ref_meta.get("reference_price", 0)
+        try:
+            parsed_ref = coerce_finite_decimal(raw_ref_price, "reference_price").quantize(
+                RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP
+            )
+        except ValueError:
+            return Decimal("0")
+        return parsed_ref if Decimal("0") <= parsed_ref < MAX_RECONCILED_DECIMAL else Decimal("0")
+
+    def _plan_addition(
+        self, record: CleanHoldingRecord
+    ) -> tuple[HoldingAddition, HoldingReconciliationEvent, str | None]:
+        """Case A: new position (ADDED)."""
+        ticker = record.ticker
+        warning: str | None = None
+        if record.avg_price is None:
+            db_avg_price = Decimal("0")
+            warning = (
+                f"Ticker '{ticker}' added without average purchase price (persisted as 0 in ORM)."
+            )
+        else:
+            db_avg_price = record.avg_price
+
+        addition = HoldingAddition(
+            record=record,
+            average_buy_price=db_avg_price,
+            current_price=self._initial_current_price(ticker, record.currency, db_avg_price),
         )
-        result = await db.execute(stmt)
-        portfolio = result.scalar_one_or_none()
+        event = HoldingReconciliationEvent(
+            ticker=ticker,
+            action=ReconciliationAction.ADDED,
+            previous_quantity=Decimal("0.00000000"),
+            new_quantity=record.quantity,
+            quantity_delta=record.quantity,
+            previous_avg_price=None,
+            new_avg_price=record.avg_price,
+            currency=record.currency,
+        )
+        return addition, event, warning
 
-        if portfolio is None or (user_id is not None and str(portfolio.user_id) != str(user_id)):
-            raise ReconciliationPortfolioNotFoundError(f"Portfolio '{portfolio_id}' not found")
+    def _plan_existing(
+        self, record: CleanHoldingRecord, snapshot: PersistedHoldingSnapshot
+    ) -> tuple[HoldingUpdate | None, HoldingReconciliationEvent, str | None]:
+        """Case B: existing position (UPDATED or UNCHANGED)."""
+        ticker = record.ticker
+        prev_qty = self._extract_db_decimal(snapshot.quantity)
+        raw_prev_price = self._extract_db_decimal(snapshot.average_buy_price)
+        prev_avg_price = raw_prev_price if raw_prev_price > Decimal("0") else None
 
-        # 3. Consolidate incoming CleanHoldingRecord items
-        consolidated_records, warnings = self.consolidate_clean_records(clean_records)
+        warning: str | None = None
+        if record.avg_price is not None:
+            effective_new_avg_price: Decimal | None = record.avg_price
+        elif prev_avg_price is not None:
+            effective_new_avg_price = prev_avg_price
+            warning = (
+                f"Ticker '{ticker}' missing average purchase price in report; "
+                f"preserved historical average price {prev_avg_price}."
+            )
+        else:
+            effective_new_avg_price = None
 
-        # 4. Map existing database holdings by normalized ticker
-        existing_by_ticker: dict[str, HoldingModel] = {}
-        for h in portfolio.holdings:
-            raw_t = getattr(h, "asset_ticker", None) or getattr(h, "ticker", "")
-            existing_by_ticker[str(raw_t).strip().upper()] = h
+        qty_changed = abs(record.quantity - prev_qty) >= RECONCILIATION_QUANTIZE
+        if effective_new_avg_price is None and prev_avg_price is None:
+            price_changed = False
+        elif effective_new_avg_price is None or prev_avg_price is None:
+            price_changed = True
+        else:
+            price_changed = abs(effective_new_avg_price - prev_avg_price) >= RECONCILIATION_QUANTIZE
 
+        if not (qty_changed or price_changed):
+            unchanged = HoldingReconciliationEvent(
+                ticker=ticker,
+                action=ReconciliationAction.UNCHANGED,
+                previous_quantity=prev_qty,
+                new_quantity=prev_qty,
+                quantity_delta=Decimal("0.00000000"),
+                previous_avg_price=prev_avg_price,
+                new_avg_price=effective_new_avg_price,
+                currency=record.currency,
+            )
+            return None, unchanged, warning
+
+        refresh_current_price = (
+            self._extract_db_decimal(snapshot.current_price) <= Decimal("0")
+            and effective_new_avg_price is not None
+        )
+        update = HoldingUpdate(
+            ticker=ticker,
+            quantity=record.quantity,
+            average_buy_price=(
+                effective_new_avg_price if effective_new_avg_price is not None else Decimal("0")
+            ),
+            current_price=effective_new_avg_price if refresh_current_price else None,
+            asset_currency=(
+                record.currency
+                if snapshot.has_asset and snapshot.asset_currency != record.currency
+                else None
+            ),
+        )
+        updated = HoldingReconciliationEvent(
+            ticker=ticker,
+            action=ReconciliationAction.UPDATED,
+            previous_quantity=prev_qty,
+            new_quantity=record.quantity,
+            quantity_delta=record.quantity - prev_qty,
+            previous_avg_price=prev_avg_price,
+            new_avg_price=effective_new_avg_price,
+            currency=record.currency,
+        )
+        return update, updated, warning
+
+    def _removal_event(
+        self, snapshot: PersistedHoldingSnapshot
+    ) -> HoldingReconciliationEvent | None:
+        """REMOVED event for a holding absent from a SNAPSHOT report (none if it held zero)."""
+        prev_qty = self._extract_db_decimal(snapshot.quantity)
+        raw_prev_price = self._extract_db_decimal(snapshot.average_buy_price)
+        if prev_qty <= Decimal("0"):
+            return None
+        holding_currency = (
+            snapshot.asset_currency
+            if snapshot.has_asset and snapshot.asset_currency in ("ARS", "USD")
+            else "ARS"
+        )
+        return HoldingReconciliationEvent(
+            ticker=snapshot.ticker,
+            action=ReconciliationAction.REMOVED,
+            previous_quantity=prev_qty,
+            new_quantity=Decimal("0.00000000"),
+            quantity_delta=-prev_qty,
+            previous_avg_price=raw_prev_price if raw_prev_price > Decimal("0") else None,
+            new_avg_price=None,
+            currency=holding_currency,
+        )
+
+    def plan(
+        self,
+        existing: Mapping[str, PersistedHoldingSnapshot],
+        clean_records: Sequence[CleanHoldingRecord],
+        mode: ReconciliationMode = ReconciliationMode.SNAPSHOT,
+        preserve_tickers: Collection[str] | None = None,
+    ) -> ReconciliationPlan:
+        """
+        Decide how the persisted holdings in `existing` (keyed by normalized
+        ticker) must change to match `clean_records`.
+
+        Consolidated records are processed in first-appearance order; in
+        `SNAPSHOT` mode, holdings absent from the report (and not listed in
+        `preserve_tickers`) are removed in ticker order. `MERGE` keeps them.
+        """
+        preserved_tickers: set[str] = {
+            str(t).strip().upper() for t in (preserve_tickers or ()) if str(t).strip()
+        }
+        consolidated_records, consolidation_warnings = self.consolidate_clean_records(clean_records)
+
+        warnings = list(consolidation_warnings)
         events: list[HoldingReconciliationEvent] = []
+        additions: list[HoldingAddition] = []
+        updates: list[HoldingUpdate] = []
+        removals: list[str] = []
         seen_tickers: set[str] = set()
 
-        # 5. Process consolidated incoming records
         for record in consolidated_records:
-            ticker = record.ticker
-            seen_tickers.add(ticker)
-
-            if ticker not in existing_by_ticker:
-                # Case A: New position (ADDED)
-                asset = await self._ensure_asset_model(
-                    db=db,
-                    ticker=ticker,
-                    currency=record.currency,
-                    raw_fields=record.raw_fields,
-                )
-                if record.avg_price is None:
-                    db_avg_price = Decimal("0")
-                    event_new_avg_price: Decimal | None = None
-                    warnings.append(
-                        f"Ticker '{ticker}' added without average purchase price "
-                        "(persisted as 0 in ORM)."
-                    )
-                else:
-                    db_avg_price = record.avg_price
-                    event_new_avg_price = record.avg_price
-
-                ref_meta = infer_instrument_metadata(ticker, raw_currency_hint=record.currency)
-                if db_avg_price > Decimal("0"):
-                    effective_curr_price = db_avg_price
-                else:
-                    raw_ref_price = ref_meta.get("reference_price", 0)
-                    try:
-                        parsed_ref = coerce_finite_decimal(
-                            raw_ref_price, "reference_price"
-                        ).quantize(RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP)
-                        effective_curr_price = (
-                            parsed_ref
-                            if Decimal("0") <= parsed_ref < MAX_RECONCILED_DECIMAL
-                            else Decimal("0")
-                        )
-                    except ValueError:
-                        effective_curr_price = Decimal("0")
-
-                new_holding = HoldingModel(
-                    portfolio_id=portfolio.id,
-                    asset_ticker=ticker,
-                    quantity=record.quantity,
-                    average_buy_price=db_avg_price,
-                    current_price=effective_curr_price,
-                )
-                new_holding.asset = asset
-                portfolio.holdings.append(new_holding)
-
-                events.append(
-                    HoldingReconciliationEvent(
-                        ticker=ticker,
-                        action=ReconciliationAction.ADDED,
-                        previous_quantity=Decimal("0.00000000"),
-                        new_quantity=record.quantity,
-                        quantity_delta=record.quantity,
-                        previous_avg_price=None,
-                        new_avg_price=event_new_avg_price,
-                        currency=record.currency,
-                    )
-                )
+            seen_tickers.add(record.ticker)
+            snapshot = existing.get(record.ticker)
+            if snapshot is None:
+                addition, event, warning = self._plan_addition(record)
+                additions.append(addition)
             else:
-                # Case B: Existing position (UPDATED or UNCHANGED)
-                existing_holding = existing_by_ticker[ticker]
-                prev_qty = self._extract_db_decimal(existing_holding.quantity)
-                raw_prev_price = self._extract_db_decimal(existing_holding.average_buy_price)
-                prev_avg_price: Decimal | None = (
-                    raw_prev_price if raw_prev_price > Decimal("0") else None
-                )
+                update, event, warning = self._plan_existing(record, snapshot)
+                if update is not None:
+                    updates.append(update)
+            events.append(event)
+            if warning is not None:
+                warnings.append(warning)
 
-                if record.avg_price is not None:
-                    effective_new_avg_price: Decimal | None = record.avg_price
-                else:
-                    if prev_avg_price is not None:
-                        effective_new_avg_price = prev_avg_price
-                        warnings.append(
-                            f"Ticker '{ticker}' missing average purchase price in report; "
-                            f"preserved historical average price {prev_avg_price}."
-                        )
-                    else:
-                        effective_new_avg_price = None
+        if mode == ReconciliationMode.SNAPSHOT:
+            for ticker in sorted(existing.keys()):
+                if ticker in seen_tickers or ticker in preserved_tickers:
+                    continue
+                removals.append(ticker)
+                removal_event = self._removal_event(existing[ticker])
+                if removal_event is not None:
+                    events.append(removal_event)
 
-                qty_changed = abs(record.quantity - prev_qty) >= RECONCILIATION_QUANTIZE
-                if effective_new_avg_price is None and prev_avg_price is None:
-                    price_changed = False
-                elif effective_new_avg_price is None or prev_avg_price is None:
-                    price_changed = True
-                else:
-                    price_changed = (
-                        abs(effective_new_avg_price - prev_avg_price) >= RECONCILIATION_QUANTIZE
-                    )
+        return ReconciliationPlan(
+            additions=tuple(additions),
+            updates=tuple(updates),
+            removals=tuple(removals),
+            events=tuple(events),
+            warnings=tuple(warnings),
+        )
 
-                if qty_changed or price_changed:
-                    existing_holding.quantity = record.quantity
-                    existing_holding.average_buy_price = (
-                        effective_new_avg_price
-                        if effective_new_avg_price is not None
-                        else Decimal("0")
-                    )
-                    if (
-                        self._extract_db_decimal(existing_holding.current_price) <= Decimal("0")
-                        and effective_new_avg_price is not None
-                    ):
-                        existing_holding.current_price = effective_new_avg_price
-                    if (
-                        existing_holding.asset is not None
-                        and existing_holding.asset.currency != record.currency
-                    ):
-                        existing_holding.asset.currency = record.currency
-
-                    events.append(
-                        HoldingReconciliationEvent(
-                            ticker=ticker,
-                            action=ReconciliationAction.UPDATED,
-                            previous_quantity=prev_qty,
-                            new_quantity=record.quantity,
-                            quantity_delta=record.quantity - prev_qty,
-                            previous_avg_price=prev_avg_price,
-                            new_avg_price=effective_new_avg_price,
-                            currency=record.currency,
-                        )
-                    )
-                else:
-                    events.append(
-                        HoldingReconciliationEvent(
-                            ticker=ticker,
-                            action=ReconciliationAction.UNCHANGED,
-                            previous_quantity=prev_qty,
-                            new_quantity=prev_qty,
-                            quantity_delta=Decimal("0.00000000"),
-                            previous_avg_price=prev_avg_price,
-                            new_avg_price=effective_new_avg_price,
-                            currency=record.currency,
-                        )
-                    )
-
-        # 6. Process persisted holdings absent from the incoming report
-        for ticker in sorted(existing_by_ticker.keys()):
-            if ticker in seen_tickers or ticker in preserved_tickers:
-                continue
-
-            existing_holding = existing_by_ticker[ticker]
-            if mode == ReconciliationMode.SNAPSHOT:
-                prev_qty = self._extract_db_decimal(existing_holding.quantity)
-                raw_prev_price = self._extract_db_decimal(existing_holding.average_buy_price)
-                prev_avg_price = raw_prev_price if raw_prev_price > Decimal("0") else None
-                holding_currency = "ARS"
-                if existing_holding.asset is not None and existing_holding.asset.currency in (
-                    "ARS",
-                    "USD",
-                ):
-                    holding_currency = existing_holding.asset.currency
-
-                portfolio.holdings.remove(existing_holding)
-                await db.delete(existing_holding)
-
-                if prev_qty > Decimal("0"):
-                    events.append(
-                        HoldingReconciliationEvent(
-                            ticker=ticker,
-                            action=ReconciliationAction.REMOVED,
-                            previous_quantity=prev_qty,
-                            new_quantity=Decimal("0.00000000"),
-                            quantity_delta=-prev_qty,
-                            previous_avg_price=prev_avg_price,
-                            new_avg_price=None,
-                            currency=holding_currency,
-                        )
-                    )
-            else:
-                # ReconciliationMode.MERGE: keep existing holding intact in DB
-                pass
-
-        portfolio.updated_at = datetime.now(UTC)
-        await db.flush()
-
-        added_count = sum(1 for e in events if e.action == ReconciliationAction.ADDED)
-        updated_count = sum(1 for e in events if e.action == ReconciliationAction.UPDATED)
-        removed_count = sum(1 for e in events if e.action == ReconciliationAction.REMOVED)
-        unchanged_count = sum(1 for e in events if e.action == ReconciliationAction.UNCHANGED)
-
+    @staticmethod
+    def build_report(
+        portfolio_id: str,
+        mode: ReconciliationMode,
+        plan: ReconciliationPlan,
+        total_holdings_after: int,
+    ) -> ReconciliationReport:
+        """Summarize an applied plan."""
+        events = list(plan.events)
         return ReconciliationReport(
-            portfolio_id=str(portfolio.id),
+            portfolio_id=portfolio_id,
             mode=mode,
             events=events,
-            added_count=added_count,
-            updated_count=updated_count,
-            removed_count=removed_count,
-            unchanged_count=unchanged_count,
-            total_holdings_after=len(portfolio.holdings),
-            warnings=warnings,
+            added_count=sum(1 for e in events if e.action == ReconciliationAction.ADDED),
+            updated_count=sum(1 for e in events if e.action == ReconciliationAction.UPDATED),
+            removed_count=sum(1 for e in events if e.action == ReconciliationAction.REMOVED),
+            unchanged_count=sum(1 for e in events if e.action == ReconciliationAction.UNCHANGED),
+            total_holdings_after=total_holdings_after,
+            warnings=list(plan.warnings),
         )

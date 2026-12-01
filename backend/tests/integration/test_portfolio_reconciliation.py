@@ -21,7 +21,7 @@ from app.domain.services.ingestion.data_cleaning_pipeline import (
 from app.domain.services.portfolio_reconciliation import (
     EmptyReconciliationSnapshotError,
     HoldingReconciliationEvent,
-    PortfolioReconciliationService,
+    PortfolioReconciliationPlanner,
     ReconciliationAction,
     ReconciliationMode,
     ReconciliationPortfolioNotFoundError,
@@ -32,6 +32,7 @@ from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
 from app.models.user import UserModel
 from app.schemas.ingestion import IngestionReportSummary
+from app.services.portfolio_reconciliation_service import PortfolioReconciliationService
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,6 +52,11 @@ class ReconciliationSeed:
 @pytest.fixture
 def service() -> PortfolioReconciliationService:
     return PortfolioReconciliationService()
+
+
+@pytest.fixture
+def planner() -> PortfolioReconciliationPlanner:
+    return PortfolioReconciliationPlanner()
 
 
 @pytest.fixture
@@ -136,7 +142,7 @@ async def seed(db_session: AsyncSession) -> ReconciliationSeed:
 
 
 def test_consolidate_clean_records_single_and_duplicate_lots_weighted_avg_price(
-    service: PortfolioReconciliationService,
+    planner: PortfolioReconciliationPlanner,
 ) -> None:
     """
     Verify duplicate lots of the same ticker (e.g. free balance + pledged/caucion)
@@ -167,7 +173,7 @@ def test_consolidate_clean_records_single_and_duplicate_lots_weighted_avg_price(
         ),
     ]
 
-    consolidated, warnings = service.consolidate_clean_records(records)
+    consolidated, warnings = planner.consolidate_clean_records(records)
     assert len(consolidated) == 2
     assert [r.ticker for r in consolidated] == ["GGAL", "AAPL"]
 
@@ -186,7 +192,7 @@ def test_consolidate_clean_records_single_and_duplicate_lots_weighted_avg_price(
 
 
 def test_consolidate_clean_records_cross_currency_and_partial_price_warnings(
-    service: PortfolioReconciliationService,
+    planner: PortfolioReconciliationPlanner,
 ) -> None:
     """
     Verify cross-currency duplicate lots emit an explicit warning and never
@@ -224,7 +230,7 @@ def test_consolidate_clean_records_cross_currency_and_partial_price_warnings(
         ),
     ]
 
-    consolidated, warnings = service.consolidate_clean_records(records)
+    consolidated, warnings = planner.consolidate_clean_records(records)
     assert len(consolidated) == 2
 
     al30 = consolidated[0]
@@ -585,7 +591,10 @@ def test_ingestion_report_summary_contract_invariants() -> None:
 
 
 async def test_adversarial_equivalent_suffixes_consolidate_and_raw_fields_isolated(
-    service: PortfolioReconciliationService, db_session: AsyncSession, seed: ReconciliationSeed
+    service: PortfolioReconciliationService,
+    planner: PortfolioReconciliationPlanner,
+    db_session: AsyncSession,
+    seed: ReconciliationSeed,
 ) -> None:
     """
     Verify rows with equivalent exchange suffixes ('AL30' and 'AL30.BA') cleaned
@@ -616,7 +625,7 @@ async def test_adversarial_equivalent_suffixes_consolidate_and_raw_fields_isolat
     clean_res = DataCleaningPipeline().clean_records(raw_rows)
     assert clean_res.total_valid == 2
 
-    consolidated, _ = service.consolidate_clean_records(clean_res.valid_records)
+    consolidated, _ = planner.consolidate_clean_records(clean_res.valid_records)
     assert len(consolidated) == 1
     clean_res.valid_records[0].raw_fields["Nota"] = "Mutated"
     assert consolidated[0].raw_fields["Nota"] == "Original"
