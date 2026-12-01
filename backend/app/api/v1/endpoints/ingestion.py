@@ -38,7 +38,10 @@ from app.domain.services.ingestion.base_parser import (
     UnsupportedReportFormatError,
     get_report_parser,
 )
-from app.domain.services.ingestion.data_cleaning_pipeline import DataCleaningPipeline
+from app.domain.services.ingestion.data_cleaning_pipeline import (
+    CleaningErrorCode,
+    DataCleaningPipeline,
+)
 from app.domain.services.portfolio_reconciliation import (
     EmptyReconciliationSnapshotError,
     PortfolioReconciliationError,
@@ -293,6 +296,21 @@ async def upload_broker_report(
             ),
         )
 
+    # Preserve existing holdings for rows rejected due to non-zero-quantity errors
+    preserve_tickers: set[str] = set()
+    for invalid in clean_result.invalid_records:
+        if invalid.error_code == CleaningErrorCode.ZERO_QUANTITY:
+            continue
+        raw_ticker = invalid.raw_ticker
+        if not raw_ticker:
+            continue
+        try:
+            normalized = cleaning_pipeline.normalize_ticker(raw_ticker)
+        except ValueError:
+            normalized = raw_ticker.strip().upper()
+        if normalized:
+            preserve_tickers.add(normalized)
+
     # 3. Transactional Portfolio Reconciliation (Module 6.3)
     reconciliation_service = PortfolioReconciliationService()
     try:
@@ -303,6 +321,7 @@ async def upload_broker_report(
             mode=effective_mode,
             user_id=current_user.id,
             allow_empty_snapshot=effective_allow_empty,
+            preserve_tickers=preserve_tickers,
         )
         await db.commit()
     except ReconciliationPortfolioNotFoundError as exc:

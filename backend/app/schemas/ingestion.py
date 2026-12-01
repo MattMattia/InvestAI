@@ -1,4 +1,4 @@
-import math
+from decimal import Decimal
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -8,6 +8,11 @@ from app.domain.services.portfolio_reconciliation import (
     ReconciliationMode,
     ReconciliationReport,
 )
+from app.schemas.decimal_types import (
+    NonNegativeMoney,
+    OptionalPositiveRatio,
+    PositiveQuantity,
+)
 from app.schemas.envelope import BaseSchema
 
 
@@ -15,11 +20,15 @@ class RawHoldingRecord(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
     ticker: str = Field(..., description="Símbolo o ticker bursátil del activo")
-    quantity: float = Field(
+    quantity: PositiveQuantity = Field(
         ..., description="Cantidad nominal de títulos en cartera (estrictamente positiva)"
     )
-    purchase_price: float = Field(default=0.0, description="Precio promedio de compra ponderado")
-    current_price: float = Field(default=0.0, description="Precio o cotización de mercado actual")
+    purchase_price: NonNegativeMoney = Field(
+        default=Decimal("0"), description="Precio promedio de compra ponderado"
+    )
+    current_price: NonNegativeMoney = Field(
+        default=Decimal("0"), description="Precio o cotización de mercado actual"
+    )
     currency: str = Field(default="ARS", description="Moneda de denominación (ARS o USD)")
     market: str | None = Field(
         default=None, description="Plaza de negociación (ej. BCBA, BYMA, NYSE, NASDAQ)"
@@ -40,24 +49,6 @@ class RawHoldingRecord(BaseModel):
             return "ARS"
         return v.strip().upper()
 
-    @field_validator("quantity")
-    @classmethod
-    def validate_quantity(cls, v: float) -> float:
-        if not math.isfinite(v):
-            raise ValueError("La cantidad debe ser un valor numérico finito.")
-        if v <= 0:
-            raise ValueError("La cantidad debe ser estrictamente positiva (> 0).")
-        return v
-
-    @field_validator("purchase_price", "current_price")
-    @classmethod
-    def validate_prices(cls, v: float) -> float:
-        if not math.isfinite(v):
-            raise ValueError("El precio debe ser un valor numérico finito.")
-        if v < 0:
-            raise ValueError("El precio no puede ser negativo (>= 0).")
-        return v
-
 
 class IngestionBatchPayload(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -67,19 +58,9 @@ class IngestionBatchPayload(BaseModel):
     records: list[RawHoldingRecord] = Field(
         ..., description="Lista de registros de tenencia saneados"
     )
-    implicit_fx_rate: float | None = Field(
+    implicit_fx_rate: OptionalPositiveRatio = Field(
         default=None, description="Tipo de cambio implícito CCL/MEP de referencia"
     )
-
-    @field_validator("implicit_fx_rate")
-    @classmethod
-    def validate_fx_rate(cls, v: float | None) -> float | None:
-        if v is not None:
-            if not math.isfinite(v) or v <= 0:
-                raise ValueError(
-                    "El tipo de cambio implícito debe ser un valor estrictamente positivo."
-                )
-        return v
 
 
 class IngestionUploadResponse(BaseModel):

@@ -1,11 +1,13 @@
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.core.db_types import ExactNumeric
 
 if TYPE_CHECKING:
     from app.models.portfolio import PortfolioModel
@@ -33,29 +35,36 @@ class RebalanceOrderModel(Base):
         String(10),
         nullable=False,
     )
-    current_weight: Mapped[float] = mapped_column(
-        Float,
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        default="ARS",
+        server_default="ARS",
         nullable=False,
     )
-    target_weight: Mapped[float] = mapped_column(
-        Float,
+    current_weight: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
         nullable=False,
     )
-    delta_amount: Mapped[float] = mapped_column(
-        Float,
+    target_weight: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
+        nullable=False,
+    )
+    delta_amount: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
         nullable=False,
     )
     estimated_shares: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
     )
-    price_used: Mapped[float] = mapped_column(
-        Float,
+    price_used: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
         nullable=False,
     )
     status: Mapped[str] = mapped_column(
         String(30),
         default="PENDING",
+        server_default="PENDING",
         nullable=False,
     )
     justification: Mapped[str] = mapped_column(

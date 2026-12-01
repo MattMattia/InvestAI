@@ -9,6 +9,7 @@ import os
 import sys
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy import select
 
@@ -136,7 +137,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Technology",
         "market": "BYMA",
-        "cedear_ratio": 10.0,
+        "cedear_ratio": Decimal("10"),
         "underlying_ticker": "AAPL",
     },
     {
@@ -146,7 +147,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Technology",
         "market": "BYMA",
-        "cedear_ratio": 24.0,
+        "cedear_ratio": Decimal("24"),
         "underlying_ticker": "NVDA",
     },
     {
@@ -156,7 +157,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Technology",
         "market": "BYMA",
-        "cedear_ratio": 30.0,
+        "cedear_ratio": Decimal("30"),
         "underlying_ticker": "MSFT",
     },
     {
@@ -166,7 +167,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Index ETF",
         "market": "BYMA",
-        "cedear_ratio": 20.0,
+        "cedear_ratio": Decimal("20"),
         "underlying_ticker": "SPY",
     },
     {
@@ -176,7 +177,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Index ETF",
         "market": "BYMA",
-        "cedear_ratio": 20.0,
+        "cedear_ratio": Decimal("20"),
         "underlying_ticker": "QQQ",
     },
     {
@@ -186,7 +187,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Consumer Discretionary",
         "market": "BYMA",
-        "cedear_ratio": 60.0,
+        "cedear_ratio": Decimal("60"),
         "underlying_ticker": "MELI",
     },
     {
@@ -196,7 +197,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Consumer Staples",
         "market": "BYMA",
-        "cedear_ratio": 5.0,
+        "cedear_ratio": Decimal("5"),
         "underlying_ticker": "KO",
     },
     {
@@ -206,7 +207,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Automotive",
         "market": "BYMA",
-        "cedear_ratio": 15.0,
+        "cedear_ratio": Decimal("15"),
         "underlying_ticker": "TSLA",
     },
     {
@@ -216,7 +217,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Technology",
         "market": "BYMA",
-        "cedear_ratio": 144.0,
+        "cedear_ratio": Decimal("144"),
         "underlying_ticker": "AMZN",
     },
     {
@@ -226,7 +227,7 @@ DEMO_ASSETS = [
         "currency": "ARS",
         "sector": "Technology",
         "market": "BYMA",
-        "cedear_ratio": 58.0,
+        "cedear_ratio": Decimal("58"),
         "underlying_ticker": "GOOGL",
     },
     {
@@ -294,27 +295,27 @@ DEMO_ASSETS = [
 DEMO_HOLDINGS = [
     {
         "asset_ticker": "GGAL",
-        "quantity": 1500.0,
-        "average_buy_price": 4850.0,
-        "current_price": 4980.0,
+        "quantity": Decimal("1500"),
+        "average_buy_price": Decimal("4850"),
+        "current_price": Decimal("4980"),
     },
     {
         "asset_ticker": "YPFD",
-        "quantity": 250.0,
-        "average_buy_price": 28500.0,
-        "current_price": 29850.0,
+        "quantity": Decimal("250"),
+        "average_buy_price": Decimal("28500"),
+        "current_price": Decimal("29850"),
     },
     {
         "asset_ticker": "AAPL",
-        "quantity": 180.0,
-        "average_buy_price": 14200.0,
-        "current_price": 15120.0,
+        "quantity": Decimal("180"),
+        "average_buy_price": Decimal("14200"),
+        "current_price": Decimal("15120"),
     },
     {
         "asset_ticker": "AL30",
-        "quantity": 5000.0,
-        "average_buy_price": 790.0,
-        "current_price": 838.70,
+        "quantity": Decimal("5000"),
+        "average_buy_price": Decimal("790"),
+        "current_price": Decimal("838.70"),
     },
 ]
 
@@ -406,8 +407,8 @@ async def seed_demo_data() -> None:
                 user_id=user_id_str,
                 name=DEMO_PORTFOLIO_NAME,
                 investor_profile="MODERATE",
-                cash_balance_ars=2500000.0,
-                cash_balance_usd=15000.0,
+                cash_balance_ars=Decimal("2500000"),
+                cash_balance_usd=Decimal("15000"),
                 updated_at=datetime.now(UTC),
             )
             session.add(portfolio)
@@ -438,7 +439,7 @@ async def seed_demo_data() -> None:
                 # Calibrar precio actual de mercado si quedó con valor viejo
                 existing_h = existing_holdings_map[ticker]
                 existing_h.current_price = holding_data["current_price"]
-                if ticker == "AL30" and existing_h.average_buy_price < 700.0:
+                if ticker == "AL30" and existing_h.average_buy_price < Decimal("700"):
                     existing_h.average_buy_price = holding_data["average_buy_price"]
 
         await session.commit()

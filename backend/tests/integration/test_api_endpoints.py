@@ -7,6 +7,7 @@ aislamiento anti-IDOR/BOLA). Corren sobre el harness compartido de tests/conftes
 import io
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -171,7 +172,7 @@ async def test_portfolio_crud_lifecycle(
     assert data["name"] == "Cartera Crecimiento 2026"
     assert data["user_id"] == str(actors.trader_a_id)
     assert data["holdings_count"] == 2
-    assert data["total_market_value_ars"] > 0
+    assert Decimal(str(data["total_market_value_ars"])) > Decimal("0")
 
     # 2. List Portfolios
     res_list = await async_client.get("/api/v1/portfolios", headers=actors.auth_headers)
@@ -232,8 +233,8 @@ async def test_holdings_endpoints(
     h_data = res_add.json()
     holding_id = h_data["id"]
     assert h_data["asset_ticker"] == "GGAL"
-    assert h_data["quantity"] == 100.0
-    assert h_data["unrealized_pnl"] == (2100.0 - 1850.0) * 100.0
+    assert Decimal(str(h_data["quantity"])) == Decimal("100")
+    assert Decimal(str(h_data["unrealized_pnl"])) == Decimal("25000.00")
 
     # Delete Holding
     res_del_h = await async_client.delete(
@@ -620,8 +621,8 @@ async def test_rbac_viewer_blocked_from_mutations_403(
             user_id=str(actors.viewer_id),
             name="Cartera Solo Lectura Viewer",
             investor_profile="CONSERVATIVE",
-            cash_balance_ars=100000.0,
-            cash_balance_usd=0.0,
+            cash_balance_ars=Decimal("100000"),
+            cash_balance_usd=Decimal("0"),
         )
         session.add(viewer_portfolio)
         await session.commit()

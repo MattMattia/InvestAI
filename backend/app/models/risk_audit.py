@@ -2,7 +2,8 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -32,20 +33,23 @@ class RiskAuditSnapshotModel(Base):
     total_rules_evaluated: Mapped[int] = mapped_column(
         Integer,
         default=0,
+        server_default="0",
         nullable=False,
     )
     critical_alerts_count: Mapped[int] = mapped_column(
         Integer,
         default=0,
+        server_default="0",
         nullable=False,
     )
     report_payload: Mapped[dict[str, Any]] = mapped_column(
-        JSON,
+        JSON().with_variant(postgresql.JSONB(astext_type=Text()), "postgresql"),
         nullable=False,
     )
     notification_status: Mapped[str] = mapped_column(
         String(50),
         default="PENDING",
+        server_default="PENDING",
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(

@@ -36,7 +36,11 @@ class TestAlembicMigrations(unittest.TestCase):
         cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
         script_dir = ScriptDirectory.from_config(cfg)
         head_rev = script_dir.get_current_head()
-        self.assertEqual(head_rev, "001_initial_schema")
+        self.assertEqual(head_rev, "002_monetary_numeric_20_8")
+
+        rev_002 = script_dir.get_revision("002_monetary_numeric_20_8")
+        self.assertIsNotNone(rev_002)
+        self.assertEqual(rev_002.down_revision, "001_initial_schema")
 
         rev = script_dir.get_revision("001_initial_schema")
         self.assertIsNotNone(rev)
@@ -351,9 +355,11 @@ class TestAlembicMigrations(unittest.TestCase):
         # Exact numeric precision
         self.assertIn("NUMERIC(18, 4)", sql_script)
         self.assertIn("NUMERIC(24, 4)", sql_script)
+        self.assertIn("NUMERIC(20, 8)", sql_script)
 
         # Native PostgreSQL JSONB variant
         self.assertIn("JSONB", sql_script)
 
         # Alembic version metadata
         self.assertIn("001_initial_schema", sql_script)
+        self.assertIn("002_monetary_numeric_20_8", sql_script)

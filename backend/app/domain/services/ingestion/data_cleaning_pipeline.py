@@ -31,9 +31,12 @@ from app.schemas.envelope import BaseSchema
 # Defensive Security & Domain Boundaries
 # ============================================================================
 MAX_NUMERIC_STR_LENGTH: int = 32  # Mitigates Decimal exponent bomb DoS
-HOLDING_DECIMAL_QUANTIZE: Decimal = Decimal("0.0001")
-MIN_HOLDING_QUANTITY: Decimal = Decimal("0.0001")
-MAX_HOLDING_QUANTITY: Decimal = Decimal("1000000000000")  # 10^12 ceiling
+HOLDING_DECIMAL_QUANTIZE: Decimal = Decimal("0.00000001")
+MIN_HOLDING_QUANTITY: Decimal = Decimal("0.00000001")
+MAX_HOLDING_QUANTITY: Decimal = Decimal(
+    "1000000000000"
+)  # exclusive 10^12 ceiling for Numeric(20, 8)
+MAX_HOLDING_PRICE: Decimal = Decimal("1000000000000")  # exclusive 10^12 ceiling for Numeric(20, 8)
 VALID_TICKER_PATTERN: re.Pattern[str] = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,19}$")
 
 _LOCAL_EXCHANGE_SUFFIX_RE = re.compile(r"\.(BA|BCBA|RO|AR)$", re.IGNORECASE)
@@ -109,8 +112,8 @@ class CleanHoldingRecord(BaseSchema):
 
     row_number: int = Field(ge=1)
     ticker: str = Field(min_length=1, max_length=20)
-    quantity: Decimal = Field(gt=0, le=MAX_HOLDING_QUANTITY)
-    avg_price: Decimal | None = Field(default=None, gt=0)
+    quantity: Decimal = Field(gt=0, lt=MAX_HOLDING_QUANTITY)
+    avg_price: Decimal | None = Field(default=None, gt=0, lt=MAX_HOLDING_PRICE)
     currency: str = Field(default="ARS", pattern=r"^(ARS|USD)$")
     raw_fields: dict[str, Any] = Field(default_factory=dict)
 
@@ -455,14 +458,14 @@ class DataCleaningPipeline:
                 )
                 continue
 
-            if parsed_quantity > MAX_HOLDING_QUANTITY:
+            if parsed_quantity >= MAX_HOLDING_QUANTITY:
                 invalid_records.append(
                     InvalidHoldingRecord(
                         row_number=raw.row_number,
                         raw_ticker=raw.raw_ticker,
                         raw_quantity=raw.raw_quantity,
                         error_code=CleaningErrorCode.INVALID_NUMERIC_FORMAT,
-                        reason=f"Quantity {parsed_quantity} exceeds maximum limit of {MAX_HOLDING_QUANTITY}",
+                        reason=f"Quantity {parsed_quantity} exceeds maximum limit (< {MAX_HOLDING_QUANTITY})",
                     )
                 )
                 continue
@@ -483,14 +486,14 @@ class DataCleaningPipeline:
                 )
                 continue
 
-            if quantity > MAX_HOLDING_QUANTITY:
+            if quantity >= MAX_HOLDING_QUANTITY:
                 invalid_records.append(
                     InvalidHoldingRecord(
                         row_number=raw.row_number,
                         raw_ticker=raw.raw_ticker,
                         raw_quantity=raw.raw_quantity,
                         error_code=CleaningErrorCode.INVALID_NUMERIC_FORMAT,
-                        reason=f"Quantity {quantity} exceeds maximum limit of {MAX_HOLDING_QUANTITY}",
+                        reason=f"Quantity {quantity} exceeds maximum limit (< {MAX_HOLDING_QUANTITY})",
                     )
                 )
                 continue
@@ -526,10 +529,33 @@ class DataCleaningPipeline:
                         )
                         continue
 
+                    if parsed_price >= MAX_HOLDING_PRICE:
+                        invalid_records.append(
+                            InvalidHoldingRecord(
+                                row_number=raw.row_number,
+                                raw_ticker=raw.raw_ticker,
+                                raw_quantity=raw.raw_quantity,
+                                error_code=CleaningErrorCode.INVALID_PRICE,
+                                reason=f"Average purchase price {parsed_price} exceeds maximum limit (< {MAX_HOLDING_PRICE})",
+                            )
+                        )
+                        continue
+
                     quantized_price = parsed_price.quantize(
                         HOLDING_DECIMAL_QUANTIZE, rounding=ROUND_HALF_UP
                     )
-                    if quantized_price == Decimal("0.0000"):
+                    if quantized_price >= MAX_HOLDING_PRICE:
+                        invalid_records.append(
+                            InvalidHoldingRecord(
+                                row_number=raw.row_number,
+                                raw_ticker=raw.raw_ticker,
+                                raw_quantity=raw.raw_quantity,
+                                error_code=CleaningErrorCode.INVALID_PRICE,
+                                reason=f"Average purchase price {quantized_price} exceeds maximum limit (< {MAX_HOLDING_PRICE})",
+                            )
+                        )
+                        continue
+                    if quantized_price == Decimal("0"):
                         avg_price = None
                         warnings.append(
                             f"Row {raw.row_number} ({ticker}): zero or sub-pip average "
@@ -547,13 +573,15 @@ class DataCleaningPipeline:
                         and str(fb_val).strip().lower() not in _EMPTY_PRICE_PLACEHOLDERS
                     ):
                         try:
-                            fb_dec = self.parse_decimal(fb_val).quantize(
-                                HOLDING_DECIMAL_QUANTIZE, rounding=ROUND_HALF_UP
-                            )
-                            if fb_dec > Decimal("0"):
-                                avg_price = fb_dec
-                                break
-                        except ValueError:
+                            raw_fb_dec = self.parse_decimal(fb_val)
+                            if Decimal("0") < raw_fb_dec < MAX_HOLDING_PRICE:
+                                fb_dec = raw_fb_dec.quantize(
+                                    HOLDING_DECIMAL_QUANTIZE, rounding=ROUND_HALF_UP
+                                )
+                                if Decimal("0") < fb_dec < MAX_HOLDING_PRICE:
+                                    avg_price = fb_dec
+                                    break
+                        except (ValueError, InvalidOperation):
                             pass
 
             # 4. Normalize or infer currency

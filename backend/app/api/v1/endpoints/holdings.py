@@ -1,3 +1,4 @@
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -5,12 +6,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db_session, require_trader_or_admin
+from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.models.holding import HoldingModel
 from app.models.user import UserModel
 from app.schemas.portfolio import AssetResponse, HoldingCreate, HoldingResponse
 from app.services.portfolio_service import ensure_asset, get_user_portfolio_or_404
 
 router = APIRouter()
+
+_TWO_DP = Decimal("0.01")
+_HUNDRED = Decimal("100")
+_ZERO = Decimal("0")
 
 
 @router.post("/{id}/holdings", response_model=HoldingResponse, status_code=status.HTTP_201_CREATED)
@@ -59,21 +65,29 @@ async def add_or_update_holding(
     await db.flush()
     await db.refresh(holding)
 
-    cost = holding.quantity * holding.average_buy_price
-    mkt_val = holding.quantity * holding.current_price
+    qty = coerce_finite_decimal(holding.quantity, "quantity")
+    avg_price = coerce_finite_decimal(holding.average_buy_price, "average_buy_price")
+    curr_price = coerce_finite_decimal(holding.current_price, "current_price")
+
+    cost = qty * avg_price
+    mkt_val = qty * curr_price
     pnl = mkt_val - cost
-    pnl_pct = round((pnl / cost) * 100.0, 2) if cost > 0 else 0.0
+    pnl_pct = (
+        ((pnl / cost) * _HUNDRED).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+        if cost > _ZERO
+        else Decimal("0.00")
+    )
 
     return HoldingResponse(
         id=holding.id,
         portfolio_id=holding.portfolio_id,
         asset_ticker=holding.asset_ticker,
-        quantity=holding.quantity,
-        average_buy_price=holding.average_buy_price,
-        current_price=holding.current_price,
-        total_cost=round(cost, 2),
-        market_value=round(mkt_val, 2),
-        unrealized_pnl=round(pnl, 2),
+        quantity=qty,
+        average_buy_price=avg_price,
+        current_price=curr_price,
+        total_cost=cost.quantize(_TWO_DP, rounding=ROUND_HALF_UP),
+        market_value=mkt_val.quantize(_TWO_DP, rounding=ROUND_HALF_UP),
+        unrealized_pnl=pnl.quantize(_TWO_DP, rounding=ROUND_HALF_UP),
         unrealized_pnl_pct=pnl_pct,
         asset=AssetResponse(
             ticker=asset.ticker,

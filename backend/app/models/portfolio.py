@@ -1,11 +1,13 @@
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, Float, ForeignKey, String
+from sqlalchemy import DateTime, ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.core.db_types import ExactNumeric
 
 if TYPE_CHECKING:
     from app.models.holding import HoldingModel
@@ -31,6 +33,7 @@ class PortfolioModel(Base):
     name: Mapped[str] = mapped_column(
         String(255),
         default="Portafolio Principal",
+        server_default="Portafolio Principal",
         nullable=False,
     )
     investor_profile: Mapped[str] = mapped_column(
@@ -39,14 +42,16 @@ class PortfolioModel(Base):
         server_default="MODERATE",
         nullable=False,
     )
-    cash_balance_ars: Mapped[float] = mapped_column(
-        Float,
-        default=0.0,
+    cash_balance_ars: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
+        default=Decimal("0"),
+        server_default="0",
         nullable=False,
     )
-    cash_balance_usd: Mapped[float] = mapped_column(
-        Float,
-        default=0.0,
+    cash_balance_usd: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
+        default=Decimal("0"),
+        server_default="0",
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(

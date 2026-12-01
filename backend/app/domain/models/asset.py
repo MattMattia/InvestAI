@@ -1,7 +1,18 @@
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 
 from app.domain.models.fx import Currency
+
+_EXACT_SCALE = Decimal("0.00000001")
+
+
+def _to_optional_decimal(val: Decimal | float | int | str | None) -> Decimal | None:
+    if val is None:
+        return None
+    if isinstance(val, Decimal):
+        return val
+    return Decimal(str(val)).quantize(_EXACT_SCALE, rounding=ROUND_HALF_UP)
 
 
 class AssetType(str, Enum):
@@ -47,8 +58,11 @@ class Asset:
     currency: Currency
     sector: Sector = Sector.OTHER
     country: str = "AR"
-    cedear_ratio: float | None = None
+    cedear_ratio: Decimal | None = None
     underlying_ticker: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "cedear_ratio", _to_optional_decimal(self.cedear_ratio))
 
     @property
     def is_fixed_income(self) -> bool:

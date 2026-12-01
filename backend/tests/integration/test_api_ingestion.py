@@ -96,15 +96,15 @@ async def env(session_factory: SessionFactory) -> AsyncGenerator[IngestionEnv, N
         id=trader_portfolio_id,
         user_id=str(trader_id),
         name="Cartera Balanz Trader",
-        cash_balance_ars=250000.0,
-        cash_balance_usd=1000.0,
+        cash_balance_ars=Decimal("250000"),
+        cash_balance_usd=Decimal("1000"),
     )
     other_portfolio = PortfolioModel(
         id=other_portfolio_id,
         user_id=str(other_trader_id),
         name="Cartera IOL Otro Trader",
-        cash_balance_ars=100000.0,
-        cash_balance_usd=0.0,
+        cash_balance_ars=Decimal("100000"),
+        cash_balance_usd=Decimal("0"),
     )
 
     assets = [
@@ -139,31 +139,31 @@ async def env(session_factory: SessionFactory) -> AsyncGenerator[IngestionEnv, N
         HoldingModel(
             portfolio_id=trader_portfolio_id,
             asset_ticker="GGAL",
-            quantity=100.0,
-            average_buy_price=1200.0,
-            current_price=1250.0,
+            quantity=Decimal("100"),
+            average_buy_price=Decimal("1200"),
+            current_price=Decimal("1250"),
         ),
         HoldingModel(
             portfolio_id=trader_portfolio_id,
             asset_ticker="YPFD",
-            quantity=50.0,
-            average_buy_price=20000.0,
-            current_price=20500.0,
+            quantity=Decimal("50"),
+            average_buy_price=Decimal("20000"),
+            current_price=Decimal("20500"),
         ),
         HoldingModel(
             portfolio_id=trader_portfolio_id,
             asset_ticker="PAMP",
-            quantity=200.0,
-            average_buy_price=1500.0,
-            current_price=1550.0,
+            quantity=Decimal("200"),
+            average_buy_price=Decimal("1500"),
+            current_price=Decimal("1550"),
         ),
         # Other trader's holding on shared PAMP asset
         HoldingModel(
             portfolio_id=other_portfolio_id,
             asset_ticker="PAMP",
-            quantity=500.0,
-            average_buy_price=1450.0,
-            current_price=1550.0,
+            quantity=Decimal("500"),
+            average_buy_price=Decimal("1450"),
+            current_price=Decimal("1550"),
         ),
     ]
 
@@ -581,7 +581,7 @@ async def test_upload_report_all_invalid_rows_rolls_back_422_and_explicit_empty_
         holdings_before = (await session.execute(stmt)).scalars().all()
         assert len(holdings_before) == 3
 
-    # Case B: allow_empty_snapshot="true" -> 200 OK & clears portfolio
+    # Case B: allow_empty_snapshot="true" -> 200 OK; preserves rejected GGAL (I4) while removing YPFD (ZERO_QUANTITY) & absent PAMP
     res_clear = await async_client.post(
         "/api/v1/ingestion/upload-report",
         headers=env.auth_headers(),
@@ -596,8 +596,30 @@ async def test_upload_report_all_invalid_rows_rolls_back_422_and_explicit_empty_
     data = res_clear.json()["data"]
     assert data["valid_records_count"] == 0
     assert data["invalid_records_count"] == 2
-    assert data["reconciliation"]["removed_count"] == 3
-    assert data["reconciliation"]["total_holdings_after"] == 0
+    assert data["reconciliation"]["removed_count"] == 2
+    assert data["reconciliation"]["total_holdings_after"] == 1
+
+    async with session_factory() as session:
+        stmt = select(HoldingModel).where(HoldingModel.portfolio_id == env.trader_portfolio_id)
+        holdings_mid = (await session.execute(stmt)).scalars().all()
+        assert [h.asset_ticker for h in holdings_mid] == ["GGAL"]
+
+    # Case C: explicit zero-quantity snapshot with allow_empty_snapshot="true" clears remaining holding
+    zero_only_csv = b"Ticker,Cantidad,Precio\nGGAL,0,1200\n"
+    res_zero = await async_client.post(
+        "/api/v1/ingestion/upload-report",
+        headers=env.auth_headers(),
+        data={
+            "portfolio_id": env.trader_portfolio_id,
+            "mode": "SNAPSHOT",
+            "allow_empty_snapshot": "true",
+        },
+        files={"file": ("zero_rows.csv", zero_only_csv, "text/csv")},
+    )
+    assert res_zero.status_code == 200, res_zero.text
+    zero_data = res_zero.json()["data"]
+    assert zero_data["reconciliation"]["removed_count"] == 1
+    assert zero_data["reconciliation"]["total_holdings_after"] == 0
 
     async with session_factory() as session:
         stmt = select(HoldingModel).where(HoldingModel.portfolio_id == env.trader_portfolio_id)
@@ -692,11 +714,11 @@ async def test_upload_report_adversarial_sub_pip_non_xlsx_zip_and_entry_bomb(
     3. An .xlsx with lowercase '<!entity' returns HTTP 422.
     4. An .xlsx exceeding MAX_ZIP_ENTRIES (501 entries) returns HTTP 413.
     """
-    # 1. Sub-pip quantity and sub-pip average price + formula prefix '- =AL30.BA'
+    # 1. Sub-pip quantity (< 1e-8) and sub-pip average price (< 1e-8) + formula prefix '- =AL30.BA'
     sub_pip_csv = (
         b"Ticker;Cantidad;PPC;Moneda\n"
-        b"SPY;0,00004;500,00;USD\n"
-        b"- =AL30.BA;200;0,00004;ARS\n"
+        b"SPY;0,000000004;500,00;USD\n"
+        b"- =AL30.BA;200;0,000000004;ARS\n"
         b"AL30;300;850,00;ARS\n"
     )
     res_sub_pip = await async_client.post(

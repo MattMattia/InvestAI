@@ -1,3 +1,4 @@
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, status
@@ -10,6 +11,7 @@ from app.api.deps import (
     get_db_session,
     require_trader_or_admin,
 )
+from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
 from app.models.user import UserModel
@@ -27,6 +29,10 @@ from app.services.portfolio_service import (
 )
 
 router = APIRouter()
+
+_DEFAULT_FX_CCL = Decimal("1300")
+_ONE = Decimal("1")
+_TWO_DP = Decimal("0.01")
 
 
 @router.get("", response_model=list[PortfolioListItemResponse])
@@ -55,10 +61,14 @@ async def list_portfolios(
 
     items = []
     for p in portfolios:
-        total_ars = p.cash_balance_ars + (p.cash_balance_usd * 1300.0)
+        cash_ars = coerce_finite_decimal(p.cash_balance_ars, "cash_balance_ars")
+        cash_usd = coerce_finite_decimal(p.cash_balance_usd, "cash_balance_usd")
+        total_ars = cash_ars + (cash_usd * _DEFAULT_FX_CCL)
         for h in p.holdings:
-            mult = 1300.0 if (h.asset and h.asset.currency == "USD") else 1.0
-            total_ars += h.quantity * h.current_price * mult
+            qty = coerce_finite_decimal(h.quantity, "quantity")
+            curr_price = coerce_finite_decimal(h.current_price, "current_price")
+            mult = _DEFAULT_FX_CCL if (h.asset and h.asset.currency == "USD") else _ONE
+            total_ars += qty * curr_price * mult
 
         items.append(
             PortfolioListItemResponse(
@@ -66,9 +76,9 @@ async def list_portfolios(
                 user_id=str(p.user_id),
                 name=p.name,
                 investor_profile=getattr(p, "investor_profile", "MODERATE"),
-                cash_balance_ars=p.cash_balance_ars,
-                cash_balance_usd=p.cash_balance_usd,
-                total_market_value_ars=round(total_ars, 2),
+                cash_balance_ars=cash_ars,
+                cash_balance_usd=cash_usd,
+                total_market_value_ars=total_ars.quantize(_TWO_DP, rounding=ROUND_HALF_UP),
                 holdings_count=len(p.holdings),
                 updated_at=p.updated_at,
             )

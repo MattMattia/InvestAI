@@ -9,35 +9,52 @@ the simulated 5s micro-tick shown in the live view and never a static calibrated
 import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 
 logger = logging.getLogger("investai.market_price_sync")
 
+_EXACT_SCALE = Decimal("0.00000001")
+_MAX_EXACT_ABS = Decimal("1000000000000")
+
 
 class MarketPriceSync:
     """
     Writes the real price to every holding and asset of each ticker whose stored value
-    differs. The comparison runs in SQL against the database itself, so holdings added later
-    or overwritten by another process (e.g. a statement import) are corrected on the next
-    cycle even when the market price did not move.
+    differs. Quantizes each incoming price once to 1e-8 (ROUND_HALF_UP), uses that exact
+    Decimal for SQL, and float(quantized) for metrics_payload comparison and write (I5).
     """
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
     @staticmethod
-    def _valid_price(entry: Mapping[str, Any]) -> float | None:
-        try:
-            price = float(entry.get("price") or 0.0)
-        except (TypeError, ValueError):
+    def _valid_price(ticker: str, entry: Mapping[str, Any]) -> Decimal | None:
+        raw = entry.get("price")
+        if raw is None:
             return None
-        return price if price > 0 else None
+        try:
+            dec = coerce_finite_decimal(raw, "price")
+        except ValueError:
+            logger.warning("market_price_sync_skipped_invalid ticker=%s price=%r", ticker, raw)
+            return None
+        if dec <= Decimal("0") or abs(dec) >= _MAX_EXACT_ABS:
+            logger.warning("market_price_sync_skipped_bounds ticker=%s price=%s", ticker, dec)
+            return None
+        quantized = dec.quantize(_EXACT_SCALE, rounding=ROUND_HALF_UP)
+        if quantized <= Decimal("0") or abs(quantized) >= _MAX_EXACT_ABS:
+            logger.warning(
+                "market_price_sync_skipped_quantized ticker=%s price=%s", ticker, quantized
+            )
+            return None
+        return quantized
 
     async def persist(self, real_prices: Mapping[str, Mapping[str, Any]]) -> int:
         """
@@ -48,7 +65,7 @@ class MarketPriceSync:
         valid = {
             ticker: (price, entry)
             for ticker, entry in real_prices.items()
-            if (price := self._valid_price(entry)) is not None
+            if (price := self._valid_price(ticker, entry)) is not None
         }
         if not valid:
             return 0
@@ -64,15 +81,17 @@ class MarketPriceSync:
                 )
                 if result.rowcount:
                     written.add(ticker)
+
+                payload_price = float(price)
                 asset = (
                     await session.execute(select(AssetModel).where(AssetModel.ticker == ticker))
                 ).scalar_one_or_none()
                 if (
                     asset is not None
-                    and (asset.metrics_payload or {}).get("current_price") != price
+                    and (asset.metrics_payload or {}).get("current_price") != payload_price
                 ):
                     asset.metrics_payload = self._merged_payload(
-                        asset.metrics_payload, price, entry
+                        asset.metrics_payload, payload_price, entry
                     )
                     asset.metrics_updated_at = datetime.now(UTC)
                     written.add(ticker)
@@ -89,7 +108,15 @@ class MarketPriceSync:
         payload = dict(current or {})
         payload["reference_price"] = price
         payload["current_price"] = price
-        previous_close = float(entry.get("previous_close") or 0.0)
+        raw_prev = entry.get("previous_close")
+        previous_close = 0.0
+        if raw_prev is not None:
+            try:
+                prev_dec = coerce_finite_decimal(raw_prev, "previous_close")
+                if prev_dec > Decimal("0"):
+                    previous_close = float(prev_dec)
+            except ValueError:
+                previous_close = 0.0
         if previous_close > 0:
             change_nominal = round(price - previous_close, 2)
             payload["change_nominal"] = change_nominal

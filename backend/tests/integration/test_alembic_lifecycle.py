@@ -6,7 +6,9 @@ compound unique constraints, transactional rollback atomicity, and schema roundt
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import tempfile
 import unittest
 import uuid
@@ -16,12 +18,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import asyncpg
 import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import IntegrityError
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
@@ -442,3 +446,245 @@ class TestAlembicLifecycleIntegration(unittest.TestCase):
                         self.assertEqual(row_count, 0)
             finally:
                 engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_002_preflight_backfill_and_reversibility() -> None:
+    """
+    Certifies migration 002_monetary_numeric_20_8 on a disposable PostgreSQL 16 database:
+    1. Upgrade to 001_initial_schema and seed ARS + USD assets, holdings, and orders.
+    2. Inject invalid values (negative cash, Infinity) and verify preflight aborts before any ALTER,
+       reporting table, column, and row id.
+    3. Fix invalid row -> upgrade to 002 -> verify exact NUMERIC(20, 8) types, preserved values,
+       USD/ARS currency backfill, and zero-drift (`alembic check`).
+    4. Downgrade back to 001 -> verify currency dropped and types reverted to double precision.
+    5. Re-upgrade to 002 -> verify clean roundtrip and currency backfill.
+    """
+    raw_url = os.environ.get("TEST_DATABASE_URL", "").strip()
+    if not raw_url:
+        pytest.skip("TEST_DATABASE_URL is not configured")
+
+    parsed = make_url(raw_url)
+    temp_db = f"investai_l01_mig_{uuid.uuid4().hex[:8]}_test"
+    admin_dsn = (
+        f"postgresql://{parsed.username}:{parsed.password}"
+        f"@{parsed.host}:{parsed.port or 5432}/postgres"
+    )
+    target_dsn = (
+        f"postgresql://{parsed.username}:{parsed.password}"
+        f"@{parsed.host}:{parsed.port or 5432}/{temp_db}"
+    )
+    target_async_url = (
+        f"postgresql+asyncpg://{parsed.username}:{parsed.password}"
+        f"@{parsed.host}:{parsed.port or 5432}/{temp_db}"
+    )
+
+    async def _create_temp_db() -> None:
+        conn = await asyncpg.connect(admin_dsn)
+        try:
+            await conn.execute(f'CREATE DATABASE "{temp_db}"')
+        finally:
+            await conn.close()
+
+    async def _drop_temp_db() -> None:
+        conn = await asyncpg.connect(admin_dsn)
+        try:
+            await conn.execute(
+                """
+                SELECT pg_terminate_backend(pid)
+                FROM pg_stat_activity
+                WHERE datname = $1 AND pid <> pg_backend_pid()
+                """,
+                temp_db,
+            )
+            await conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}"')
+        finally:
+            await conn.close()
+
+    async def _query(fn: Any) -> Any:
+        conn = await asyncpg.connect(target_dsn)
+        try:
+            return await fn(conn)
+        finally:
+            await conn.close()
+
+    cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", target_async_url.replace("%", "%%"))
+
+    asyncio.run(_create_temp_db())
+    try:
+        # 1. Upgrade to 001_initial_schema
+        command.upgrade(cfg, "001_initial_schema")
+
+        now_dt = datetime.now(UTC)
+        user_id = str(uuid.uuid4())
+        port_id = str(uuid.uuid4())
+        ord_ars_id = str(uuid.uuid4())
+        ord_usd_native_id = str(uuid.uuid4())
+        ord_usd_asset_id = str(uuid.uuid4())
+
+        async def _seed_001(conn: asyncpg.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO users (id, email, hashed_password, full_name, is_active, role, created_at, updated_at, investor_profile)
+                VALUES ($1, 'mig002@investai.com', 'hash', 'Mig User', true, 'TRADER', $2, $2, 'MODERATE')
+                """,
+                user_id,
+                now_dt,
+            )
+            await conn.execute(
+                """
+                INSERT INTO assets (ticker, name, asset_type, currency, sector, market, cedear_ratio)
+                VALUES
+                  ('GGAL', 'Galicia', 'EQUITY', 'ARS', 'FINANCIALS', 'BYMA', NULL),
+                  ('AL30D', 'Bono AL30D', 'BOND', 'USD', 'SOVEREIGN', 'BYMA', NULL),
+                  ('CUSTUSD', 'Custom USD Bond', 'BOND', 'USD', 'SOVEREIGN', 'BYMA', 10.5)
+                """
+            )
+            await conn.execute(
+                """
+                INSERT INTO portfolios (id, user_id, name, investor_profile, cash_balance_ars, cash_balance_usd, updated_at)
+                VALUES ($1, $2, 'Mig Portfolio', 'MODERATE', -50.0, 2500.25, $3)
+                """,
+                port_id,
+                user_id,
+                now_dt,
+            )
+            await conn.execute(
+                """
+                INSERT INTO holdings (portfolio_id, asset_ticker, quantity, average_buy_price, current_price)
+                VALUES ($1, 'GGAL', 100.0, 1234.56, 1250.75)
+                """,
+                port_id,
+            )
+            await conn.execute(
+                """
+                INSERT INTO rebalance_orders
+                  (id, portfolio_id, ticker, side, current_weight, target_weight, delta_amount, estimated_shares, price_used, status, justification, created_at)
+                VALUES
+                  ($1, $4, 'GGAL', 'BUY', 25.0, 40.0, 15000.0, 12, 1250.0, 'PENDING', 'ARS order', $5),
+                  ($2, $4, 'AL30D', 'BUY', 0.0, 20.0, 650.0, 10, 65.0, 'PENDING', 'USD native', $5),
+                  ($3, $4, 'CUSTUSD', 'BUY', 0.0, 10.0, 500.0, 5, 100.0, 'PENDING', 'USD asset', $5)
+                """,
+                ord_ars_id,
+                ord_usd_native_id,
+                ord_usd_asset_id,
+                port_id,
+                now_dt,
+            )
+
+        asyncio.run(_query(_seed_001))
+
+        # 2. Preflight must abort on negative cash_balance_ars BEFORE any ALTER
+        with pytest.raises(RuntimeError) as exc_neg:
+            command.upgrade(cfg, "002_monetary_numeric_20_8")
+        err_msg = str(exc_neg.value)
+        assert "portfolios" in err_msg
+        assert "cash_balance_ars" in err_msg
+        assert port_id in err_msg
+
+        async def _check_still_001(conn: asyncpg.Connection) -> tuple[str, str]:
+            rev = await conn.fetchval("SELECT version_num FROM alembic_version")
+            dtype = await conn.fetchval(
+                """
+                SELECT data_type FROM information_schema.columns
+                WHERE table_name = 'portfolios' AND column_name = 'cash_balance_ars'
+                """
+            )
+            return str(rev), str(dtype)
+
+        rev_after_abort, dtype_after_abort = asyncio.run(_query(_check_still_001))
+        assert rev_after_abort == "001_initial_schema"
+        assert dtype_after_abort == "double precision"
+
+        # Also verify preflight aborts on Infinity
+        async def _inject_inf(conn: asyncpg.Connection) -> None:
+            await conn.execute(
+                "UPDATE portfolios SET cash_balance_ars = 'Infinity'::double precision WHERE id = $1",
+                port_id,
+            )
+
+        asyncio.run(_query(_inject_inf))
+        with pytest.raises(RuntimeError) as exc_inf:
+            command.upgrade(cfg, "002_monetary_numeric_20_8")
+        assert "portfolios" in str(exc_inf.value)
+        assert "cash_balance_ars" in str(exc_inf.value)
+
+        # 3. Fix invalid row -> upgrade to 002
+        async def _fix_cash(conn: asyncpg.Connection) -> None:
+            await conn.execute(
+                "UPDATE portfolios SET cash_balance_ars = 100000.50 WHERE id = $1",
+                port_id,
+            )
+
+        asyncio.run(_query(_fix_cash))
+        command.upgrade(cfg, "002_monetary_numeric_20_8")
+        command.check(cfg)  # Zero-Drift check on PostgreSQL 16
+
+        async def _verify_002(conn: asyncpg.Connection) -> dict[str, Any]:
+            col_info = await conn.fetchrow(
+                """
+                SELECT data_type, numeric_precision, numeric_scale
+                FROM information_schema.columns
+                WHERE table_name = 'portfolios' AND column_name = 'cash_balance_ars'
+                """
+            )
+            port_row = await conn.fetchrow(
+                "SELECT cash_balance_ars, cash_balance_usd FROM portfolios WHERE id = $1",
+                port_id,
+            )
+            order_rows = await conn.fetch("SELECT id, currency, delta_amount FROM rebalance_orders")
+            ratio = await conn.fetchval("SELECT cedear_ratio FROM assets WHERE ticker = 'CUSTUSD'")
+            return {
+                "col_info": dict(col_info),
+                "cash_ars": port_row["cash_balance_ars"],
+                "cash_usd": port_row["cash_balance_usd"],
+                "orders": {r["id"]: (r["currency"], r["delta_amount"]) for r in order_rows},
+                "ratio": ratio,
+            }
+
+        state_002 = asyncio.run(_query(_verify_002))
+        assert state_002["col_info"]["data_type"] == "numeric"
+        assert state_002["col_info"]["numeric_precision"] == 20
+        assert state_002["col_info"]["numeric_scale"] == 8
+        assert state_002["cash_ars"] == Decimal("100000.50000000")
+        assert state_002["cash_usd"] == Decimal("2500.25000000")
+        assert state_002["ratio"] == Decimal("10.50000000")
+        assert state_002["orders"][ord_ars_id][0] == "ARS"
+        assert state_002["orders"][ord_usd_native_id][0] == "USD"
+        assert state_002["orders"][ord_usd_asset_id][0] == "USD"
+
+        # 4. Downgrade to 001_initial_schema -> verify types reverted and currency removed
+        command.downgrade(cfg, "001_initial_schema")
+
+        async def _verify_downgraded(conn: asyncpg.Connection) -> tuple[str, bool]:
+            dtype = await conn.fetchval(
+                """
+                SELECT data_type FROM information_schema.columns
+                WHERE table_name = 'portfolios' AND column_name = 'cash_balance_ars'
+                """
+            )
+            has_currency = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'rebalance_orders' AND column_name = 'currency'
+                )
+                """
+            )
+            return str(dtype), bool(has_currency)
+
+        dtype_down, has_currency_down = asyncio.run(_query(_verify_downgraded))
+        assert dtype_down == "double precision"
+        assert has_currency_down is False
+
+        # 5. Re-upgrade to 002 -> verify values and currency backfill survive full roundtrip
+        command.upgrade(cfg, "002_monetary_numeric_20_8")
+        state_reup = asyncio.run(_query(_verify_002))
+        assert state_reup["cash_ars"] == Decimal("100000.50000000")
+        assert state_reup["orders"][ord_ars_id][0] == "ARS"
+        assert state_reup["orders"][ord_usd_native_id][0] == "USD"
+        assert state_reup["orders"][ord_usd_asset_id][0] == "USD"
+    finally:
+        asyncio.run(_drop_temp_db())

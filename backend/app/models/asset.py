@@ -1,10 +1,12 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import JSON, DateTime, Float, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.core.db_types import ExactNumeric
 
 if TYPE_CHECKING:
     from app.models.holding import HoldingModel
@@ -29,20 +31,23 @@ class AssetModel(Base):
     currency: Mapped[str] = mapped_column(
         String(10),
         default="ARS",
+        server_default="ARS",
         nullable=False,
     )
     sector: Mapped[str] = mapped_column(
         String(100),
         default="OTHER",
+        server_default="OTHER",
         nullable=False,
     )
     market: Mapped[str] = mapped_column(
         String(50),
         default="BYMA",
+        server_default="BYMA",
         nullable=False,
     )
-    cedear_ratio: Mapped[float | None] = mapped_column(
-        Float,
+    cedear_ratio: Mapped[Decimal | None] = mapped_column(
+        ExactNumeric(),
         nullable=True,
     )
     underlying_ticker: Mapped[str | None] = mapped_column(
@@ -54,51 +59,61 @@ class AssetModel(Base):
     history_start_date: Mapped[str | None] = mapped_column(
         String(20),
         default="2016-11-01",
+        server_default="2016-11-01",
         nullable=True,
     )
     history_years_available: Mapped[float] = mapped_column(
         Float,
         default=10.0,
+        server_default="10.0",
         nullable=False,
     )
     data_points_count: Mapped[int] = mapped_column(
         Integer,
         default=2520,
+        server_default="2520",
         nullable=False,
     )
     cagr_annualized: Mapped[float] = mapped_column(
         Float,
         default=0.12,
+        server_default="0.12",
         nullable=False,
     )
     volatility_annualized: Mapped[float] = mapped_column(
         Float,
         default=0.25,
+        server_default="0.25",
         nullable=False,
     )
     sharpe_ratio: Mapped[float] = mapped_column(
         Float,
         default=0.48,
+        server_default="0.48",
         nullable=False,
     )
     sortino_ratio: Mapped[float] = mapped_column(
         Float,
         default=0.68,
+        server_default="0.68",
         nullable=False,
     )
     max_drawdown: Mapped[float] = mapped_column(
         Float,
         default=0.28,
+        server_default="0.28",
         nullable=False,
     )
     beta_market: Mapped[float] = mapped_column(
         Float,
         default=1.0,
+        server_default="1.0",
         nullable=False,
     )
     var_95_daily: Mapped[float] = mapped_column(
         Float,
         default=0.026,
+        server_default="0.026",
         nullable=False,
     )
 

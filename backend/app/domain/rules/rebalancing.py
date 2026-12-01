@@ -1,7 +1,21 @@
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 
 from app.domain.models.portfolio import InvestorProfile, Portfolio
+
+_MONEY_SCALE = Decimal("0.01")
+_EXACT_SCALE = Decimal("0.00000001")
+_HUNDRED = Decimal("100")
+
+
+def _to_dec(val: Decimal | float | int | str) -> Decimal:
+    return val if isinstance(val, Decimal) else Decimal(str(val))
+
+
+def _q2(val: Decimal) -> Decimal:
+    q = val.quantize(_MONEY_SCALE, rounding=ROUND_HALF_UP)
+    return Decimal("0.00") if q == Decimal("0") else q
 
 
 class OrderSide(str, Enum):
@@ -21,20 +35,19 @@ class TargetAllocation:
     """
 
     ticker: str
-    target_weight: float  # Desired weight % (e.g. 25.0 = 25%)
-    tolerance_band: float | None = (
-        None  # Permitted +/- drift (e.g. 5.0 or 0.05). If None, inferred from profile.
-    )
+    target_weight: Decimal  # Desired weight % (e.g. 25.0 = 25%)
+    tolerance_band: Decimal | None = None
 
     def __post_init__(self) -> None:
-        if self.target_weight < 0.0 or self.target_weight > 100.0:
-            raise ValueError(
-                f"target_weight debe estar entre 0.0 y 100.0. Recibido: {self.target_weight}"
-            )
-        if self.tolerance_band is not None and self.tolerance_band < 0.0:
-            raise ValueError(
-                f"tolerance_band debe ser no negativa. Recibido: {self.tolerance_band}"
-            )
+        tw = _to_dec(self.target_weight)
+        object.__setattr__(self, "target_weight", tw)
+        tb = _to_dec(self.tolerance_band) if self.tolerance_band is not None else None
+        object.__setattr__(self, "tolerance_band", tb)
+
+        if tw < Decimal("0") or tw > _HUNDRED:
+            raise ValueError(f"target_weight debe estar entre 0.0 y 100.0. Recibido: {tw}")
+        if tb is not None and tb < Decimal("0"):
+            raise ValueError(f"tolerance_band debe ser no negativa. Recibido: {tb}")
 
 
 @dataclass(frozen=True)
@@ -45,12 +58,12 @@ class RebalanceOrder:
 
     ticker: str
     side: OrderSide
-    current_weight: float  # Current portfolio weight %
-    target_weight: float  # Desired target weight %
-    delta_weight: float  # Difference: target_weight - current_weight
-    delta_amount: float  # Nominal cash amount to adjust in base currency
+    current_weight: Decimal  # Current portfolio weight %
+    target_weight: Decimal  # Desired target weight %
+    delta_weight: Decimal  # Difference: target_weight - current_weight
+    delta_amount: Decimal  # Nominal cash amount to adjust in base currency
     estimated_shares: int  # Truncated integer shares to trade
-    price_used: float  # Price per share used for computation
+    price_used: Decimal  # Price per share used for computation (0 if unavailable)
     justification: str  # Deterministic audit rationale
 
 
@@ -61,51 +74,47 @@ class RebalancePlan:
     """
 
     orders: list[RebalanceOrder]
-    total_buy_amount: float
-    total_sell_amount: float
-    net_cash_flow: float  # total_sell_amount - total_buy_amount
-    available_cash: float
+    total_buy_amount: Decimal
+    total_sell_amount: Decimal
+    net_cash_flow: Decimal  # total_sell_amount - total_buy_amount
+    available_cash: Decimal
     is_liquidity_sufficient: bool
     liquidity_warning: str | None = None
 
 
 class ToleranceBandRebalancer:
     """
-    Deterministic Tolerance-band Rebalancing Engine.
+    Deterministic Tolerance-band Rebalancing Engine in Decimal.
     Only triggers rebalance transactions when an asset's allocation breaches
     its target allocation by more than the tolerance threshold:
         |current_weight - target_weight| > tolerance_band
-    Default tolerance bands by investor profile:
-        - CONSERVATIVE: ±3% (0.03)
-        - MODERATE: ±5% (0.05)
-        - AGGRESSIVE: ±8% (0.08)
     """
 
-    PROFILE_DEFAULT_BANDS: dict[InvestorProfile, float] = {
-        InvestorProfile.CONSERVATIVE: 3.0,
-        InvestorProfile.MODERATE: 5.0,
-        InvestorProfile.AGGRESSIVE: 8.0,
+    PROFILE_DEFAULT_BANDS: dict[InvestorProfile, Decimal] = {
+        InvestorProfile.CONSERVATIVE: Decimal("3.0"),
+        InvestorProfile.MODERATE: Decimal("5.0"),
+        InvestorProfile.AGGRESSIVE: Decimal("8.0"),
     }
 
-    PROFILE_DEFAULT_BANDS_DECIMAL: dict[InvestorProfile, float] = {
-        InvestorProfile.CONSERVATIVE: 0.03,
-        InvestorProfile.MODERATE: 0.05,
-        InvestorProfile.AGGRESSIVE: 0.08,
+    PROFILE_DEFAULT_BANDS_DECIMAL: dict[InvestorProfile, Decimal] = {
+        InvestorProfile.CONSERVATIVE: Decimal("0.03"),
+        InvestorProfile.MODERATE: Decimal("0.05"),
+        InvestorProfile.AGGRESSIVE: Decimal("0.08"),
     }
 
     @classmethod
-    def get_default_band(cls, profile: InvestorProfile, as_decimal: bool = False) -> float:
+    def get_default_band(cls, profile: InvestorProfile, as_decimal: bool = False) -> Decimal:
         if as_decimal:
-            return cls.PROFILE_DEFAULT_BANDS_DECIMAL.get(profile, 0.05)
-        return cls.PROFILE_DEFAULT_BANDS.get(profile, 5.0)
+            return cls.PROFILE_DEFAULT_BANDS_DECIMAL.get(profile, Decimal("0.05"))
+        return cls.PROFILE_DEFAULT_BANDS.get(profile, Decimal("5.0"))
 
     @classmethod
     def calculate_orders(
         cls,
         portfolio: Portfolio,
         targets: list[TargetAllocation],
-        prices: dict[str, float] | None = None,
-        fx_ccl: float = 1.0,
+        prices: dict[str, Decimal | float] | None = None,
+        fx_ccl: Decimal | float = Decimal("1"),
         include_hold: bool = False,
     ) -> list[RebalanceOrder]:
         plan = cls.generate_plan(
@@ -122,13 +131,14 @@ class ToleranceBandRebalancer:
         cls,
         portfolio: Portfolio,
         targets: list[TargetAllocation],
-        prices: dict[str, float] | None = None,
-        fx_ccl: float = 1.0,
+        prices: dict[str, Decimal | float] | None = None,
+        fx_ccl: Decimal | float = Decimal("1"),
         include_hold: bool = False,
     ) -> RebalancePlan:
-        prices_map = prices or {}
-        total_port_val = portfolio.total_value_ars(fx_ccl=fx_ccl)
-        current_weights = portfolio.get_holding_weights(fx_ccl=fx_ccl)
+        fx = _to_dec(fx_ccl)
+        prices_map: dict[str, Decimal] = {k: _to_dec(v) for k, v in (prices or {}).items()}
+        total_port_val = portfolio.total_value_ars(fx_ccl=fx)
+        current_weights = portfolio.get_holding_weights(fx_ccl=fx)
 
         profile = getattr(portfolio, "investor_profile", InvestorProfile.MODERATE)
         if isinstance(profile, str):
@@ -137,38 +147,40 @@ class ToleranceBandRebalancer:
             except ValueError:
                 profile = InvestorProfile.MODERATE
 
-        default_band = cls.PROFILE_DEFAULT_BANDS.get(profile, 5.0)
-
+        default_band = cls.PROFILE_DEFAULT_BANDS.get(profile, Decimal("5.0"))
         holdings_by_ticker = {h.asset.ticker: h for h in portfolio.holdings}
 
         orders: list[RebalanceOrder] = []
-        total_buy_val = 0.0
-        total_sell_val = 0.0
+        total_buy_val = Decimal("0")
+        total_sell_val = Decimal("0")
 
         for target in targets:
             ticker = target.ticker
             w_target = target.target_weight
             band = target.tolerance_band if target.tolerance_band is not None else default_band
-            if 0.0 < band <= 0.20:
-                band = band * 100.0
+            if Decimal("0") < band <= Decimal("0.20"):
+                band = band * _HUNDRED
 
-            w_current = current_weights.get(ticker, 0.0)
-            delta_w = round(w_target - w_current, 2)
+            w_current = current_weights.get(ticker, Decimal("0.00"))
+            delta_w = _q2(w_target - w_current)
             abs_drift = abs(w_current - w_target)
 
             holding = holdings_by_ticker.get(ticker)
-            price = prices_map.get(ticker)
-            if price is None and holding is not None:
-                price = holding.current_price
-            if price is None or price <= 0.0:
-                price = 1.0
+            raw_price = prices_map.get(ticker)
+            if raw_price is None and holding is not None:
+                raw_price = holding.current_price
+            if raw_price is None or raw_price <= Decimal("0"):
+                price = Decimal("0")
+            else:
+                price = raw_price.quantize(_EXACT_SCALE, rounding=ROUND_HALF_UP)
 
             if abs_drift > band:
+                delta_amt = _q2(((w_target - w_current) / _HUNDRED) * total_port_val)
+                shares = int(abs(delta_amt) / price) if price > Decimal("0") else 0
+                actual_trade_val = Decimal(shares) * price
+
                 if w_current > w_target:
                     side = OrderSide.SELL
-                    delta_amt = round((w_target - w_current) / 100.0 * total_port_val, 2)
-                    shares = int(abs(delta_amt) / price)
-                    actual_trade_val = shares * price
                     total_sell_val += actual_trade_val
                     justification = (
                         f"Activo '{ticker}' sobreponderado ({w_current:.2f}% vs objetivo {w_target:.2f}%). "
@@ -177,9 +189,6 @@ class ToleranceBandRebalancer:
                     )
                 else:
                     side = OrderSide.BUY
-                    delta_amt = round((w_target - w_current) / 100.0 * total_port_val, 2)
-                    shares = int(abs(delta_amt) / price)
-                    actual_trade_val = shares * price
                     total_buy_val += actual_trade_val
                     justification = (
                         f"Activo '{ticker}' subponderado ({w_current:.2f}% vs objetivo {w_target:.2f}%). "
@@ -208,7 +217,7 @@ class ToleranceBandRebalancer:
                         current_weight=w_current,
                         target_weight=w_target,
                         delta_weight=delta_w,
-                        delta_amount=0.0,
+                        delta_amount=Decimal("0.00"),
                         estimated_shares=0,
                         price_used=price,
                         justification=(
@@ -218,13 +227,13 @@ class ToleranceBandRebalancer:
                     )
                 )
 
-        available_cash = portfolio.cash_balance_ars + (portfolio.cash_balance_usd * fx_ccl)
+        available_cash = portfolio.cash_balance_ars + (portfolio.cash_balance_usd * fx)
         total_liquidity_available = available_cash + total_sell_val
-        is_sufficient = total_buy_val <= (total_liquidity_available + 1e-4)
+        is_sufficient = total_buy_val <= (total_liquidity_available + Decimal("0.0001"))
 
         warning_msg: str | None = None
         if not is_sufficient:
-            deficit = round(total_buy_val - total_liquidity_available, 2)
+            deficit = _q2(total_buy_val - total_liquidity_available)
             warning_msg = (
                 f"Alerta de Liquidez: Las compras sugeridas superan el efectivo disponible "
                 f"sumado a las ventas estimadas. "
@@ -233,10 +242,10 @@ class ToleranceBandRebalancer:
 
         return RebalancePlan(
             orders=orders,
-            total_buy_amount=round(total_buy_val, 2),
-            total_sell_amount=round(total_sell_val, 2),
-            net_cash_flow=round(total_sell_val - total_buy_val, 2),
-            available_cash=round(available_cash, 2),
+            total_buy_amount=_q2(total_buy_val),
+            total_sell_amount=_q2(total_sell_val),
+            net_cash_flow=_q2(total_sell_val - total_buy_val),
+            available_cash=_q2(available_cash),
             is_liquidity_sufficient=is_sufficient,
             liquidity_warning=warning_msg,
         )

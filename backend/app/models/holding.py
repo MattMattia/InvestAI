@@ -1,9 +1,11 @@
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Float, ForeignKey, Integer, String
+from sqlalchemy import ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.core.db_types import ExactNumeric
 
 if TYPE_CHECKING:
     from app.models.asset import AssetModel
@@ -30,18 +32,20 @@ class HoldingModel(Base):
         index=True,
         nullable=False,
     )
-    quantity: Mapped[float] = mapped_column(
-        Float,
+    quantity: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
         nullable=False,
     )
-    average_buy_price: Mapped[float] = mapped_column(
-        Float,
-        default=0.0,
+    average_buy_price: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
+        default=Decimal("0"),
+        server_default="0",
         nullable=False,
     )
-    current_price: Mapped[float] = mapped_column(
-        Float,
-        default=0.0,
+    current_price: Mapped[Decimal] = mapped_column(
+        ExactNumeric(),
+        default=Decimal("0"),
+        server_default="0",
         nullable=False,
     )
 

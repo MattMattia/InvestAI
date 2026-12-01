@@ -5,6 +5,7 @@ downloaded from a provider (never the simulated micro-tick, never a static seed)
 """
 
 import uuid
+from decimal import Decimal
 from typing import Any
 
 import app.models  # noqa: F401 - register ORM metadata
@@ -57,9 +58,9 @@ async def _seed_holdings(
             holding = HoldingModel(
                 portfolio_id=portfolio.id,
                 asset_ticker=ticker,
-                quantity=10.0,
-                average_buy_price=90.0,
-                current_price=INITIAL_PRICE,
+                quantity=Decimal("10"),
+                average_buy_price=Decimal("90"),
+                current_price=Decimal(str(INITIAL_PRICE)),
             )
             session.add(holding)
             holdings.append(holding)
@@ -258,9 +259,9 @@ async def test_sync_prices_holdings_added_after_an_unchanged_price(
         late = HoldingModel(
             portfolio_id=portfolio_id,
             asset_ticker=ticker,
-            quantity=1.0,
-            average_buy_price=95.0,
-            current_price=95.0,
+            quantity=Decimal("1"),
+            average_buy_price=Decimal("95"),
+            current_price=Decimal("95"),
         )
         session.add(late)
         await session.commit()
@@ -282,7 +283,9 @@ async def test_sync_restores_real_price_after_an_external_overwrite(
 
     async with session_factory() as session:  # e.g. a broker statement import
         await session.execute(
-            update(HoldingModel).where(HoldingModel.id == holding_ids[0]).values(current_price=42.0)
+            update(HoldingModel)
+            .where(HoldingModel.id == holding_ids[0])
+            .values(current_price=Decimal("42"))
         )
         await session.commit()
 

@@ -5,7 +5,9 @@ get_current_active_user para consultas), aislamiento anti-IDOR/BOLA sobre la car
 y liquidación contable atómica sobre saldos de caja y tenencias al ejecutar órdenes.
 """
 
+import uuid
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -21,16 +23,30 @@ from app.api.deps import (
 )
 from app.domain.models.fx import Currency
 from app.domain.models.order import (
-    InvalidOrderStateTransitionError,
-    Order,
+    VALID_TRANSITIONS,
     OrderSide,
     OrderState,
     OrderType,
 )
+from app.domain.services.decimal_utils import coerce_finite_decimal
+from app.domain.services.order_settlement import (
+    USD_NATIVE_TICKERS,
+    InsufficientCashError,
+    InsufficientHoldingError,
+    InvalidOrderError,
+    resolve_settlement_currency,
+    settle_order,
+)
+from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
 from app.models.rebalance_order import RebalanceOrderModel
 from app.models.user import UserModel
+from app.schemas.decimal_types import (
+    MAX_EXACT_ABS,
+    PositiveOrderShares,
+    PositivePrice,
+)
 from app.schemas.envelope import BaseSchema
 from app.schemas.user import UserRole
 from app.services.portfolio_service import (
@@ -40,7 +56,9 @@ from app.services.portfolio_service import (
 
 router = APIRouter()
 
-USD_NATIVE_TICKERS = {"AL30D", "GD30D", "AE38D", "AL35D", "GD35", "GD35D"}
+_TWO_DP = Decimal("0.01")
+_ZERO = Decimal("0")
+__all__ = ["USD_NATIVE_TICKERS", "router"]
 
 
 class OrderCreateRequest(BaseSchema):
@@ -52,11 +70,12 @@ class OrderCreateRequest(BaseSchema):
     order_type: OrderType = Field(
         default=OrderType.MARKET, description="Tipo de orden: MARKET o LIMIT"
     )
-    quantity: float = Field(..., gt=0.0, description="Cantidad nominal a operar (> 0)")
-    price: float | None = Field(
-        default=None, gt=0.0, description="Precio límite o estimado de ejecución"
+    quantity: PositiveOrderShares = Field(..., description="Cantidad nominal entera a operar (> 0)")
+    price: PositivePrice = Field(..., description="Precio límite o estimado de ejecución (> 0)")
+    currency: Currency = Field(
+        default=Currency.ARS,
+        description="Moneda declarada por el cliente (ignorada: el servidor resuelve la moneda)",
     )
-    currency: Currency = Field(default=Currency.ARS, description="Moneda de liquidación")
     justification: str | None = Field(
         default="Manual trade order", description="Motivo o justificación de la orden"
     )
@@ -86,9 +105,10 @@ class OrderResponseDTO(BaseModel):
     portfolio_id: str
     ticker: str
     side: str
+    currency: str = "ARS"
     estimated_shares: int
-    price_used: float
-    delta_amount: float
+    price_used: Decimal
+    delta_amount: Decimal
     status: str
     justification: str
     created_at: datetime
@@ -107,13 +127,15 @@ async def _settle_order_on_portfolio(
     """
     Aplica el impacto contable de una orden ejecutada (BUY o SELL) sobre la caja
     (ARS o USD) y las posiciones (HoldingModel) del portafolio propietario,
-    incluyendo aranceles BYMA/CNV (Broker 0.50% + IVA 21% + Derechos 0.10%).
+    incluyendo aranceles BYMA/CNV (Broker 0.50% + IVA 21% + Derechos 0.10%) en Decimal exacto.
     """
     portfolio = await get_user_portfolio_or_404(order_model.portfolio_id, current_user, db)
     ticker = (order_model.ticker or "").strip().upper()
-    shares = max(1, int(order_model.estimated_shares))
-    price = max(0.01, float(order_model.price_used))
+    shares = int(order_model.estimated_shares)
+    price = coerce_finite_decimal(order_model.price_used, "price_used")
     side = str(order_model.side).upper()
+    order_currency = str(order_model.currency or "ARS").strip().upper()
+    is_usd = order_currency == "USD"
 
     existing_holding: HoldingModel | None = None
     for h in portfolio.holdings:
@@ -121,38 +143,50 @@ async def _settle_order_on_portfolio(
             existing_holding = h
             break
 
-    is_usd = ticker in USD_NATIVE_TICKERS or (
-        existing_holding is not None
-        and existing_holding.asset is not None
-        and str(existing_holding.asset.currency).upper() == "USD"
+    current_cash = coerce_finite_decimal(
+        portfolio.cash_balance_usd if is_usd else portfolio.cash_balance_ars,
+        "cash_balance",
+    )
+    held_qty = (
+        coerce_finite_decimal(existing_holding.quantity, "quantity")
+        if existing_holding is not None
+        else _ZERO
+    )
+    held_avg = (
+        coerce_finite_decimal(existing_holding.average_buy_price, "average_buy_price")
+        if existing_holding is not None
+        else _ZERO
     )
 
-    gross_amount = round(shares * price, 2)
-    broker_fee = round(gross_amount * 0.005, 2)
-    broker_vat = round(broker_fee * 0.21, 2)
-    market_fee = round(gross_amount * 0.001, 2)
-    total_fees = round(broker_fee + broker_vat + market_fee, 2)
+    try:
+        settlement = settle_order(
+            side=side,
+            quantity=shares,
+            price=price,
+            cash=current_cash,
+            held_quantity=held_qty,
+            held_average_price=held_avg,
+        )
+    except (InsufficientCashError, InsufficientHoldingError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except InvalidOrderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    if is_usd:
+        portfolio.cash_balance_usd = settlement.new_cash
+    else:
+        portfolio.cash_balance_ars = settlement.new_cash
 
     if side == OrderSide.BUY.value:
-        net_debit = round(gross_amount + total_fees, 2)
-        if is_usd:
-            portfolio.cash_balance_usd = round(
-                max(0.0, float(portfolio.cash_balance_usd) - net_debit), 2
-            )
-        else:
-            portfolio.cash_balance_ars = round(
-                max(0.0, float(portfolio.cash_balance_ars) - net_debit), 2
-            )
-
         if existing_holding is not None:
-            old_qty = float(existing_holding.quantity)
-            old_avg = float(existing_holding.average_buy_price)
-            new_qty = old_qty + float(shares)
-            if new_qty > 0:
-                existing_holding.average_buy_price = round(
-                    ((old_qty * old_avg) + (float(shares) * price)) / new_qty, 4
-                )
-            existing_holding.quantity = new_qty
+            existing_holding.average_buy_price = settlement.new_average_price
+            existing_holding.quantity = settlement.new_quantity
             existing_holding.current_price = price
         else:
             asset = await ensure_asset(
@@ -164,26 +198,18 @@ async def _settle_order_on_portfolio(
             new_holding = HoldingModel(
                 portfolio_id=portfolio.id,
                 asset_ticker=asset.ticker,
-                quantity=float(shares),
-                average_buy_price=price,
+                quantity=settlement.new_quantity,
+                average_buy_price=settlement.new_average_price,
                 current_price=price,
             )
             db.add(new_holding)
 
-    elif side == OrderSide.SELL.value:
-        net_credit = round(max(0.0, gross_amount - total_fees), 2)
-        if is_usd:
-            portfolio.cash_balance_usd = round(float(portfolio.cash_balance_usd) + net_credit, 2)
+    elif side == OrderSide.SELL.value and existing_holding is not None:
+        if settlement.new_quantity == _ZERO:
+            await db.delete(existing_holding)
         else:
-            portfolio.cash_balance_ars = round(float(portfolio.cash_balance_ars) + net_credit, 2)
-
-        if existing_holding is not None:
-            remaining_qty = float(existing_holding.quantity) - float(shares)
-            if remaining_qty <= 0.0001:
-                await db.delete(existing_holding)
-            else:
-                existing_holding.quantity = remaining_qty
-                existing_holding.current_price = price
+            existing_holding.quantity = settlement.new_quantity
+            existing_holding.current_price = price
 
 
 @router.get("", response_model=list[OrderResponseDTO], status_code=status.HTTP_200_OK)
@@ -228,39 +254,46 @@ async def create_order(
     """
     portfolio = await get_user_portfolio_or_404(payload.portfolio_id, current_user, db)
 
-    try:
-        domain_order = Order(
-            portfolio_id=str(portfolio.id),
-            ticker=payload.ticker,
-            side=payload.side,
-            order_type=payload.order_type,
-            quantity=payload.quantity,
-            price=payload.price,
-            currency=payload.currency,
-        )
-    except ValueError as ve:
+    normalized_ticker = payload.ticker.strip().upper()
+    if not normalized_ticker:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(ve),
-        ) from ve
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="El ticker no puede estar vacío.",
+        )
 
-    exec_price = domain_order.price if domain_order.price is not None else 1.0
-    shares = max(1, int(round(domain_order.quantity)))
-    delta_amt = float(domain_order.quantity * exec_price)
-    if domain_order.side == OrderSide.SELL:
-        delta_amt = -abs(delta_amt)
+    asset_currency: str | None = None
+    for h in portfolio.holdings:
+        if (h.asset_ticker or "").strip().upper() == normalized_ticker and h.asset is not None:
+            asset_currency = h.asset.currency
+            break
+    if asset_currency is None:
+        asset_currency = await db.scalar(
+            select(AssetModel.currency).where(AssetModel.ticker == normalized_ticker)
+        )
+
+    settlement_currency = resolve_settlement_currency(normalized_ticker, asset_currency)
+    gross_delta = (Decimal(payload.quantity) * payload.price).quantize(
+        _TWO_DP, rounding=ROUND_HALF_UP
+    )
+    if gross_delta >= MAX_EXACT_ABS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"El monto calculado de la orden ({gross_delta}) excede el límite permitido (< {MAX_EXACT_ABS}).",
+        )
+    delta_amt = -gross_delta if payload.side == OrderSide.SELL else gross_delta
 
     order_model = RebalanceOrderModel(
-        id=domain_order.id,
+        id=str(uuid.uuid4()),
         portfolio_id=str(portfolio.id),
-        ticker=domain_order.ticker,
-        side=domain_order.side.value,
-        current_weight=0.0,
-        target_weight=0.0,
+        ticker=normalized_ticker,
+        side=payload.side.value,
+        currency=settlement_currency,
+        current_weight=_ZERO,
+        target_weight=_ZERO,
         delta_amount=delta_amt,
-        estimated_shares=shares,
-        price_used=exec_price,
-        status=domain_order.state.value,
+        estimated_shares=payload.quantity,
+        price_used=payload.price,
+        status=OrderState.CREATED.value,
         justification=payload.justification or "Manual trade order",
     )
     db.add(order_model)
@@ -339,36 +372,42 @@ async def transition_order_state(
         )
 
     previous_status = str(order_model.status).upper()
-    try:
-        current_state = OrderState(order_model.status)
-    except ValueError:
-        current_state = OrderState.CREATED
+    if previous_status in {"EXECUTED", OrderState.FILLED.value}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"La orden '{order_model.id}' ya fue ejecutada "
+                f"(estado terminal '{previous_status}') y no admite transiciones."
+            ),
+        )
 
-    domain_order = Order(
-        id=order_model.id,
-        portfolio_id=order_model.portfolio_id,
-        ticker=order_model.ticker,
-        side=OrderSide(order_model.side),
-        order_type=OrderType.MARKET,
-        quantity=float(max(1, order_model.estimated_shares)),
-        price=max(0.01, float(order_model.price_used)),
-        state=current_state,
-    )
+    if previous_status == "FAILED":
+        allowed_targets: set[OrderState] = set()
+        current_label = previous_status
+    else:
+        try:
+            current_state = OrderState(previous_status)
+        except ValueError:
+            current_state = OrderState.CREATED
+        allowed_targets = VALID_TRANSITIONS.get(current_state, set())
+        current_label = current_state.value
 
-    try:
-        domain_order.transition_to(payload.new_state, reason=payload.reason)
-    except InvalidOrderStateTransitionError as exc:
+    if payload.new_state not in allowed_targets:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
+            detail=(
+                f"Transición de estado inválida para orden {order_model.id}: "
+                f"{current_label} -> {payload.new_state.value}. "
+                f"Permitidos: {[s.value for s in allowed_targets]}"
+            ),
+        )
 
-    order_model.status = domain_order.state.value
-    if domain_order.state == OrderState.FILLED and previous_status not in {
-        OrderState.FILLED.value,
-        "EXECUTED",
-    }:
+    if payload.new_state == OrderState.FILLED:
         await _settle_order_on_portfolio(order_model, current_user, db)
+
+    order_model.status = payload.new_state.value
+    if payload.reason and payload.new_state in {OrderState.CANCELLED, OrderState.REJECTED}:
+        order_model.justification = f"{order_model.justification} | {payload.reason}"
 
     await db.flush()
     await db.refresh(order_model)

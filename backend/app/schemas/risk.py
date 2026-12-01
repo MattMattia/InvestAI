@@ -1,7 +1,14 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.schemas.decimal_types import (
+    OptionalNonNegativePercentage,
+    PercentageDecimal,
+    PositivePrice,
+)
 
 
 class RuleResultResponse(BaseModel):
@@ -49,12 +56,9 @@ class TargetAllocationInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     ticker: str = Field(..., description="Ticker del activo")
-    target_weight: float = Field(
-        ..., ge=0.0, le=100.0, description="Ponderación objetivo % (0-100)"
-    )
-    tolerance_band: float | None = Field(
+    target_weight: PercentageDecimal = Field(..., description="Ponderación objetivo % (0-100)")
+    tolerance_band: OptionalNonNegativePercentage = Field(
         default=None,
-        ge=0.0,
         description="Banda de tolerancia % (+/-). Si se omite, se infiere del perfil del inversor.",
     )
 
@@ -75,15 +79,14 @@ class RebalanceRequest(BaseModel):
         default=None,
         description="Modelo cuantitativo 10Y: AUTO, CONSERVATIVE, MODERATE, AGGRESSIVE, EQUAL_WEIGHT, MIN_VARIANCE, RISK_PARITY, MAX_SHARPE",
     )
-    tolerance_band: float | None = Field(
+    tolerance_band: OptionalNonNegativePercentage = Field(
         default=None,
-        ge=0.0,
         description="Banda de tolerancia global % (+/-) aplicada cuando los pesos objetivo son generados por el motor 10Y",
     )
-    custom_prices: dict[str, float] | None = Field(
+    custom_prices: dict[str, PositivePrice] | None = Field(
         default=None, description="Precios de mercado opcionales"
     )
-    fx_ccl: float = Field(default=1300.0, gt=0.0, description="Dólar CCL de referencia")
+    fx_ccl: PositivePrice = Field(default=Decimal("1300"), description="Dólar CCL de referencia")
     include_hold: bool = Field(default=False, description="Incluir órdenes de tipo HOLD")
 
 
@@ -92,12 +95,12 @@ class RebalanceOrderResponse(BaseModel):
 
     ticker: str
     side: str
-    current_weight: float
-    target_weight: float
-    delta_weight: float
-    delta_amount: float
+    current_weight: Decimal
+    target_weight: Decimal
+    delta_weight: Decimal
+    delta_amount: Decimal
     estimated_shares: int
-    price_used: float
+    price_used: Decimal
     justification: str
 
 
@@ -108,9 +111,9 @@ class RebalancePlanResponse(BaseModel):
     strategy_used: str = "CUSTOM_TARGETS"
     asset_metrics: list[dict[str, Any]] = Field(default_factory=list)
     orders: list[RebalanceOrderResponse]
-    total_buy_amount: float
-    total_sell_amount: float
-    net_cash_flow: float
-    available_cash: float
+    total_buy_amount: Decimal
+    total_sell_amount: Decimal
+    net_cash_flow: Decimal
+    available_cash: Decimal
     is_liquidity_sufficient: bool
     liquidity_warning: str | None = None

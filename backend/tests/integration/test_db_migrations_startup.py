@@ -10,13 +10,15 @@ from pathlib import Path
 
 import app.models  # noqa: F401 - registers every ORM table on Base.metadata
 import pytest
+from alembic import command as alembic_command
 from app.core import database
 from app.core.config import settings
 from app.core.database import BASELINE_REVISION, Base, SchemaDriftError, init_db
-from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
+
+HEAD_REVISION = "002_monetary_numeric_20_8"
 
 
 @pytest.fixture
@@ -51,7 +53,7 @@ async def test_fresh_database_is_built_by_migrations(sqlite_target: Path):
     await init_db()
 
     assert set(Base.metadata.tables) <= _tables(sqlite_target)
-    assert _version(sqlite_target) == [BASELINE_REVISION]
+    assert _version(sqlite_target) == [HEAD_REVISION]
     assert database._db_initialized is True
 
 
@@ -59,17 +61,24 @@ async def test_init_db_is_idempotent_on_versioned_database(sqlite_target: Path):
     await init_db()
     await init_db()
 
-    assert _version(sqlite_target) == [BASELINE_REVISION]
+    assert _version(sqlite_target) == [HEAD_REVISION]
 
 
 async def test_legacy_create_all_database_in_sync_is_stamped(sqlite_target: Path):
-    sync_engine = create_engine(f"sqlite:///{sqlite_target.as_posix()}")
-    Base.metadata.create_all(sync_engine)
-    sync_engine.dispose()
+    # Build an unversioned database matching the legacy 001 schema shape (no alembic_version,
+    # no post-001 columns like rebalance_orders.currency).
+    cfg = database.build_alembic_config()
+    alembic_command.upgrade(cfg, BASELINE_REVISION)
+    with sqlite3.connect(sqlite_target) as conn:
+        conn.execute("DROP TABLE alembic_version")
+        conn.commit()
 
     await init_db()
 
-    assert _version(sqlite_target) == [BASELINE_REVISION]
+    assert _version(sqlite_target) == [HEAD_REVISION]
+    with sqlite3.connect(sqlite_target) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(rebalance_orders)").fetchall()}
+    assert "currency" in cols
 
 
 async def test_legacy_database_with_drift_fails_fast_without_mutation(sqlite_target: Path):

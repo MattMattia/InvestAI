@@ -10,10 +10,9 @@ reconciliation modes.
 
 from __future__ import annotations
 
-import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from typing import Any
 from uuid import UUID
@@ -23,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.domain.services.ingestion.data_cleaning_pipeline import CleanHoldingRecord
 from app.domain.services.market_data_provider import infer_instrument_metadata
 from app.models.asset import AssetModel
@@ -33,7 +33,8 @@ from app.schemas.envelope import BaseSchema
 # ============================================================================
 # Quantitative & Numerical Precision Constants
 # ============================================================================
-RECONCILIATION_QUANTIZE: Decimal = Decimal("0.0001")
+RECONCILIATION_QUANTIZE: Decimal = Decimal("0.00000001")
+MAX_RECONCILED_DECIMAL: Decimal = Decimal("1000000000000")
 
 _KNOWN_SOVEREIGN_TICKERS: frozenset[str] = frozenset(
     {
@@ -137,30 +138,6 @@ class ReconciliationAction(str, Enum):
     UNCHANGED = "UNCHANGED"
 
 
-def _coerce_finite_decimal(value: Any, field_name: str) -> Decimal:
-    if isinstance(value, bool) or value is None:
-        raise ValueError(f"Boolean or None value is not permitted for '{field_name}'")
-    if isinstance(value, Decimal):
-        dec = value
-    elif isinstance(value, int):
-        dec = Decimal(value)
-    elif isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite float is not permitted for '{field_name}'")
-        dec = Decimal(str(value))
-    elif isinstance(value, str):
-        try:
-            dec = Decimal(value.strip())
-        except InvalidOperation as exc:
-            raise ValueError(f"Invalid Decimal string for '{field_name}'") from exc
-    else:
-        raise ValueError(f"Unsupported type '{type(value).__name__}' for '{field_name}'")
-
-    if not dec.is_finite():
-        raise ValueError(f"Non-finite Decimal is not permitted for '{field_name}'")
-    return dec
-
-
 class HoldingReconciliationEvent(BaseSchema):
     """
     Immutable audit event capturing the before/after state of a reconciled holding.
@@ -168,8 +145,8 @@ class HoldingReconciliationEvent(BaseSchema):
 
     ticker: str = Field(min_length=1, max_length=20)
     action: ReconciliationAction
-    previous_quantity: Decimal = Field(default=Decimal("0.0000"), ge=0)
-    new_quantity: Decimal = Field(default=Decimal("0.0000"), ge=0)
+    previous_quantity: Decimal = Field(default=Decimal("0.00000000"), ge=0)
+    new_quantity: Decimal = Field(default=Decimal("0.00000000"), ge=0)
     quantity_delta: Decimal
     previous_avg_price: Decimal | None = Field(default=None, gt=0)
     new_avg_price: Decimal | None = Field(default=None, gt=0)
@@ -183,14 +160,14 @@ class HoldingReconciliationEvent(BaseSchema):
     )
     @classmethod
     def _validate_required_decimals(cls, v: Any, info: Any) -> Decimal:
-        return _coerce_finite_decimal(v, str(info.field_name))
+        return coerce_finite_decimal(v, str(info.field_name))
 
     @field_validator("previous_avg_price", "new_avg_price", mode="before")
     @classmethod
     def _validate_optional_decimals(cls, v: Any, info: Any) -> Decimal | None:
         if v is None:
             return None
-        return _coerce_finite_decimal(v, str(info.field_name))
+        return coerce_finite_decimal(v, str(info.field_name))
 
     @model_validator(mode="after")
     def _enforce_accounting_invariants(self) -> HoldingReconciliationEvent:
@@ -256,18 +233,15 @@ class PortfolioReconciliationService:
     @staticmethod
     def _extract_db_decimal(val: Any) -> Decimal:
         """
-        Safely convert a database numeric value (`float | int | Decimal`) into a
-        4-decimal quantized `Decimal`.
+        Safely convert a database numeric value (`float | int | Decimal`) into an
+        8-decimal quantized `Decimal`.
         """
         if val is None:
-            return Decimal("0.0000")
-        if isinstance(val, Decimal):
-            raw = val
-        else:
-            raw = Decimal(str(val))
+            return Decimal("0.00000000")
+        raw = coerce_finite_decimal(val, "db_value")
         quantized = raw.quantize(RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP)
         if quantized == Decimal("0"):
-            return Decimal("0.0000")
+            return Decimal("0.00000000")
         return quantized
 
     @staticmethod
@@ -322,6 +296,18 @@ class PortfolioReconciliationService:
         result = await db.execute(stmt)
         asset = result.scalar_one_or_none()
         if asset is None:
+            raw_ratio = meta.get("cedear_ratio")
+            cedear_ratio_dec: Decimal | None = None
+            if raw_ratio is not None:
+                try:
+                    parsed_ratio = coerce_finite_decimal(raw_ratio, "cedear_ratio").quantize(
+                        RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP
+                    )
+                    if abs(parsed_ratio) < MAX_RECONCILED_DECIMAL:
+                        cedear_ratio_dec = parsed_ratio
+                except ValueError:
+                    cedear_ratio_dec = None
+
             asset = AssetModel(
                 ticker=normalized_ticker,
                 name=meta.get("name", normalized_ticker),
@@ -329,7 +315,7 @@ class PortfolioReconciliationService:
                 currency=currency,
                 sector=meta.get("sector", "OTHER"),
                 market="BYMA",
-                cedear_ratio=meta.get("cedear_ratio"),
+                cedear_ratio=cedear_ratio_dec,
                 underlying_ticker=meta.get("underlying_ticker"),
                 history_start_date=meta.get("history_start_date", "2016-11-01"),
                 history_years_available=float(meta.get("history_years_available", 10.0)),
@@ -399,6 +385,10 @@ class PortfolioReconciliationService:
             total_qty = sum((r.quantity for r in group), Decimal("0")).quantize(
                 RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP
             )
+            if total_qty >= MAX_RECONCILED_DECIMAL:
+                raise PortfolioReconciliationError(
+                    f"Consolidated quantity for '{ticker}' exceeds numeric ceiling (< 10^12)."
+                )
             primary_currency = group[0].currency
 
             mismatched_lots = [r for r in group if r.currency != primary_currency]
@@ -430,6 +420,10 @@ class PortfolioReconciliationService:
                     q_weighted = (total_cost / priced_qty).quantize(
                         RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP
                     )
+                    if q_weighted >= MAX_RECONCILED_DECIMAL:
+                        raise PortfolioReconciliationError(
+                            f"Consolidated average price for '{ticker}' exceeds numeric ceiling (< 10^12)."
+                        )
                     weighted_avg_price = q_weighted if q_weighted > Decimal("0") else None
 
             warnings.append(
@@ -458,11 +452,15 @@ class PortfolioReconciliationService:
         mode: ReconciliationMode = ReconciliationMode.SNAPSHOT,
         user_id: str | UUID | None = None,
         allow_empty_snapshot: bool = False,
+        preserve_tickers: Collection[str] | None = None,
     ) -> ReconciliationReport:
         """
         Reconcile persisted holdings of `portfolio_id` against `clean_records`
         within the active database transaction.
         """
+        preserved_tickers: set[str] = {
+            str(t).strip().upper() for t in (preserve_tickers or ()) if str(t).strip()
+        }
         # 1. Accidental Full-Portfolio Wipeout Guard
         if (
             mode == ReconciliationMode.SNAPSHOT
@@ -512,27 +510,37 @@ class PortfolioReconciliationService:
                     raw_fields=record.raw_fields,
                 )
                 if record.avg_price is None:
-                    db_avg_price = 0.0
+                    db_avg_price = Decimal("0")
                     event_new_avg_price: Decimal | None = None
                     warnings.append(
                         f"Ticker '{ticker}' added without average purchase price "
-                        "(persisted as 0.0 in ORM)."
+                        "(persisted as 0 in ORM)."
                     )
                 else:
-                    db_avg_price = float(record.avg_price)
+                    db_avg_price = record.avg_price
                     event_new_avg_price = record.avg_price
 
                 ref_meta = infer_instrument_metadata(ticker, raw_currency_hint=record.currency)
-                effective_curr_price = (
-                    db_avg_price
-                    if db_avg_price > 0.0
-                    else float(ref_meta.get("reference_price", 0.0))
-                )
+                if db_avg_price > Decimal("0"):
+                    effective_curr_price = db_avg_price
+                else:
+                    raw_ref_price = ref_meta.get("reference_price", 0)
+                    try:
+                        parsed_ref = coerce_finite_decimal(
+                            raw_ref_price, "reference_price"
+                        ).quantize(RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP)
+                        effective_curr_price = (
+                            parsed_ref
+                            if Decimal("0") <= parsed_ref < MAX_RECONCILED_DECIMAL
+                            else Decimal("0")
+                        )
+                    except ValueError:
+                        effective_curr_price = Decimal("0")
 
                 new_holding = HoldingModel(
                     portfolio_id=portfolio.id,
                     asset_ticker=ticker,
-                    quantity=float(record.quantity),
+                    quantity=record.quantity,
                     average_buy_price=db_avg_price,
                     current_price=effective_curr_price,
                 )
@@ -543,7 +551,7 @@ class PortfolioReconciliationService:
                     HoldingReconciliationEvent(
                         ticker=ticker,
                         action=ReconciliationAction.ADDED,
-                        previous_quantity=Decimal("0.0000"),
+                        previous_quantity=Decimal("0.00000000"),
                         new_quantity=record.quantity,
                         quantity_delta=record.quantity,
                         previous_avg_price=None,
@@ -583,17 +591,17 @@ class PortfolioReconciliationService:
                     )
 
                 if qty_changed or price_changed:
-                    existing_holding.quantity = float(record.quantity)
+                    existing_holding.quantity = record.quantity
                     existing_holding.average_buy_price = (
-                        float(effective_new_avg_price)
+                        effective_new_avg_price
                         if effective_new_avg_price is not None
-                        else 0.0
+                        else Decimal("0")
                     )
                     if (
-                        existing_holding.current_price <= 0.0
+                        self._extract_db_decimal(existing_holding.current_price) <= Decimal("0")
                         and effective_new_avg_price is not None
                     ):
-                        existing_holding.current_price = float(effective_new_avg_price)
+                        existing_holding.current_price = effective_new_avg_price
                     if (
                         existing_holding.asset is not None
                         and existing_holding.asset.currency != record.currency
@@ -619,7 +627,7 @@ class PortfolioReconciliationService:
                             action=ReconciliationAction.UNCHANGED,
                             previous_quantity=prev_qty,
                             new_quantity=prev_qty,
-                            quantity_delta=Decimal("0.0000"),
+                            quantity_delta=Decimal("0.00000000"),
                             previous_avg_price=prev_avg_price,
                             new_avg_price=effective_new_avg_price,
                             currency=record.currency,
@@ -628,7 +636,7 @@ class PortfolioReconciliationService:
 
         # 6. Process persisted holdings absent from the incoming report
         for ticker in sorted(existing_by_ticker.keys()):
-            if ticker in seen_tickers:
+            if ticker in seen_tickers or ticker in preserved_tickers:
                 continue
 
             existing_holding = existing_by_ticker[ticker]
@@ -652,7 +660,7 @@ class PortfolioReconciliationService:
                             ticker=ticker,
                             action=ReconciliationAction.REMOVED,
                             previous_quantity=prev_qty,
-                            new_quantity=Decimal("0.0000"),
+                            new_quantity=Decimal("0.00000000"),
                             quantity_delta=-prev_qty,
                             previous_avg_price=prev_avg_price,
                             new_avg_price=None,

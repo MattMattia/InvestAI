@@ -348,8 +348,8 @@ class TestDataCleaningPipeline(unittest.TestCase):
         self,
     ) -> None:
         """
-        Verify sub-pip positive quantities ('0,00004' -> quantizes to '0.0000') are
-        rejected as ZERO_QUANTITY, and sub-pip average prices ('0,00004') are
+        Verify sub-pip positive quantities ('0,000000004' -> quantizes to '0.00000000') are
+        rejected as ZERO_QUANTITY, and sub-pip average prices ('0,000000004') are
         normalized to None with an auditable warning.
         """
         pipeline = DataCleaningPipeline()
@@ -357,15 +357,15 @@ class TestDataCleaningPipeline(unittest.TestCase):
             RawHoldingRecord(
                 row_number=2,
                 raw_ticker="GGAL",
-                raw_quantity="0,00004",
+                raw_quantity="0,000000004",
                 raw_avg_price="1200,00",
                 raw_currency="ARS",
             ),
             RawHoldingRecord(
                 row_number=3,
                 raw_ticker="YPFD",
-                raw_quantity="10,00004",
-                raw_avg_price="0,00004",
+                raw_quantity="10,000000004",
+                raw_avg_price="0,000000004",
                 raw_currency="ARS",
             ),
         ]
@@ -375,7 +375,7 @@ class TestDataCleaningPipeline(unittest.TestCase):
         self.assertEqual(result.total_invalid, 1)
         self.assertEqual(result.invalid_records[0].error_code, CleaningErrorCode.ZERO_QUANTITY)
         self.assertEqual(result.valid_records[0].ticker, "YPFD")
-        self.assertEqual(result.valid_records[0].quantity, Decimal("10.0000"))
+        self.assertEqual(result.valid_records[0].quantity, Decimal("10.00000000"))
         self.assertIsNone(result.valid_records[0].avg_price)
         self.assertEqual(len(result.warnings), 1)
         self.assertIn("YPFD", result.warnings[0])

@@ -9,7 +9,7 @@ import logging
 import re
 import uuid
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -29,6 +29,7 @@ from app.api.deps import (
     resolve_active_user,
 )
 from app.api.middleware.trace import get_current_request_id
+from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.domain.services.fx_calculator import (
     FXCalculatorError,
     calculate_ccl_rate,
@@ -540,6 +541,18 @@ async def _upsert_asset_metrics_in_db(
     now_utc = datetime.now(UTC)
 
     if asset is None:
+        raw_ratio = meta.get("cedear_ratio")
+        cedear_ratio_dec: Decimal | None = None
+        if raw_ratio is not None:
+            try:
+                parsed_ratio = coerce_finite_decimal(raw_ratio, "cedear_ratio").quantize(
+                    Decimal("0.00000001"), rounding=ROUND_HALF_UP
+                )
+                if abs(parsed_ratio) < Decimal("1000000000000"):
+                    cedear_ratio_dec = parsed_ratio
+            except ValueError:
+                cedear_ratio_dec = None
+
         asset = AssetModel(
             ticker=ticker,
             name=meta.get("name", ticker),
@@ -547,7 +560,7 @@ async def _upsert_asset_metrics_in_db(
             currency=meta.get("currency", "ARS"),
             sector=meta.get("sector", "OTHER"),
             market="BYMA",
-            cedear_ratio=meta.get("cedear_ratio"),
+            cedear_ratio=cedear_ratio_dec,
             underlying_ticker=meta.get("underlying_ticker"),
         )
         db.add(asset)

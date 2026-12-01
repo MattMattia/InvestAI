@@ -1,7 +1,9 @@
 import io
+import math
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 import pandas as pd
@@ -10,6 +12,9 @@ from pydantic import ValidationError
 from app.domain.models.asset import Asset, AssetType, Currency, Sector
 from app.domain.models.portfolio import Holding
 from app.schemas.ingestion import RawHoldingRecord
+
+_PARSER_QUANTIZE: Decimal = Decimal("0.00000001")
+_PARSER_CEILING: Decimal = Decimal("1000000000000")
 
 
 @dataclass
@@ -194,28 +199,44 @@ class UniversalHoldingParser(BaseHoldingParser):
 
         return resolved
 
-    def _parse_numeric(self, val: Any) -> float:
-        if val is None or pd.isna(val):
-            raise ValueError("Valor nulo o vacío.")
-        if isinstance(val, int | float):
-            return float(val)
+    def _parse_numeric(self, val: Any) -> Decimal:
+        if val is None or isinstance(val, bool) or pd.isna(val):
+            raise ValueError("Valor nulo, booleano o vacío.")
+        if isinstance(val, Decimal):
+            dec = val
+        elif isinstance(val, int):
+            dec = Decimal(val)
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                raise ValueError("Valor numérico no finito.")
+            dec = Decimal(str(val))
+        else:
+            s = str(val).strip()
+            if not s:
+                raise ValueError("Cadena numérica vacía.")
 
-        s = str(val).strip()
-        if not s:
-            raise ValueError("Cadena numérica vacía.")
+            # Latin formatting: 1.850,50 -> 1850.50
+            if "." in s and "," in s:
+                dot_idx = s.rfind(".")
+                comma_idx = s.rfind(",")
+                if comma_idx > dot_idx:
+                    s = s.replace(".", "").replace(",", ".")
+                else:
+                    s = s.replace(",", "")
+            elif "," in s and "." not in s:
+                s = s.replace(",", ".")
 
-        # Latin formatting: 1.850,50 -> 1850.50
-        if "." in s and "," in s:
-            dot_idx = s.rfind(".")
-            comma_idx = s.rfind(",")
-            if comma_idx > dot_idx:
-                s = s.replace(".", "").replace(",", ".")
-            else:
-                s = s.replace(",", "")
-        elif "," in s and "." not in s:
-            s = s.replace(",", ".")
+            try:
+                dec = Decimal(s)
+            except InvalidOperation as exc:
+                raise ValueError(f"Formato numérico inválido: '{val}'") from exc
 
-        return float(s)
+        if not dec.is_finite():
+            raise ValueError("Valor numérico no finito.")
+        quantized = dec.quantize(_PARSER_QUANTIZE, rounding=ROUND_HALF_UP)
+        if abs(quantized) >= _PARSER_CEILING:
+            raise ValueError("Valor numérico supera el techo permitido (< 10^12).")
+        return quantized
 
     def _infer_asset_type(self, ticker: str, explicit_type: str | None = None) -> AssetType:
         if explicit_type:
@@ -290,7 +311,7 @@ class UniversalHoldingParser(BaseHoldingParser):
                 raw_qty = row.get(col_map["quantity"])
                 quantity = self._parse_numeric(raw_qty)
 
-                purchase_price = 0.0
+                purchase_price = Decimal("0")
                 if "purchase_price" in col_map and not pd.isna(row.get(col_map["purchase_price"])):
                     purchase_price = self._parse_numeric(row.get(col_map["purchase_price"]))
 

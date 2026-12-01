@@ -1,7 +1,13 @@
-import math
 from datetime import datetime
+from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.schemas.decimal_types import (
+    NonNegativeMoney,
+    OptionalNonNegativeMoney,
+    PositiveQuantity,
+)
 
 
 class AssetResponse(BaseModel):
@@ -13,7 +19,7 @@ class AssetResponse(BaseModel):
     currency: str
     sector: str
     market: str
-    cedear_ratio: float | None = None
+    cedear_ratio: Decimal | None = None
     underlying_ticker: str | None = None
 
 
@@ -21,9 +27,13 @@ class HoldingCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     ticker: str = Field(..., description="Ticker o código de especie")
-    quantity: float = Field(..., description="Cantidad nominal de títulos")
-    average_buy_price: float = Field(default=0.0, description="Precio de compra promedio")
-    current_price: float = Field(default=0.0, description="Cotización actual de mercado")
+    quantity: PositiveQuantity = Field(..., description="Cantidad nominal de títulos")
+    average_buy_price: NonNegativeMoney = Field(
+        default=Decimal("0"), description="Precio de compra promedio"
+    )
+    current_price: NonNegativeMoney = Field(
+        default=Decimal("0"), description="Cotización actual de mercado"
+    )
     currency: str = Field(default="ARS", description="Moneda (ARS o USD)")
     market: str | None = Field(default="BYMA", description="Plaza bursátil")
     asset_type: str | None = Field(default=None, description="Tipo de activo")
@@ -36,20 +46,6 @@ class HoldingCreate(BaseModel):
             raise ValueError("El ticker no puede estar vacío.")
         return v.strip().upper()
 
-    @field_validator("quantity")
-    @classmethod
-    def validate_quantity(cls, v: float) -> float:
-        if not math.isfinite(v) or v <= 0:
-            raise ValueError("La cantidad debe ser estrictamente positiva (> 0).")
-        return v
-
-    @field_validator("average_buy_price", "current_price")
-    @classmethod
-    def validate_prices(cls, v: float) -> float:
-        if not math.isfinite(v) or v < 0:
-            raise ValueError("El precio debe ser un valor no negativo (>= 0).")
-        return v
-
 
 class HoldingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -57,14 +53,14 @@ class HoldingResponse(BaseModel):
     id: int
     portfolio_id: str
     asset_ticker: str
-    quantity: float
-    average_buy_price: float
-    current_price: float
-    total_cost: float = 0.0
-    market_value: float = 0.0
-    unrealized_pnl: float = 0.0
-    unrealized_pnl_pct: float = 0.0
-    weight_pct: float | None = None
+    quantity: Decimal
+    average_buy_price: Decimal
+    current_price: Decimal
+    total_cost: Decimal = Decimal("0.00")
+    market_value: Decimal = Decimal("0.00")
+    unrealized_pnl: Decimal = Decimal("0.00")
+    unrealized_pnl_pct: Decimal = Decimal("0.00")
+    weight_pct: Decimal | None = None
     asset: AssetResponse | None = None
 
 
@@ -75,8 +71,8 @@ class PortfolioCreate(BaseModel):
     investor_profile: str = Field(
         default="MODERATE", description="Perfil del inversor: CONSERVATIVE, MODERATE, AGGRESSIVE"
     )
-    cash_balance_ars: float = Field(default=0.0, ge=0.0)
-    cash_balance_usd: float = Field(default=0.0, ge=0.0)
+    cash_balance_ars: NonNegativeMoney = Field(default=Decimal("0"))
+    cash_balance_usd: NonNegativeMoney = Field(default=Decimal("0"))
     holdings: list[HoldingCreate] | None = None
 
     @field_validator("investor_profile")
@@ -95,8 +91,8 @@ class PortfolioUpdate(BaseModel):
     investor_profile: str | None = Field(
         default=None, description="Perfil del inversor: CONSERVATIVE, MODERATE, AGGRESSIVE"
     )
-    cash_balance_ars: float | None = Field(default=None, ge=0.0)
-    cash_balance_usd: float | None = Field(default=None, ge=0.0)
+    cash_balance_ars: OptionalNonNegativeMoney = Field(default=None)
+    cash_balance_usd: OptionalNonNegativeMoney = Field(default=None)
 
     @field_validator("investor_profile")
     @classmethod
@@ -116,9 +112,9 @@ class PortfolioListItemResponse(BaseModel):
     user_id: str
     name: str
     investor_profile: str = "MODERATE"
-    cash_balance_ars: float
-    cash_balance_usd: float
-    total_market_value_ars: float
+    cash_balance_ars: Decimal
+    cash_balance_usd: Decimal
+    total_market_value_ars: Decimal
     holdings_count: int
     updated_at: datetime
 
@@ -130,10 +126,10 @@ class PortfolioResponse(BaseModel):
     user_id: str
     name: str
     investor_profile: str = "MODERATE"
-    cash_balance_ars: float
-    cash_balance_usd: float
-    total_market_value_ars: float
-    total_market_value_usd: float
+    cash_balance_ars: Decimal
+    cash_balance_usd: Decimal
+    total_market_value_ars: Decimal
+    total_market_value_usd: Decimal
     holdings_count: int
     holdings: list[HoldingResponse]
     updated_at: datetime

@@ -5,6 +5,8 @@ Corre sobre el harness compartido de ``tests/conftest.py`` (PostgreSQL con
 ``TEST_DATABASE_URL``; si no, SQLite en memoria, ADR-0007).
 """
 
+from decimal import Decimal
+
 import pytest
 from app.core.database import Base
 from app.models import (
@@ -74,7 +76,7 @@ async def test_full_portfolio_holdings_and_audit_graph(db_session: AsyncSession)
         currency="ARS",
         sector="TECHNOLOGY",
         market="BYMA",
-        cedear_ratio=10.0,
+        cedear_ratio=Decimal("10"),
         underlying_ticker="AAPL",
     )
     al30 = AssetModel(
@@ -92,8 +94,8 @@ async def test_full_portfolio_holdings_and_audit_graph(db_session: AsyncSession)
         id="p-1",
         user_id="u-2",
         name="Cartera Modelo",
-        cash_balance_ars=50000.0,
-        cash_balance_usd=100.0,
+        cash_balance_ars=Decimal("50000"),
+        cash_balance_usd=Decimal("100"),
     )
     db_session.add(portfolio)
 
@@ -101,16 +103,16 @@ async def test_full_portfolio_holdings_and_audit_graph(db_session: AsyncSession)
     h1 = HoldingModel(
         portfolio_id="p-1",
         asset_ticker="AAPL",
-        quantity=15.0,
-        average_buy_price=1200.0,
-        current_price=1350.0,
+        quantity=Decimal("15"),
+        average_buy_price=Decimal("1200"),
+        current_price=Decimal("1350"),
     )
     h2 = HoldingModel(
         portfolio_id="p-1",
         asset_ticker="AL30",
-        quantity=300.0,
-        average_buy_price=280.0,
-        current_price=310.0,
+        quantity=Decimal("300"),
+        average_buy_price=Decimal("280"),
+        current_price=Decimal("310"),
     )
     db_session.add_all([h1, h2])
 
@@ -132,11 +134,11 @@ async def test_full_portfolio_holdings_and_audit_graph(db_session: AsyncSession)
         portfolio_id="p-1",
         ticker="AAPL",
         side="SELL",
-        current_weight=45.0,
-        target_weight=30.0,
-        delta_amount=-15000.0,
+        current_weight=Decimal("45"),
+        target_weight=Decimal("30"),
+        delta_amount=Decimal("-15000"),
         estimated_shares=11,
-        price_used=1350.0,
+        price_used=Decimal("1350"),
         status="PENDING",
         justification="Desvío de 15% supera banda de tolerancia (±5%).",
     )
@@ -164,7 +166,7 @@ async def test_full_portfolio_holdings_and_audit_graph(db_session: AsyncSession)
     # Verify holding navigates to asset
     h_aapl = [h for h in queried_port.holdings if h.asset_ticker == "AAPL"][0]
     assert h_aapl.asset.name == "Apple Inc. CEDEAR"
-    assert h_aapl.asset.cedear_ratio == 10.0
+    assert h_aapl.asset.cedear_ratio == Decimal("10")
 
     # Verify audit snapshot payload
     snap = queried_port.risk_snapshots[0]

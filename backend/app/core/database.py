@@ -65,6 +65,10 @@ class Base(DeclarativeBase):
 
 ALEMBIC_INI_PATH: Path = Path(__file__).resolve().parents[2] / "alembic.ini"
 BASELINE_REVISION: str = "001_initial_schema"
+# Columns added by revisions after BASELINE_REVISION so unversioned 001 databases can still be adopted.
+LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
+    {("rebalance_orders", "currency")}
+)
 
 _db_initialized = False
 _init_lock = asyncio.Lock()
@@ -99,6 +103,11 @@ def _legacy_schema_drift(sync_conn: Connection) -> list[str] | None:
             if diff[0] in ("add_table", "remove_table"):
                 drift.append(f"{diff[0]} {diff[1].name}")
             else:
+                if (
+                    diff[0] == "add_column"
+                    and (diff[2], diff[3].name) in LEGACY_POST_BASELINE_COLUMNS
+                ):
+                    continue
                 drift.append(f"{diff[0]} {diff[2]}.{diff[3].name}")
     return drift
 

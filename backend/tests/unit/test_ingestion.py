@@ -28,16 +28,16 @@ class TestIngestionSchemasAndParser(unittest.TestCase):
     def test_raw_holding_record_rejection_negative_quantity(self):
         with self.assertRaises(ValidationError) as ctx:
             RawHoldingRecord(ticker="AAPL", quantity=-5.0, purchase_price=100.0)
-        self.assertIn("estrictamente positiva", str(ctx.exception))
+        self.assertIn("no puede ser negativo", str(ctx.exception))
 
         with self.assertRaises(ValidationError) as ctx_zero:
             RawHoldingRecord(ticker="AAPL", quantity=0.0, purchase_price=100.0)
-        self.assertIn("estrictamente positiva", str(ctx_zero.exception))
+        self.assertIn("estrictamente positivo", str(ctx_zero.exception))
 
     def test_raw_holding_record_rejection_negative_price(self):
         with self.assertRaises(ValidationError) as ctx:
             RawHoldingRecord(ticker="AAPL", quantity=10.0, purchase_price=-10.0)
-        self.assertIn("El precio no puede ser negativo", str(ctx.exception))
+        self.assertIn("no puede ser negativo", str(ctx.exception))
 
     def test_raw_holding_record_rejection_nan_inf(self):
         with self.assertRaises(ValidationError):

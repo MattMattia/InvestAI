@@ -75,8 +75,8 @@ async def seed(db_session: AsyncSession) -> ReconciliationSeed:
         id=seed.portfolio_id,
         user_id=seed.owner_id,
         name="Cartera Principal ALyC",
-        cash_balance_ars=100000.0,
-        cash_balance_usd=500.0,
+        cash_balance_ars=Decimal("100000"),
+        cash_balance_usd=Decimal("500"),
     )
     db_session.add_all([owner, other, portfolio])
 
@@ -111,23 +111,23 @@ async def seed(db_session: AsyncSession) -> ReconciliationSeed:
         HoldingModel(
             portfolio_id=seed.portfolio_id,
             asset_ticker="GGAL",
-            quantity=100.0,
-            average_buy_price=1500.0,
-            current_price=1550.0,
+            quantity=Decimal("100"),
+            average_buy_price=Decimal("1500"),
+            current_price=Decimal("1550"),
         ),
         HoldingModel(
             portfolio_id=seed.portfolio_id,
             asset_ticker="YPFD",
-            quantity=50.0,
-            average_buy_price=20000.0,
-            current_price=21000.0,
+            quantity=Decimal("50"),
+            average_buy_price=Decimal("20000"),
+            current_price=Decimal("21000"),
         ),
         HoldingModel(
             portfolio_id=seed.portfolio_id,
             asset_ticker="COME",
-            quantity=500.0,
-            average_buy_price=120.0,
-            current_price=125.0,
+            quantity=Decimal("500"),
+            average_buy_price=Decimal("120"),
+            current_price=Decimal("125"),
         ),
     ]
     db_session.add_all(assets + holdings)
@@ -177,10 +177,10 @@ def test_consolidate_clean_records_single_and_duplicate_lots_weighted_avg_price(
     assert ggal.avg_price == Decimal("1650.0000")
     assert ggal.currency == "ARS"
 
-    # AAPL: single lot quantized to 4 decimals
+    # AAPL: single lot quantized to 8 decimals (1e-8)
     aapl = consolidated[1]
-    assert aapl.quantity == Decimal("10.0000")
-    assert aapl.avg_price == Decimal("24000.1235")
+    assert aapl.quantity == Decimal("10.00000000")
+    assert aapl.avg_price == Decimal("24000.12345000")
     assert len(warnings) == 1
     assert "Consolidated 2 lots for ticker 'GGAL'" in warnings[0]
 

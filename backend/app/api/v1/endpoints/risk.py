@@ -1,4 +1,5 @@
-from typing import Annotated
+from decimal import Decimal
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import select
@@ -26,6 +27,19 @@ from app.services.portfolio_service import (
 )
 
 router = APIRouter()
+
+
+def _to_json_primitives(obj: Any) -> Any:
+    """Convert nested Decimal values to JSON-serializable floats for JSON/JSONB columns."""
+    if isinstance(obj, Decimal):
+        return float(obj)
+    if isinstance(obj, dict):
+        return {k: _to_json_primitives(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_json_primitives(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_to_json_primitives(v) for v in obj]
+    return obj
 
 
 @router.get(
@@ -72,7 +86,7 @@ async def evaluate_portfolio_risk(
             "severity": r.severity.value,
             "passed": r.passed,
             "message": r.message,
-            "details": r.details,
+            "details": _to_json_primitives(r.details),
             "timestamp": r.timestamp.isoformat(),
         }
         for r in report.results

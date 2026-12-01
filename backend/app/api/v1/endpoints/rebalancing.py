@@ -1,8 +1,10 @@
 import math
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any
 
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db_session, require_trader_or_admin
@@ -15,8 +17,11 @@ from app.domain.rules.rebalancing import (
 from app.domain.services.market_data_provider import (
     compute_10y_covariance_and_expected_returns,
 )
+from app.domain.services.order_settlement import resolve_settlement_currency
+from app.models.asset import AssetModel
 from app.models.rebalance_order import RebalanceOrderModel
 from app.models.user import UserModel
+from app.schemas.decimal_types import MAX_EXACT_ABS
 from app.schemas.risk import (
     RebalanceOrderResponse,
     RebalancePlanResponse,
@@ -28,6 +33,10 @@ from app.services.portfolio_service import (
 )
 
 router = APIRouter()
+
+_TWO_DP = Decimal("0.01")
+_HUNDRED = Decimal("100")
+_ZERO = Decimal("0")
 
 
 def compute_10y_optimal_strategy_weights(
@@ -184,9 +193,9 @@ async def generate_portfolio_rebalance(
         domain_targets: list[TargetAllocation] = [
             TargetAllocation(
                 ticker=t_sym,
-                target_weight=weights_map.get(
-                    t_sym, round(100.0 / max(1, len(holdings_tickers)), 2)
-                ),
+                target_weight=Decimal(
+                    str(weights_map.get(t_sym, round(100.0 / max(1, len(holdings_tickers)), 2)))
+                ).quantize(_TWO_DP, rounding=ROUND_HALF_UP),
                 tolerance_band=payload.tolerance_band,
             )
             for t_sym in holdings_tickers
@@ -210,9 +219,9 @@ async def generate_portfolio_rebalance(
             strategy_used=strategy_used,
             asset_metrics=[],
             orders=[],
-            total_buy_amount=0.0,
-            total_sell_amount=0.0,
-            net_cash_flow=0.0,
+            total_buy_amount=Decimal("0.00"),
+            total_sell_amount=Decimal("0.00"),
+            net_cash_flow=Decimal("0.00"),
             available_cash=domain_portfolio.cash_balance_ars,
             is_liquidity_sufficient=True,
             liquidity_warning=None,
@@ -226,9 +235,19 @@ async def generate_portfolio_rebalance(
         include_hold=payload.include_hold,
     )
 
+    for order in plan.orders:
+        if abs(order.delta_amount) >= MAX_EXACT_ABS or abs(order.price_used) >= MAX_EXACT_ABS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"El monto calculado para '{order.ticker}' excede el límite permitido "
+                    f"(< {MAX_EXACT_ABS})."
+                ),
+            )
+
     target_map = {t.ticker: float(t.target_weight) for t in domain_targets}
-    total_val_ars = 0.0
-    holding_vals_ars: dict[str, float] = {}
+    total_val_ars = _ZERO
+    holding_vals_ars: dict[str, Decimal] = {}
     for h in domain_portfolio.holdings:
         t_sym = h.asset.ticker
         px = (payload.custom_prices or {}).get(t_sym, h.current_price)
@@ -242,21 +261,51 @@ async def generate_portfolio_rebalance(
     for h in domain_portfolio.holdings:
         t_sym = h.asset.ticker
         m_info = dict(meta_by_ticker.get(t_sym) or {})
-        curr_w = (
-            round((holding_vals_ars.get(t_sym, 0.0) / total_val_ars) * 100.0, 2)
-            if total_val_ars > 0
-            else 0.0
+        curr_w_dec = (
+            ((holding_vals_ars.get(t_sym, _ZERO) / total_val_ars) * _HUNDRED).quantize(
+                _TWO_DP, rounding=ROUND_HALF_UP
+            )
+            if total_val_ars > _ZERO
+            else Decimal("0.00")
         )
+        curr_w = float(curr_w_dec)
         m_info["current_weight"] = curr_w
         m_info["target_weight"] = round(target_map.get(t_sym, curr_w), 2)
         enriched_metrics.append(m_info)
 
     if not dry_run:
+        holding_currency_by_ticker: dict[str, str] = {}
+        for h_model in portfolio_model.holdings:
+            if h_model.asset is not None and h_model.asset.currency:
+                holding_currency_by_ticker[h_model.asset_ticker.strip().upper()] = (
+                    h_model.asset.currency
+                )
+
+        missing_tickers = {
+            o.ticker.strip().upper()
+            for o in plan.orders
+            if o.ticker.strip().upper() not in holding_currency_by_ticker
+        }
+        if missing_tickers:
+            asset_rows = await db.execute(
+                select(AssetModel.ticker, AssetModel.currency).where(
+                    AssetModel.ticker.in_(missing_tickers)
+                )
+            )
+            for t_code, t_curr in asset_rows.all():
+                if t_code and t_curr:
+                    holding_currency_by_ticker[str(t_code).strip().upper()] = str(t_curr)
+
         for order in plan.orders:
+            norm_ticker = order.ticker.strip().upper()
+            order_currency = resolve_settlement_currency(
+                norm_ticker, holding_currency_by_ticker.get(norm_ticker)
+            )
             order_model = RebalanceOrderModel(
                 portfolio_id=portfolio_model.id,
                 ticker=order.ticker,
                 side=order.side.value,
+                currency=order_currency,
                 current_weight=order.current_weight,
                 target_weight=order.target_weight,
                 delta_amount=order.delta_amount,
