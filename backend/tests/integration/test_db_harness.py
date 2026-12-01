@@ -18,8 +18,15 @@ pytestmark = pytest.mark.integration
 
 INTEGRATION_DIR = Path(__file__).resolve().parent
 ENGINE_FACTORIES = frozenset({"create_async_engine", "create_engine"})
-# Alembic tests that pin their own SQLite URL until L-09 (ADR-0007, D1).
-ENGINE_GUARD_EXEMPT = frozenset({"test_db_migrations_startup.py", "test_alembic_lifecycle.py"})
+# Alembic tests that pin their own SQLite URL until L-09 (ADR-0007, D1), plus the migration 002
+# hardening tests, which need a disposable PostgreSQL database and an injected sync connection.
+ENGINE_GUARD_EXEMPT = frozenset(
+    {
+        "test_db_migrations_startup.py",
+        "test_alembic_lifecycle.py",
+        "test_migration_002_hardening.py",
+    }
+)
 
 
 def _engine_factory_calls(source: str) -> list[int]:

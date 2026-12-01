@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -37,6 +38,35 @@ class TestExactNumericContract:
         )
 
     @pytest.mark.parametrize(
+        "trailing_zero_value",
+        [
+            Decimal("1.000000000"),
+            Decimal("1.123456780"),
+            Decimal("-0.000000000"),
+            Decimal("999999999999.99999999000"),
+            Decimal("1E-9") * 0,
+        ],
+    )
+    def test_accepts_trailing_zeros_beyond_scale_8(self, trailing_zero_value: Decimal) -> None:
+        """A value that fits in 8 decimals is valid however many trailing zeros it carries."""
+        from app.core.db_types import ExactNumeric
+
+        stored = ExactNumeric().process_bind_param(trailing_zero_value, None)
+        assert stored == trailing_zero_value
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [Decimal("1E+30"), Decimal("-1E+30"), Decimal("1E-30"), Decimal("1.000000001")],
+    )
+    def test_out_of_range_decimals_raise_value_error_not_arithmetic_error(
+        self, bad_value: Decimal
+    ) -> None:
+        from app.core.db_types import ExactNumeric
+
+        with pytest.raises(ValueError):
+            ExactNumeric().process_bind_param(bad_value, None)
+
+    @pytest.mark.parametrize(
         "bad_value",
         [
             1.5,
@@ -59,6 +89,49 @@ class TestExactNumericContract:
         col_type = ExactNumeric()
         with pytest.raises(ValueError):
             col_type.process_bind_param(bad_value, None)
+
+
+class TestFloatLiteralsNeverReachMonetaryColumns:
+    """Audit guard: a ``float`` literal in a WHERE on any of the 10 Numeric columns fails loudly."""
+
+    @staticmethod
+    def _columns() -> list[Any]:
+        import app.models  # noqa: F401 - register ORM metadata
+        from app.models.asset import AssetModel
+        from app.models.holding import HoldingModel
+        from app.models.portfolio import PortfolioModel
+        from app.models.rebalance_order import RebalanceOrderModel
+
+        return [
+            PortfolioModel.cash_balance_ars,
+            PortfolioModel.cash_balance_usd,
+            HoldingModel.quantity,
+            HoldingModel.average_buy_price,
+            HoldingModel.current_price,
+            RebalanceOrderModel.current_weight,
+            RebalanceOrderModel.target_weight,
+            RebalanceOrderModel.delta_amount,
+            RebalanceOrderModel.price_used,
+            AssetModel.cedear_ratio,
+        ]
+
+    def test_ten_monetary_columns_are_audited(self) -> None:
+        assert len(self._columns()) == 10
+
+    def test_float_literal_comparison_is_rejected_and_decimal_is_accepted(self) -> None:
+        import sqlalchemy as sa
+        from app.core.database import Base
+
+        engine = sa.create_engine("sqlite://")
+        Base.metadata.create_all(engine)
+        try:
+            with engine.connect() as conn:
+                for column in self._columns():
+                    with pytest.raises(sa.exc.StatementError, match="Float value"):
+                        conn.execute(sa.select(column).where(column > 1.5))
+                    conn.execute(sa.select(column).where(column > Decimal("1.5")))
+        finally:
+            engine.dispose()
 
 
 class TestDecimalAnnotatedTypes:

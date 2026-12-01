@@ -14,6 +14,7 @@ from sqlalchemy.types import TypeDecorator
 
 MAX_EXACT_ABS: Decimal = Decimal("1000000000000")  # 10^12 ceiling for Numeric(20, 8)
 MAX_EXACT_SCALE: int = 8
+_EXACT_QUANTUM: Decimal = Decimal(1).scaleb(-MAX_EXACT_SCALE)  # Decimal("1E-8")
 
 
 class ExactNumeric(TypeDecorator[Decimal]):
@@ -50,15 +51,16 @@ class ExactNumeric(TypeDecorator[Decimal]):
         if not dec.is_finite():
             raise ValueError(f"Non-finite Decimal ({dec!r}) is not permitted for ExactNumeric.")
 
-        exponent = dec.as_tuple().exponent
-        if isinstance(exponent, int) and exponent < -MAX_EXACT_SCALE:
-            raise ValueError(
-                f"Decimal value {dec} exceeds maximum scale of {MAX_EXACT_SCALE} decimal places."
-            )
-
+        # Magnitude first: quantize() raises InvalidOperation (not ValueError) on huge values.
         if abs(dec) >= MAX_EXACT_ABS:
             raise ValueError(
                 f"Decimal value {dec} exceeds Numeric(20, 8) limit (|v| < {MAX_EXACT_ABS})."
+            )
+
+        # Compare by value, not by exponent: Decimal("1.000000000") fits in 8 decimals.
+        if dec != dec.quantize(_EXACT_QUANTUM):
+            raise ValueError(
+                f"Decimal value {dec} exceeds maximum scale of {MAX_EXACT_SCALE} decimal places."
             )
 
         return dec

@@ -20,5 +20,7 @@ line-ending = "lf"
 [lint.per-file-ignores]
 # Test fixtures use throwaway credentials and non-cryptographic randomness.
 "backend/tests/**" = ["S105", "S106", "S311"]
+# Migration hardening tests build SQL from uuid4 values generated inside the test itself.
+"backend/tests/integration/test_migration_002_hardening.py" = ["S608"]
 # Demo seed script uses a fixed demo password.
 "backend/scripts/seed*.py" = ["S105", "S106"]
