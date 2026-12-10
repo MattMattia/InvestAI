@@ -58,6 +58,7 @@ from app.schemas.envelope import (
 from app.schemas.market_data import (
     AssetFundamentalQuantMetricsDTO,
     FXRateDTO,
+    MarketDataFreshnessDTO,
     MarketQuoteDTO,
     MarketSyncMetricsResponseDTO,
     Timeframe,
@@ -186,8 +187,28 @@ async def get_live_market_quotes(
         "is_market_open": batch.get("is_market_open", False),
         "market_open_time": batch.get("market_open_time", "10:30"),
         "market_close_time": batch.get("market_close_time", "18:00"),
+        # Frescura del último precio real (L-03): STALE si los precios retenidos superan el TTL
+        **PublicMarket10YProvider.freshness_payload(),
     }
     return APIResponse[dict[str, Any]](data=response_data, meta=_build_meta())
+
+
+@router.get(
+    "/freshness",
+    response_model=APIResponse[MarketDataFreshnessDTO],
+    status_code=status.HTTP_200_OK,
+    summary="Frescura de los precios reales en memoria (solo lectura)",
+    description=(
+        "Clasifica el último precio real descargado como LIVE, DELAYED o STALE según el TTL "
+        "configurado (MARKET_DATA_STALE_AFTER_SECONDS). Público y sin llamadas a proveedores: "
+        "lee el estado en memoria del Live State Ratchet."
+    ),
+)
+async def get_market_data_freshness() -> APIResponse[MarketDataFreshnessDTO]:
+    status_payload = PublicMarket10YProvider.freshness_payload()
+    return APIResponse[MarketDataFreshnessDTO](
+        data=MarketDataFreshnessDTO(**status_payload), meta=_build_meta()
+    )
 
 
 @router.get(

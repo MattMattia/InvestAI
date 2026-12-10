@@ -22,10 +22,23 @@ from typing import Any
 import httpx
 import numpy as np
 
+from app.domain.services.data_freshness import (
+    DataFreshness,
+    FreshnessPolicy,
+    FreshnessStatus,
+    freshness_status,
+)
+
 logger = logging.getLogger("investai.market_data")
 
-# Receptor de precios reales por ticker (p. ej. persistencia Mark-To-Market)
+# Receptor de precios reales por ticker (p. ej. persistencia Mark-To-Market). Cada entrada
+# lleva "observed_at"; la frescura del conjunto (last_real_update_at, stale_after_seconds y
+# data_freshness) se lee con PublicMarket10YProvider.freshness_status() (L-03, T-1.1.8).
 RealPricesSink = Callable[[dict[str, dict[str, Any]]], Awaitable[object]]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 async def ssrf_checked_url(url: str) -> str:
@@ -1524,6 +1537,13 @@ class PublicMarket10YProvider:
     _REAL_PRICES: dict[str, dict[str, Any]] = {}
     _LAST_EXTERNAL_SYNC: float = 0.0
     _FX_STATE: tuple[float, float] = (1668.8, 1581.1)
+    # Frescura del Live State Ratchet (L-03): reloj inyectable, instante del último precio
+    # real descargado y umbrales LIVE / DELAYED / STALE (configurables al arrancar)
+    _CLOCK: Callable[[], datetime] = staticmethod(_utc_now)
+    _LAST_REAL_UPDATE_AT: datetime | None = None
+    _LAST_FRESHNESS: DataFreshness | None = None
+    _FX_LAST_UPDATE_AT: datetime | None = None
+    FRESHNESS_POLICY: FreshnessPolicy = FreshnessPolicy()
     _semaphore = asyncio.Semaphore(8)
 
     # Caché en memoria de series reales (clave "TICKER:TIMEFRAME" -> (monotonic, barras))
@@ -1617,6 +1637,7 @@ class PublicMarket10YProvider:
         y queda registrado como precio real persistible.
         """
         real_price = round(last_val, 2)
+        observed_at = cls._CLOCK()
         inst["target_price"] = real_price
         seed = BYMA_CURATED_UNIVERSE_MAP.get(inst["ticker"])
         if seed is not None:
@@ -1625,8 +1646,11 @@ class PublicMarket10YProvider:
             "price": real_price,
             "previous_close": round(previous_close, 2),
             "source": source,
-            "observed_at": datetime.now(UTC).isoformat(),
+            "observed_at": observed_at.isoformat(),
         }
+        last = cls._LAST_REAL_UPDATE_AT
+        if last is None or observed_at > last:
+            cls._LAST_REAL_UPDATE_AT = observed_at
 
     @classmethod
     def real_price_snapshot(cls) -> dict[str, dict[str, Any]]:
@@ -1634,30 +1658,83 @@ class PublicMarket10YProvider:
         return {ticker: dict(entry) for ticker, entry in cls._REAL_PRICES.items()}
 
     @classmethod
+    def freshness_status(cls) -> FreshnessStatus:
+        """
+        Frescura del último precio real descargado (cualquier ticker) según el reloj
+        inyectado y FRESHNESS_POLICY. Sin ningún precio real, el estado es STALE.
+        """
+        return freshness_status(cls._LAST_REAL_UPDATE_AT, cls._CLOCK(), cls.FRESHNESS_POLICY)
+
+    @classmethod
+    def fx_freshness_status(cls) -> FreshnessStatus:
+        """Frescura del último par CCL/MEP real de DolarApi, con la misma política."""
+        return freshness_status(cls._FX_LAST_UPDATE_AT, cls._CLOCK(), cls.FRESHNESS_POLICY)
+
+    @classmethod
+    def freshness_payload(cls) -> dict[str, Any]:
+        """Campos de frescura de precios y de tipo de cambio para las respuestas de la API."""
+        fx = cls.fx_freshness_status().to_payload()
+        return {
+            **cls.freshness_status().to_payload(),
+            "fx_data_freshness": fx["data_freshness"],
+            "fx_last_real_update_at": fx["last_real_update_at"],
+        }
+
+    @classmethod
+    def _quote_freshness(cls, ticker: str, now: datetime) -> dict[str, Any]:
+        """Frescura de una cotización según su propio último precio real."""
+        entry = cls._REAL_PRICES.get(ticker)
+        last = datetime.fromisoformat(entry["observed_at"]) if entry else None
+        status = freshness_status(last, now, cls.FRESHNESS_POLICY)
+        return {
+            "data_freshness": status.data_freshness.value,
+            "last_real_update_at": entry["observed_at"] if entry else None,
+        }
+
+    @staticmethod
+    def _parse_fx_rates(payload: Any) -> tuple[float, float] | None:
+        """CCL y MEP de DolarApi; None si falta o es inválido alguno (nunca medio par)."""
+        if not isinstance(payload, list):
+            return None
+        rates = {x.get("casa"): x.get("venta") for x in payload if isinstance(x, dict)}
+        try:
+            ccl = float(rates["contadoconliqui"])
+            mep = float(rates["bolsa"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (math.isfinite(ccl) and math.isfinite(mep) and ccl > 0 and mep > 0):
+            return None
+        return ccl, mep
+
+    @classmethod
     async def fetch_live_fx_rates(
         cls, client: httpx.AsyncClient | None = None
     ) -> tuple[float, float]:
-        """Consulta tipos de cambio financieros implícitos CCL y MEP en tiempo real desde DolarApi."""
-        ccl, mep = 1668.0, 1581.0
+        """
+        Consulta tipos de cambio financieros implícitos CCL y MEP en tiempo real desde DolarApi.
+        Ante una falla conserva el último par conocido (ratchet), no una semilla fija, y no
+        actualiza nunca un solo valor del par.
+        """
         try:
+            url = await ssrf_checked_url(cls.DOLAR_API_URL)
             if client is not None:
-                r = await client.get(await ssrf_checked_url(cls.DOLAR_API_URL), timeout=1.8)
-                if r.status_code == 200:
-                    rates = {x.get("casa"): x.get("venta") for x in r.json() if isinstance(x, dict)}
-                    ccl = float(rates.get("contadoconliqui", ccl))
-                    mep = float(rates.get("bolsa", mep))
+                r = await client.get(url, timeout=1.8)
             else:
                 async with httpx.AsyncClient(headers=cls.DEFAULT_HEADERS, timeout=1.8) as c:
-                    r = await c.get(await ssrf_checked_url(cls.DOLAR_API_URL))
-                    if r.status_code == 200:
-                        rates = {
-                            x.get("casa"): x.get("venta") for x in r.json() if isinstance(x, dict)
-                        }
-                        ccl = float(rates.get("contadoconliqui", ccl))
-                        mep = float(rates.get("bolsa", mep))
+                    r = await c.get(url)
+            parsed = cls._parse_fx_rates(r.json()) if r.status_code == 200 else None
+            if parsed is None:
+                logger.warning(
+                    "market_fx_fetch_unusable status=%s keeping_last_known=true", r.status_code
+                )
+                return cls._FX_STATE
+            cls._FX_LAST_UPDATE_AT = cls._CLOCK()
+            return parsed
         except Exception as exc:
-            logger.debug("Market data step failed, falling back: %s", exc)
-        return ccl, mep
+            logger.warning(
+                "market_fx_fetch_failed error=%s keeping_last_known=true", type(exc).__name__
+            )
+            return cls._FX_STATE
 
     @classmethod
     async def fetch_live_quotes_batch(
@@ -1943,6 +2020,9 @@ class PublicMarket10YProvider:
 
         # Extraer quotes solicitados
         quotes_list = [cls._LIVE_STATE[t] for t in requested_tickers if t in cls._LIVE_STATE]
+        freshness_now = cls._CLOCK()
+        for q in quotes_list:
+            q.update(cls._quote_freshness(q["ticker"], freshness_now))
         result_dict = {q["ticker"]: q for q in quotes_list}
         result_dict["quotes"] = quotes_list
         result_dict["ccl_rate"] = cls._FX_STATE[0]
@@ -1953,6 +2033,7 @@ class PublicMarket10YProvider:
         result_dict["is_market_open"] = schedule["is_market_open"]
         result_dict["market_open_time"] = schedule["market_open_time"]
         result_dict["market_close_time"] = schedule["market_close_time"]
+        result_dict.update(cls.freshness_payload())
         return result_dict
 
     @staticmethod
@@ -2302,7 +2383,11 @@ class PublicMarket10YProvider:
         Un ciclo de sincronización: refresca memoria y entrega los precios reales al
         receptor (persistencia MTM). Una falla del receptor se registra y no corta el ciclo.
         """
-        warmed = await cls._refresh_prewarm_set(force_quotes=force_quotes)
+        try:
+            warmed = await cls._refresh_prewarm_set(force_quotes=force_quotes)
+        finally:
+            # Also on failure: a refresh that keeps failing is what makes prices go STALE
+            cls._log_freshness_transition()
         if on_real_prices is not None:
             snapshot = cls.real_price_snapshot()
             if snapshot:
@@ -2318,6 +2403,27 @@ class PublicMarket10YProvider:
                 except Exception as exc:
                     logger.warning("market_real_prices_sink_failed error=%s", exc)
         return warmed
+
+    @classmethod
+    def _log_freshness_transition(cls) -> None:
+        """Registra cada cambio de frescura una sola vez; STALE se informa como advertencia."""
+        status = cls.freshness_status()
+        if status.data_freshness is cls._LAST_FRESHNESS:
+            return
+        cls._LAST_FRESHNESS = status.data_freshness
+        last = status.last_real_update_at.isoformat() if status.last_real_update_at else None
+        if status.data_freshness is DataFreshness.STALE:
+            logger.warning(
+                "market_real_prices_stale last_real_update_at=%s stale_after_s=%.0f",
+                last,
+                status.policy.stale_after_seconds,
+            )
+        else:
+            logger.info(
+                "market_real_prices_freshness state=%s last_real_update_at=%s",
+                status.data_freshness.value,
+                last,
+            )
 
     @classmethod
     async def prewarm_and_loop(cls, on_real_prices: RealPricesSink | None = None) -> None:

@@ -43,6 +43,7 @@ async def test_live_fx_fetch_validates_url_before_request(monkeypatch: pytest.Mo
         if isinstance(obj, type) and hasattr(obj, "fetch_live_fx_rates")
     )
 
+    monkeypatch.setattr(provider, "_FX_LAST_UPDATE_AT", None)  # keep class state isolated
     ccl, mep = await provider.fetch_live_fx_rates(FakeClient())
 
     assert validated == [provider.DOLAR_API_URL]
@@ -65,6 +66,8 @@ async def test_live_fx_fetch_falls_back_when_guard_blocks(monkeypatch: pytest.Mo
         if isinstance(obj, type) and hasattr(obj, "fetch_live_fx_rates")
     )
 
+    # A blocked fetch keeps the last known rates (ratchet), never a fixed seed (L-03).
+    monkeypatch.setattr(provider, "_FX_STATE", (1712.5, 1603.25))
     ccl, mep = await provider.fetch_live_fx_rates(FailingClient())
 
-    assert (ccl, mep) == (1668.0, 1581.0)
+    assert (ccl, mep) == (1712.5, 1603.25)

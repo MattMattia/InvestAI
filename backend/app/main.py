@@ -20,6 +20,7 @@ from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, async_engine, init_db
 from app.core.metrics import MetricsMiddleware, default_metrics
+from app.domain.services.data_freshness import FreshnessPolicy
 from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.schemas.envelope import APIErrorResponse, ErrorDetail, ResponseMeta, SubErrorDetail
 from app.services.market_price_sync import MarketPriceSync
@@ -34,9 +35,18 @@ def _market_prewarm_enabled() -> bool:
     return settings.ENVIRONMENT.lower() not in {"test", "testing"}
 
 
+def _market_freshness_policy() -> FreshnessPolicy:
+    """Real-price freshness thresholds from settings; invalid values fail startup (L-03)."""
+    return FreshnessPolicy(
+        delayed_after_seconds=settings.MARKET_DATA_DELAYED_AFTER_SECONDS,
+        stale_after_seconds=settings.MARKET_DATA_STALE_AFTER_SECONDS,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan context manager for startup and shutdown hooks."""
+    PublicMarket10YProvider.FRESHNESS_POLICY = _market_freshness_policy()
     # Startup: bring the schema to the latest migration (PostgreSQL or local SQLite)
     await init_db()
     prewarm_enabled = _market_prewarm_enabled()

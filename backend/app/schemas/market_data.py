@@ -6,6 +6,7 @@ DTOs inmutables basados en Pydantic v2 con validación defensiva estricta y prec
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -151,6 +152,35 @@ class MarketBarDTO(BaseSchema):
                 raise ValueError("vwap must be between low and high prices")
 
         return self
+
+
+class MarketDataFreshnessDTO(BaseSchema):
+    """
+    Frescura del último precio real del Live State Ratchet (L-03, T-1.1.8).
+    STALE indica que se sirven precios retenidos más viejos que el TTL o semillas sin precio real.
+    """
+
+    # Same values as app.domain.services.data_freshness.DataFreshness (importing it here
+    # would create a cycle through app.domain.services.__init__).
+    data_freshness: Literal["LIVE", "DELAYED", "STALE"] = Field(
+        description="Clasificación LIVE | DELAYED | STALE"
+    )
+    last_real_update_at: datetime | None = Field(
+        description="Instante (UTC) del último precio real descargado; null si nunca hubo uno"
+    )
+    stale_after_seconds: float = Field(description="TTL: antigüedad a partir de la cual es STALE")
+    delayed_after_seconds: float = Field(
+        description="Antigüedad a partir de la cual deja de ser LIVE y pasa a DELAYED"
+    )
+    age_seconds: float | None = Field(
+        description="Antigüedad del último precio real en segundos; null si nunca hubo uno"
+    )
+    fx_data_freshness: Literal["LIVE", "DELAYED", "STALE"] = Field(
+        description="Clasificación del último par CCL/MEP real de DolarApi"
+    )
+    fx_last_real_update_at: datetime | None = Field(
+        description="Instante (UTC) del último par CCL/MEP real; null si nunca hubo uno"
+    )
 
 
 class FXRateDTO(BaseSchema):

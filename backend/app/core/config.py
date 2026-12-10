@@ -131,6 +131,10 @@ class Settings(BaseSettings):
     # Market Data Caching TTL in seconds
     MARKET_DATA_CACHE_TTL_SECONDS: int = 60
     MARKET_DATA_BASE_URL: str = "https://api.investai.market"
+    # Real-price freshness (L-03): LIVE up to DELAYED_AFTER, DELAYED up to STALE_AFTER (TTL),
+    # then STALE. Validated at startup (both > 0, DELAYED_AFTER < STALE_AFTER).
+    MARKET_DATA_DELAYED_AFTER_SECONDS: float = 90.0
+    MARKET_DATA_STALE_AFTER_SECONDS: float = 600.0
 
     # Observability & Metrics Scrape Authentication (Módulo 8.3)
     METRICS_SCRAPE_TOKEN: str | None = None
