@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "secret-vault-kek"
+description = "SecretVault KEK in SECRET_VAULT_KEKS"
+regex = '''([a-z0-9-]{1,32}):([A-Za-z0-9+/]{43}=)'''
+secretGroup = 2
+keywords = ["secret_vault_keks"]

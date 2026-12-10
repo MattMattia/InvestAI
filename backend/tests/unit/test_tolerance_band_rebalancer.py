@@ -929,7 +929,7 @@ class TestToleranceBandRebalancer(unittest.TestCase):
             RebalanceFSMOrderTicket(
                 sequence_number=1,
                 execution_phase="ACQUISITION_BUY",
-                idempotency_key="reb-ord-0123456789abcdef01234567",
+                idempotency_key="reb-ord-0123456789abcdef01234567",  # gitleaks:allow
                 ticker="GGAL",
                 side="SELL",
                 quantity=Decimal("10.0000"),

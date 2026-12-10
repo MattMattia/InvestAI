@@ -135,6 +135,11 @@ class Settings(BaseSettings):
     # Observability & Metrics Scrape Authentication (Módulo 8.3)
     METRICS_SCRAPE_TOKEN: str | None = None
 
+    # SecretVault envelope encryption (L-02). No defaults: the vault fails closed without them.
+    # SECRET_VAULT_KEKS: comma-separated "<kek_id>:<base64 32-byte key>" pairs.
+    SECRET_VAULT_KEKS: SecretStr | None = None
+    SECRET_VAULT_ACTIVE_KEK_ID: str | None = None
+
     @property
     def is_postgres_available(self) -> bool:
         if self.ENVIRONMENT == "production":
