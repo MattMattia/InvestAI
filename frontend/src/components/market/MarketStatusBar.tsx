@@ -5,16 +5,17 @@
  * refresh trigger with auto-sync feedback.
  */
 
-import { Clock, RefreshCw } from "lucide-react";
+import { AlertTriangle, Clock, Radio, RefreshCw } from "lucide-react";
 import type React from "react";
 import { useEffect, useState } from "react";
-import type { MarketStatusInfo } from "@/types/api";
+import type { DataFreshness, MarketStatusInfo } from "@/types/api";
 
 interface MarketStatusBarProps {
   status: MarketStatusInfo | null | undefined;
   onRefresh: () => void;
   isRefreshing?: boolean;
-  dataSource?: string;
+  dataFreshness?: DataFreshness;
+  fxDataFreshness?: DataFreshness;
   cclRate?: number;
   mepRate?: number;
   marketOpenTime?: string;
@@ -25,7 +26,8 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
   status,
   onRefresh,
   isRefreshing = false,
-  dataSource = "YAHOO_LIVE",
+  dataFreshness,
+  fxDataFreshness,
   cclRate = 1668.0,
   mepRate = 1581.0,
   marketOpenTime = "10:30",
@@ -52,77 +54,109 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
   }, []);
 
   const isOpen = status?.is_open ?? false;
-  const isLive =
-    dataSource === "YAHOO_LIVE" ||
-    dataSource === "GOOGLE_BCBA_LIVE" ||
-    dataSource === "YAHOO_BCBA_LIVE_5S";
+  const isLive = dataFreshness === "LIVE";
+  const isDelayed = dataFreshness === "DELAYED";
+  const isStale = dataFreshness === "STALE";
+  const isFxStale = fxDataFreshness === "STALE";
   const safeCcl = Number(cclRate) > 0 ? Number(cclRate) : 1668.8;
   const safeMep = Number(mepRate) > 0 ? Number(mepRate) : 1581.1;
 
+  const feedBadgeStyle = isLive
+    ? "bg-slate-950 border-emerald-500/40 text-emerald-300"
+    : isDelayed
+      ? "bg-amber-950 border-amber-500/70 text-amber-50"
+      : isStale
+        ? "bg-rose-950 border-rose-500/70 text-rose-50"
+        : "bg-slate-950 border-slate-700 text-slate-200";
+
+  const feedBadgeLabel = isLive
+    ? "COTIZACIONES EN VIVO (AUTO-SYNC 5s)"
+    : isDelayed
+      ? "COTIZACIONES DEMORADAS (AUTO-SYNC 5s)"
+      : isStale
+        ? "COTIZACIONES DESACTUALIZADAS"
+        : "SINCRONIZANDO COTIZACIONES...";
+
   return (
     <div className="w-full rounded-2xl bg-slate-900 border border-slate-800 p-4 shadow-xl flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-      {/* Left: Semaphoric Status, BYMA info & Live Feed Badge */}
-      <div className="flex items-center gap-3 flex-wrap">
+      {/* Left: Semaphoric Status, BYMA info & Freshness Feed Badge */}
+      <div className="flex items-center gap-3 flex-wrap min-w-0">
         <div
-          className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-mono font-bold uppercase tracking-wider shadow-sm transition-all ${
+          className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-mono font-bold uppercase tracking-wider shadow-sm transition-all max-w-full break-words ${
             isOpen
-              ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30 shadow-emerald-500/10"
-              : "bg-amber-500/15 text-amber-300 border-amber-500/30 shadow-amber-500/10"
+              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30 shadow-emerald-500/10"
+              : "bg-amber-950 text-amber-100 border-amber-500/40 shadow-amber-500/10"
           }`}
         >
           <span
-            className={`h-2.5 w-2.5 rounded-full ${
+            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
               isOpen ? "bg-emerald-400 animate-pulse" : "bg-amber-400"
             }`}
+            aria-hidden="true"
           />
-          <span>
+          <span className="min-w-0 break-words">
             {isOpen ? "MERCADO ABIERTO" : "MERCADO CERRADO (MODO CONTINUO / AFTER-HOURS ACTIVO)"}
           </span>
         </div>
 
         {/* Official trading window currently in force */}
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-sky-500/30 font-mono text-xs text-sky-300 shadow-sm">
+        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-sky-500/30 font-mono text-xs text-sky-300 shadow-sm max-w-full break-words">
+          <Clock className="h-3.5 w-3.5 shrink-0 text-sky-300" aria-hidden="true" />
           <span className="font-semibold tracking-wide tabular-nums">
-            🕒 RUEDA BYMA: {marketOpenTime} – {marketCloseTime} ART
+            RUEDA BYMA: {marketOpenTime} – {marketCloseTime} ART
           </span>
         </div>
 
-        {/* Live Multi-source Feed Badge */}
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-emerald-500/30 font-mono text-xs text-emerald-400 shadow-sm">
-          <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
-          <span className="font-semibold tracking-wide">
-            {isLive
-              ? "⚡ LIVE FEED (AUTO-SYNC 5s): YAHOO .BA / GOOGLE BCBA"
-              : "⚡ FEED CALIBRADO (FALLBACK 5s)"}
-          </span>
+        {/* Freshness Feed Badge driven exclusively by data_freshness */}
+        <div
+          className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border font-mono text-xs shadow-sm max-w-full break-words ${feedBadgeStyle}`}
+        >
+          {isLive ? (
+            <Radio className="h-3.5 w-3.5 shrink-0 text-emerald-300" aria-hidden="true" />
+          ) : isDelayed ? (
+            <Clock className="h-3.5 w-3.5 shrink-0 text-amber-200" aria-hidden="true" />
+          ) : isStale ? (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-200" aria-hidden="true" />
+          ) : (
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 text-slate-300" aria-hidden="true" />
+          )}
+          <span className="font-semibold tracking-wide min-w-0 break-words">{feedBadgeLabel}</span>
         </div>
 
         {/* Real-time FX Rates (CCL & MEP) */}
-        <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950/80 border border-slate-800 font-mono text-xs text-slate-300">
+        <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs text-slate-300 flex-wrap">
           <span className="text-slate-400">CCL:</span>
-          <span className="font-bold text-sky-400">
+          <span className="font-bold text-sky-300">
             $
             {safeCcl.toLocaleString("es-AR", {
               minimumFractionDigits: 1,
               maximumFractionDigits: 1,
             })}
           </span>
-          <span className="text-slate-600">|</span>
+          <span className="text-slate-600" aria-hidden="true">
+            |
+          </span>
           <span className="text-slate-400">MEP:</span>
-          <span className="font-bold text-emerald-400">
+          <span className="font-bold text-emerald-300">
             $
             {safeMep.toLocaleString("es-AR", {
               minimumFractionDigits: 1,
               maximumFractionDigits: 1,
             })}
           </span>
+          {isFxStale && (
+            <span className="inline-flex items-center gap-1 rounded bg-rose-950 border border-rose-500/60 px-1.5 py-0.5 text-[11px] font-semibold text-rose-100">
+              <AlertTriangle className="h-3 w-3 shrink-0 text-rose-200" aria-hidden="true" />
+              <span>FX desactualizado</span>
+            </span>
+          )}
         </div>
       </div>
 
       {/* Right: Live ART Clock & Refresh Button */}
       <div className="flex items-center gap-3 w-full lg:w-auto justify-between lg:justify-end">
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800/80 font-mono text-xs text-sky-400 tabular-nums">
-          <Clock className="h-3.5 w-3.5 text-slate-400" />
+        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800/80 font-mono text-xs text-sky-300 tabular-nums">
+          <Clock className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
           <span>{artTime || "Cargando hora ART..."}</span>
         </div>
 
@@ -132,10 +166,13 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
             onClick={onRefresh}
             disabled={isRefreshing}
             aria-busy={isRefreshing}
-            className="min-w-[176px] px-4 py-2 rounded-xl bg-gradient-to-r from-sky-700 to-indigo-600 hover:from-sky-800 hover:to-indigo-700 border border-sky-400/30 text-white font-semibold text-xs transition-all flex items-center justify-center gap-2 shadow-lg shadow-sky-600/25 active:scale-95 disabled:opacity-80 disabled:cursor-progress cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
-            title="Actualizar cotizaciones en vivo y sincronizar portafolios (MTM)"
+            className="min-w-[140px] sm:min-w-[176px] px-4 py-2 rounded-xl bg-gradient-to-r from-sky-700 to-indigo-600 hover:from-sky-800 hover:to-indigo-700 border border-sky-400/30 text-white font-semibold text-xs transition-all flex items-center justify-center gap-2 shadow-lg shadow-sky-600/25 active:scale-95 disabled:opacity-80 disabled:cursor-progress cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+            title="Actualizar cotizaciones y sincronizar portafolios (MTM)"
           >
-            <RefreshCw className={`h-3.5 w-3.5 text-white ${isRefreshing ? "animate-spin" : ""}`} />
+            <RefreshCw
+              className={`h-3.5 w-3.5 text-white ${isRefreshing ? "animate-spin" : ""}`}
+              aria-hidden="true"
+            />
             <span>{isRefreshing ? "Sincronizando MTM..." : "Actualizar"}</span>
           </button>
           <span className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400">

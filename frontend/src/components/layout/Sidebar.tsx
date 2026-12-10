@@ -24,6 +24,8 @@ interface SidebarProps {
   onNavigate: (section: NavSection) => void;
   onOpenProfileModal?: () => void;
   onOpenAuthModal?: () => void;
+  className?: string;
+  onCloseMobile?: () => void;
 }
 
 interface NavItem {
@@ -75,11 +77,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNavigate,
   onOpenProfileModal,
   onOpenAuthModal,
+  className = "",
+  onCloseMobile,
 }) => {
   const { user, isAuthenticated, isAdmin, isTrader } = useAuth();
 
   return (
-    <aside className="w-64 bg-slate-950 border-r border-slate-800 flex flex-col justify-between shrink-0 select-none">
+    <aside
+      className={`w-64 bg-slate-950 border-r border-slate-800 flex flex-col justify-between shrink-0 select-none ${className}`}
+    >
       {/* Top Branding Section */}
       <div className="flex flex-col">
         <div className="h-16 px-5 border-b border-slate-800/80 flex items-center gap-3">
@@ -116,7 +122,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="button"
                 key={item.id}
-                onClick={() => onNavigate(item.id)}
+                onClick={() => {
+                  onNavigate(item.id);
+                  onCloseMobile?.();
+                }}
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-xs font-medium transition-all group ${
                   isActive
                     ? "bg-sky-600/15 text-sky-400 border border-sky-500/30 shadow-sm"

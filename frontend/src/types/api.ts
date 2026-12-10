@@ -299,6 +299,18 @@ export interface BrokerReportUploadResponse {
 }
 
 // Market Data & Real-Time BYMA Contracts
+export type DataFreshness = "LIVE" | "DELAYED" | "STALE";
+
+export interface MarketDataFreshness {
+  data_freshness: DataFreshness;
+  last_real_update_at: string | null;
+  stale_after_seconds: number;
+  delayed_after_seconds: number;
+  age_seconds: number | null;
+  fx_data_freshness: DataFreshness;
+  fx_last_real_update_at: string | null;
+}
+
 export interface MarketQuote {
   ticker: string;
   name: string;
@@ -314,6 +326,8 @@ export interface MarketQuote {
   volume_shares?: number;
   volume_amount?: number;
   updated_at: string;
+  data_freshness?: DataFreshness;
+  last_real_update_at?: string | null;
 }
 
 export interface MarketStatusInfo {

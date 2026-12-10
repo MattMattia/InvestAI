@@ -6,6 +6,8 @@
 import { ArrowDownRight, ArrowUpRight, Inbox, Layers, Minus } from "lucide-react";
 import type React from "react";
 import { useMemo } from "react";
+import { DataFreshnessBanner } from "@/components/market/DataFreshnessBanner";
+import { useMarketFreshness } from "@/hooks/useMarketFreshness";
 import {
   calculateHoldingMetrics,
   formatMoney,
@@ -21,6 +23,7 @@ interface HoldingsTableProps {
 
 export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
   const holdings: Holding[] = portfolio.holdings || [];
+  const { data: freshness } = useMarketFreshness();
 
   // Compute total valuation across portfolio for accurate weights
   const totalValuation = useMemo(() => {
@@ -56,12 +59,20 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
   return (
     <div className="rounded-xl bg-slate-900 border border-slate-800 shadow-xl overflow-hidden">
       {/* Table Title Bar */}
-      <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-sky-400" />
+      <div className="px-6 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <Layers className="h-4 w-4 text-sky-400 shrink-0" aria-hidden="true" />
           <h3 className="font-semibold text-sm text-slate-100">
             Detalle de Tenencias y Rendimiento MTM
           </h3>
+          <DataFreshnessBanner
+            dataFreshness={freshness?.data_freshness}
+            lastRealUpdateAt={freshness?.last_real_update_at}
+            ageSeconds={freshness?.age_seconds}
+            fxDataFreshness={freshness?.fx_data_freshness}
+            fxLastRealUpdateAt={freshness?.fx_last_real_update_at}
+            variant="compact"
+          />
         </div>
         <span className="text-xs font-mono text-slate-400">
           {computedHoldings.length}{" "}

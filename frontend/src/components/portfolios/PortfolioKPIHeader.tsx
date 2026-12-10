@@ -20,6 +20,8 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { useMemo } from "react";
+import { DataFreshnessBanner } from "@/components/market/DataFreshnessBanner";
+import { useMarketFreshness } from "@/hooks/useMarketFreshness";
 import { formatMoney, formatSignedPercent, parseDecimalSafe } from "@/lib/formatters";
 import { navigateToPortfoliosList } from "@/lib/navigation";
 import type { InvestorProfile, Portfolio } from "@/types/api";
@@ -40,6 +42,7 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
   const profile = (portfolio.investor_profile || "MODERATE")
     .toString()
     .toUpperCase() as InvestorProfile;
+  const { data: freshness } = useMarketFreshness();
 
   const profileBadgeStyle =
     {
@@ -152,6 +155,16 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
           )}
         </div>
       </div>
+
+      {/* Market & FX Freshness Warning for MTM Valuation */}
+      <DataFreshnessBanner
+        dataFreshness={freshness?.data_freshness}
+        lastRealUpdateAt={freshness?.last_real_update_at}
+        ageSeconds={freshness?.age_seconds}
+        fxDataFreshness={freshness?.fx_data_freshness}
+        fxLastRealUpdateAt={freshness?.fx_last_real_update_at}
+        variant="banner"
+      />
 
       {/* KPI Cards Grid */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">

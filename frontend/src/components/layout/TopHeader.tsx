@@ -9,6 +9,7 @@ import {
   ChevronRight,
   LogIn,
   LogOut,
+  Menu,
   RefreshCw,
   Settings,
   User as UserIcon,
@@ -24,6 +25,8 @@ interface TopHeaderProps {
   portfolioId?: string | null;
   onOpenAuthModal: () => void;
   onOpenProfileModal?: () => void;
+  onOpenMobileMenu?: () => void;
+  isMobileMenuOpen?: boolean;
 }
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
@@ -31,6 +34,8 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   portfolioId,
   onOpenAuthModal,
   onOpenProfileModal,
+  onOpenMobileMenu,
+  isMobileMenuOpen = false,
 }) => {
   const { user, isAuthenticated, isLoading: authLoading, logout, isAdmin, isTrader } = useAuth();
 
@@ -60,18 +65,29 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   };
 
   return (
-    <header className="h-16 border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-40 px-6 flex items-center justify-between">
-      {/* Dynamic Breadcrumbs */}
-      <div className="flex items-center gap-2 text-xs">
-        <span className="font-mono text-slate-400">InvestAI Enterprise</span>
-        <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+    <header className="h-16 border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-40 px-4 sm:px-6 flex items-center justify-between gap-2">
+      {/* Mobile Menu Trigger + Dynamic Breadcrumbs */}
+      <div className="flex items-center gap-2 text-xs min-w-0">
+        {onOpenMobileMenu && (
+          <button
+            type="button"
+            onClick={onOpenMobileMenu}
+            aria-label="Abrir menú de navegación"
+            aria-expanded={isMobileMenuOpen}
+            className="md:hidden p-2 -ml-1 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
+          >
+            <Menu className="h-5 w-5" aria-hidden="true" />
+          </button>
+        )}
+        <span className="hidden sm:inline font-mono text-slate-400">InvestAI Enterprise</span>
+        <ChevronRight className="hidden sm:block h-3.5 w-3.5 text-slate-400 shrink-0" />
         <button
           type="button"
           disabled={!portfolioId}
           onClick={() => {
             if (portfolioId) navigateToPortfoliosList();
           }}
-          className={`font-medium ${
+          className={`font-medium truncate ${
             portfolioId ? "text-slate-400 hover:text-slate-200 cursor-pointer" : "text-slate-100"
           }`}
         >
@@ -79,16 +95,16 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         </button>
         {portfolioId && (
           <>
-            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-            <span className="font-medium text-slate-100">Detalle y Tenencias</span>
+            <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            <span className="font-medium text-slate-100 truncate">Detalle y Tenencias</span>
           </>
         )}
       </div>
 
       {/* Right Controls: Health & Auth */}
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
         {/* Backend Connectivity Status Pill */}
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-800/80 border border-slate-700/80 text-xs">
+        <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-800/80 border border-slate-700/80 text-xs">
           <span className="text-slate-400 font-mono text-[11px]">API:</span>
           {healthQuery.isLoading ? (
             <span className="flex items-center gap-1.5 text-amber-400 font-medium">

@@ -9,7 +9,9 @@ import { apiClient } from "@/lib/apiClient";
 import type {
   APIResponse,
   AssetFundamentalQuantMetrics,
+  DataFreshness,
   HistoricalBar,
+  MarketDataFreshness,
   MarketQuote,
   MarketStatusInfo,
 } from "@/types/api";
@@ -29,6 +31,20 @@ export interface LiveMarketFeedPayload {
   is_market_open?: boolean;
   market_open_time?: string;
   market_close_time?: string;
+  data_freshness?: DataFreshness;
+  last_real_update_at?: string | null;
+  stale_after_seconds?: number;
+  delayed_after_seconds?: number;
+  age_seconds?: number | null;
+  fx_data_freshness?: DataFreshness;
+  fx_last_real_update_at?: string | null;
+}
+
+function parseDataFreshness(raw: unknown): DataFreshness | undefined {
+  if (raw === "LIVE" || raw === "DELAYED" || raw === "STALE") {
+    return raw;
+  }
+  return undefined;
 }
 
 /** Untrusted quote payload: any known field may be missing or mistyped. */
@@ -40,6 +56,7 @@ function sanitizeQuote(raw: RawQuote): MarketQuote {
   const chgNom = Number(raw.change_nominal) || Number((lastPrice - prevClose).toFixed(2));
   const chgPct =
     Number(raw.change_pct) || (prevClose > 0 ? Number(((chgNom / prevClose) * 100).toFixed(2)) : 0);
+  const freshness = parseDataFreshness(raw.data_freshness);
   return {
     ticker: String(raw.ticker || "").toUpperCase(),
     name: String(raw.name || raw.ticker || ""),
@@ -57,6 +74,13 @@ function sanitizeQuote(raw: RawQuote): MarketQuote {
       Number(raw.volume_amount) ||
       Number((lastPrice * (Number(raw.volume_shares) || 0)).toFixed(2)),
     updated_at: String(raw.updated_at || new Date().toISOString()),
+    ...(freshness ? { data_freshness: freshness } : {}),
+    ...(raw.last_real_update_at !== undefined
+      ? {
+          last_real_update_at:
+            typeof raw.last_real_update_at === "string" ? raw.last_real_update_at : null,
+        }
+      : {}),
   };
 }
 
@@ -536,6 +560,8 @@ export const marketService = {
       );
       const data = response.data?.data;
       if (data && Array.isArray(data.quotes) && data.quotes.length > 0) {
+        const dataFreshness = parseDataFreshness(data.data_freshness);
+        const fxDataFreshness = parseDataFreshness(data.fx_data_freshness);
         return {
           quotes: data.quotes.map(sanitizeQuote),
           ccl_rate: Number(data.ccl_rate) > 0 ? Number(data.ccl_rate) : CCL_REFERENCE_RATE,
@@ -546,6 +572,38 @@ export const marketService = {
             typeof data.is_market_open === "boolean" ? data.is_market_open : undefined,
           market_open_time: data.market_open_time || undefined,
           market_close_time: data.market_close_time || undefined,
+          ...(dataFreshness ? { data_freshness: dataFreshness } : {}),
+          ...(data.last_real_update_at !== undefined
+            ? {
+                last_real_update_at:
+                  typeof data.last_real_update_at === "string" ? data.last_real_update_at : null,
+              }
+            : {}),
+          ...(typeof data.stale_after_seconds === "number" &&
+          Number.isFinite(data.stale_after_seconds)
+            ? { stale_after_seconds: data.stale_after_seconds }
+            : {}),
+          ...(typeof data.delayed_after_seconds === "number" &&
+          Number.isFinite(data.delayed_after_seconds)
+            ? { delayed_after_seconds: data.delayed_after_seconds }
+            : {}),
+          ...(data.age_seconds !== undefined
+            ? {
+                age_seconds:
+                  typeof data.age_seconds === "number" && Number.isFinite(data.age_seconds)
+                    ? data.age_seconds
+                    : null,
+              }
+            : {}),
+          ...(fxDataFreshness ? { fx_data_freshness: fxDataFreshness } : {}),
+          ...(data.fx_last_real_update_at !== undefined
+            ? {
+                fx_last_real_update_at:
+                  typeof data.fx_last_real_update_at === "string"
+                    ? data.fx_last_real_update_at
+                    : null,
+              }
+            : {}),
         };
       }
     } catch {
@@ -559,6 +617,51 @@ export const marketService = {
       mep_rate: 1581.1,
       data_source: "CACHE_FALLBACK",
       updated_at: new Date().toISOString(),
+      data_freshness: "STALE",
+      last_real_update_at: null,
+      age_seconds: null,
+      fx_data_freshness: "STALE",
+      fx_last_real_update_at: null,
+    };
+  },
+
+  /**
+   * Retrieves market and FX freshness telemetry from `/api/v1/market/freshness`
+   * without triggering upstream market data provider calls.
+   */
+  async getMarketFreshness(): Promise<MarketDataFreshness> {
+    const response = await apiClient.get<APIResponse<MarketDataFreshness>>("/market/freshness");
+    const data = response.data?.data as unknown;
+    if (!data || typeof data !== "object") {
+      throw new Error("Invalid market freshness payload.");
+    }
+    const record = data as Record<string, unknown>;
+    const dataFreshness = parseDataFreshness(record.data_freshness);
+    const fxDataFreshness = parseDataFreshness(record.fx_data_freshness);
+    if (!dataFreshness || !fxDataFreshness) {
+      throw new Error("Missing data_freshness classification in market freshness payload.");
+    }
+    return {
+      data_freshness: dataFreshness,
+      last_real_update_at:
+        typeof record.last_real_update_at === "string" ? record.last_real_update_at : null,
+      stale_after_seconds:
+        typeof record.stale_after_seconds === "number" &&
+        Number.isFinite(record.stale_after_seconds)
+          ? record.stale_after_seconds
+          : 300,
+      delayed_after_seconds:
+        typeof record.delayed_after_seconds === "number" &&
+        Number.isFinite(record.delayed_after_seconds)
+          ? record.delayed_after_seconds
+          : 60,
+      age_seconds:
+        typeof record.age_seconds === "number" && Number.isFinite(record.age_seconds)
+          ? record.age_seconds
+          : null,
+      fx_data_freshness: fxDataFreshness,
+      fx_last_real_update_at:
+        typeof record.fx_last_real_update_at === "string" ? record.fx_last_real_update_at : null,
     };
   },
 

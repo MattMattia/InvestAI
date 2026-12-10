@@ -6,10 +6,10 @@
  * The ticker button is the keyboard and screen reader path; the row click is a mouse shortcut.
  */
 
-import { ArrowDownRight, ArrowUpRight, Minus } from "lucide-react";
+import { AlertTriangle, ArrowDownRight, ArrowUpRight, Clock, Minus } from "lucide-react";
 import type React from "react";
 import { formatMoney } from "@/lib/formatters";
-import type { MarketQuote } from "@/types/api";
+import type { DataFreshness, MarketQuote } from "@/types/api";
 
 interface QuotesTableProps {
   quotes: MarketQuote[];
@@ -17,6 +17,7 @@ interface QuotesTableProps {
   onSelectTicker: (ticker: string) => void;
   onTradeTicker?: (quote: MarketQuote) => void;
   isLoading?: boolean;
+  dataFreshness?: DataFreshness;
 }
 
 export const QuotesTable: React.FC<QuotesTableProps> = ({
@@ -25,7 +26,16 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
   onSelectTicker,
   onTradeTicker,
   isLoading = false,
+  dataFreshness,
 }) => {
+  const footerFreshnessLabel =
+    dataFreshness === "LIVE"
+      ? "Precios en ARS / USD en vivo"
+      : dataFreshness === "DELAYED"
+        ? "Precios en ARS / USD demorados"
+        : dataFreshness === "STALE"
+          ? "Precios en ARS / USD desactualizados"
+          : "Precios en ARS / USD";
   return (
     <div className="w-full rounded-2xl bg-slate-900 border border-slate-800 shadow-xl overflow-hidden flex flex-col">
       {/* Table Container with Horizontal Scroll */}
@@ -78,17 +88,34 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
                   >
                     {/* Ticker */}
                     <td className="py-3 px-4 font-bold text-white text-xs tracking-tight">
-                      <button
-                        type="button"
-                        aria-current={isSelected ? "true" : undefined}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectTicker(q.ticker);
-                        }}
-                        className="rounded font-bold cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
-                      >
-                        {q.ticker}
-                      </button>
+                      <div className="flex flex-col items-start gap-1">
+                        <button
+                          type="button"
+                          aria-current={isSelected ? "true" : undefined}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectTicker(q.ticker);
+                          }}
+                          className="rounded font-bold cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                        >
+                          {q.ticker}
+                        </button>
+                        {q.data_freshness === "STALE" && (
+                          <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-rose-950 text-rose-100 border border-rose-500/60">
+                            <AlertTriangle
+                              className="h-3 w-3 shrink-0 text-rose-200"
+                              aria-hidden="true"
+                            />
+                            <span>Desactualizado</span>
+                          </span>
+                        )}
+                        {q.data_freshness === "DELAYED" && (
+                          <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-950 text-amber-100 border border-amber-500/60">
+                            <Clock className="h-3 w-3 shrink-0 text-amber-200" aria-hidden="true" />
+                            <span>Demorado</span>
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     {/* Company / Instrument Name */}
@@ -187,9 +214,9 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
       </div>
 
       {/* Table Footer info */}
-      <div className="px-4 py-3 border-t border-slate-800 bg-slate-950/40 flex items-center justify-between text-xs text-slate-400 font-mono">
+      <div className="px-4 py-3 border-t border-slate-800 bg-slate-950/40 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-mono">
         <span>Mostrando {quotes.length} especies de BYMA</span>
-        <span>Precios en ARS / USD diferidos &lt; 15s</span>
+        <span>{footerFreshnessLabel}</span>
       </div>
     </div>
   );

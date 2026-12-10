@@ -13,6 +13,7 @@ import { useHashRoute } from "@/lib/navigation";
 import { marketKeys, portfolioKeys } from "@/lib/queryKeys";
 import { marketService } from "@/services/marketService";
 import type { MarketQuote } from "@/types/api";
+import { DataFreshnessBanner } from "./DataFreshnessBanner";
 import { type ChartTimeframe, FinancialTimeSeriesChart } from "./FinancialTimeSeriesChart";
 import { MarketStatusBar } from "./MarketStatusBar";
 import { QuotesTable } from "./QuotesTable";
@@ -203,16 +204,26 @@ export const MarketDataView: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* 1. Official BYMA Session Status Bar with Live Multi-Source Badge & FX Rates */}
+      {/* 1. Official BYMA Session Status Bar with Freshness Badge & FX Rates */}
       <MarketStatusBar
         status={marketStatus}
         onRefresh={handleManualRefresh}
         isRefreshing={isRefreshingManual || feedQuery.isFetching}
-        dataSource={feedQuery.data?.data_source}
+        dataFreshness={feedQuery.data?.data_freshness}
+        fxDataFreshness={feedQuery.data?.fx_data_freshness}
         cclRate={feedQuery.data?.ccl_rate}
         mepRate={feedQuery.data?.mep_rate}
         marketOpenTime={marketOpenTime}
         marketCloseTime={marketCloseTime}
+      />
+
+      {/* 1.5. Market & FX Data Freshness Warning Banner / Delayed Badge */}
+      <DataFreshnessBanner
+        dataFreshness={feedQuery.data?.data_freshness}
+        lastRealUpdateAt={feedQuery.data?.last_real_update_at}
+        ageSeconds={feedQuery.data?.age_seconds}
+        fxDataFreshness={feedQuery.data?.fx_data_freshness}
+        fxLastRealUpdateAt={feedQuery.data?.fx_last_real_update_at}
       />
 
       {/* 2. Interactive SVG Financial Time Series Chart with Error Boundary */}
@@ -402,6 +413,7 @@ export const MarketDataView: React.FC = () => {
         onSelectTicker={handleSelectTicker}
         onTradeTicker={(q) => setTradeModalQuote(q)}
         isLoading={feedQuery.isLoading}
+        dataFreshness={feedQuery.data?.data_freshness}
       />
 
       {/* 5. Assisted Order Execution Modal */}

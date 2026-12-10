@@ -20,7 +20,34 @@ const PORTFOLIO = {
   holdings: [],
 };
 
-function quote(ticker: string, name: string) {
+const PORTFOLIO_DETAIL = {
+  ...PORTFOLIO,
+  holdings: [
+    {
+      id: 1,
+      portfolio_id: PORTFOLIO.id,
+      asset_ticker: "GGAL",
+      quantity: "100",
+      average_buy_price: "4500",
+      current_price: "5000",
+      total_cost: "450000",
+      market_value: "500000",
+      unrealized_pnl: "50000",
+      unrealized_pnl_pct: "11.11",
+      weight_pct: "66.67",
+      asset: {
+        ticker: "GGAL",
+        name: "Grupo Financiero Galicia",
+        asset_type: "STOCK",
+        currency: "ARS",
+        sector: "FINANCIALS",
+        market: "BYMA",
+      },
+    },
+  ],
+};
+
+function quote(ticker: string, name: string, dataFreshness = "LIVE") {
   return {
     ticker,
     name,
@@ -33,6 +60,8 @@ function quote(ticker: string, name: string) {
     low_price: 4900,
     volume_shares: 1000,
     updated_at: "2026-01-02T15:00:00Z",
+    data_freshness: dataFreshness,
+    last_real_update_at: "2026-01-02T15:00:00Z",
   };
 }
 
@@ -52,6 +81,26 @@ export async function mockApi(page: Page): Promise<void> {
   await page.route("**/api/v1/**", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/v1/auth/me", (route) => route.fulfill({ json: USER }));
   await page.route("**/api/v1/portfolios", (route) => route.fulfill({ json: [PORTFOLIO] }));
+  await page.route("**/api/v1/portfolios/p-1", (route) =>
+    route.fulfill({ json: PORTFOLIO_DETAIL }),
+  );
+  await page.route("**/api/v1/market/freshness**", (route) =>
+    route.fulfill({
+      json: {
+        success: true,
+        data: {
+          data_freshness: "LIVE",
+          last_real_update_at: "2026-01-02T15:00:00Z",
+          stale_after_seconds: 300,
+          delayed_after_seconds: 60,
+          age_seconds: 5,
+          fx_data_freshness: "LIVE",
+          fx_last_real_update_at: "2026-01-02T15:00:00Z",
+        },
+        meta: { request_id: "e2e-freshness" },
+      },
+    }),
+  );
   await page.route("**/api/v1/market/live-quotes**", (route) =>
     route.fulfill({
       json: {
@@ -60,7 +109,15 @@ export async function mockApi(page: Page): Promise<void> {
           quotes: [quote("GGAL", "Grupo Financiero Galicia"), quote("YPFD", "YPF S.A.")],
           ccl_rate: 1600,
           mep_rate: 1550,
-          data_source: "E2E",
+          data_source: "YAHOO_BCBA_LIVE_5S",
+          updated_at: "2026-01-02T15:00:00Z",
+          data_freshness: "LIVE",
+          last_real_update_at: "2026-01-02T15:00:00Z",
+          stale_after_seconds: 300,
+          delayed_after_seconds: 60,
+          age_seconds: 5,
+          fx_data_freshness: "LIVE",
+          fx_last_real_update_at: "2026-01-02T15:00:00Z",
         },
       },
     }),

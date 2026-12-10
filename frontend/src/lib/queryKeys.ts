@@ -32,6 +32,7 @@ export const marketKeys = {
   quotes: (category?: string) => [...marketKeys.all, "quotes", category || "ALL"] as const,
   quote: (ticker: string) => [...marketKeys.all, "quote", ticker] as const,
   status: () => [...marketKeys.all, "status"] as const,
+  freshness: () => [...marketKeys.all, "freshness"] as const,
   history: (ticker: string, timeframe?: string) =>
     [...marketKeys.all, "history", ticker, timeframe || "1D"] as const,
 };
