@@ -6,15 +6,20 @@ Provides centralized Prometheus instrumentation, cardinality defense, and async 
 from __future__ import annotations
 
 import logging
+import os
 import time
+from collections.abc import Iterable, Iterator
+from typing import Any
 
 from fastapi import Request, Response
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
     Counter,
+    Gauge,
     Histogram,
     generate_latest,
+    multiprocess,
 )
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.routing import Match
@@ -97,6 +102,57 @@ KNOWN_CACHE_TIERS: frozenset[str] = frozenset(
     }
 )
 
+# Canonical catalogs and latency buckets for market connector telemetry (L-04, T-1.2.4)
+KNOWN_MARKET_CONNECTORS: frozenset[str] = frozenset(
+    {
+        "yahoo",
+        "google",
+        "dolarapi",
+        "history_api",
+    }
+)
+
+KNOWN_CONNECTOR_OUTCOMES: frozenset[str] = frozenset(
+    {
+        "success",
+        "http_error",
+        "timeout",
+        "rate_limited",
+        "parse_error",
+        "ssrf_blocked",
+    }
+)
+
+KNOWN_FRESHNESS_FEEDS: frozenset[str] = frozenset({"quotes", "fx"})
+
+FRESHNESS_STATE_VALUES: dict[str, int] = {
+    "LIVE": 2,
+    "DELAYED": 1,
+    "STALE": 0,
+}
+
+CONNECTOR_DURATION_BUCKETS: tuple[float, ...] = (
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    1.8,
+    3.0,
+    5.0,
+    10.0,
+)
+
+
+def _iter_route_candidates(routes: Iterable[Any]) -> Iterator[Any]:
+    """Yield top-level Starlette/FastAPI routes and expanded _IncludedRouter contexts."""
+    for route in routes:
+        contexts_fn = getattr(route, "effective_route_contexts", None)
+        if callable(contexts_fn):
+            yield from contexts_fn()
+        else:
+            yield route
+
 
 def normalize_route_path(request: Request) -> str:
     """
@@ -105,16 +161,32 @@ def normalize_route_path(request: Request) -> str:
     Returns 'unmatched_route' if no registered route matches the request.
     """
     try:
-        # Priority 1: Check if scope already resolved the route
         route = request.scope.get("route")
+        app = getattr(request, "app", None)
+        routes = getattr(app, "routes", None) if app is not None else None
+
+        # Priority 1: Check if scope already resolved the route; resolve full prefix for included routers
         if route is not None and hasattr(route, "path"):
+            if routes is not None and not any(r is route for r in routes):
+                for candidate in routes:
+                    contexts_fn = getattr(candidate, "effective_route_contexts", None)
+                    if not callable(contexts_fn):
+                        continue
+                    for ctx in contexts_fn():
+                        if getattr(ctx, "original_route", None) is route and hasattr(ctx, "path"):
+                            try:
+                                match, _ = ctx.matches(request.scope)
+                                if match == Match.FULL:
+                                    return str(ctx.path)
+                            except Exception:  # noqa: S112  # route matching errors must not break normalization
+                                continue
             return str(route.path)
 
-        # Priority 2: Iterate registered app routes against request scope
-        app = getattr(request, "app", None)
-        if app is not None and hasattr(app, "routes"):
+        # Priority 2: Iterate registered app routes (including _IncludedRouter contexts) against request scope
+        if routes is not None:
+            flat_routes = list(_iter_route_candidates(routes))
             # First pass: check for exact match (path and method)
-            for r in app.routes:
+            for r in flat_routes:
                 try:
                     match, _ = r.matches(request.scope)
                     if match == Match.FULL and hasattr(r, "path"):
@@ -123,7 +195,7 @@ def normalize_route_path(request: Request) -> str:
                     continue
 
             # Second pass: check for partial match (path matches, method differs e.g. 405)
-            for r in app.routes:
+            for r in flat_routes:
                 try:
                     match, _ = r.matches(request.scope)
                     if match == Match.PARTIAL and hasattr(r, "path"):
@@ -236,6 +308,38 @@ class InvestAIMetrics:
             name="market_data_cache_misses_total",
             documentation="Total count of market data quote and bar cache misses by tier.",
             labelnames=["cache_tier"],
+            registry=self.registry,
+        )
+
+        # Market Data Freshness & Connector Telemetry (L-04, T-1.2.4)
+        self.market_data_freshness_state: Gauge = Gauge(
+            name="market_data_freshness_state",
+            documentation="Current market data freshness state (2=LIVE, 1=DELAYED, 0=STALE).",
+            labelnames=["feed"],
+            registry=self.registry,
+            multiprocess_mode="livemostrecent",
+        )
+
+        self.market_data_freshness_age_seconds: Gauge = Gauge(
+            name="market_data_freshness_age_seconds",
+            documentation="Age in seconds since last real market price update (-1 when unavailable).",
+            labelnames=["feed"],
+            registry=self.registry,
+            multiprocess_mode="livemostrecent",
+        )
+
+        self.market_connector_requests_total: Counter = Counter(
+            name="market_connector_requests_total",
+            documentation="Total count of market data connector attempts by connector and outcome.",
+            labelnames=["connector", "outcome"],
+            registry=self.registry,
+        )
+
+        self.market_connector_duration_seconds: Histogram = Histogram(
+            name="market_connector_duration_seconds",
+            documentation="Histogram of market data connector attempt duration in seconds.",
+            labelnames=["connector"],
+            buckets=CONNECTOR_DURATION_BUCKETS,
             registry=self.registry,
         )
 
@@ -365,8 +469,55 @@ class InvestAIMetrics:
         norm_tier = tier if tier in KNOWN_CACHE_TIERS else "other"
         self.market_data_cache_misses_total.labels(cache_tier=norm_tier).inc()
 
+    def record_connector_call(
+        self,
+        connector: str,
+        outcome: str,
+        duration_seconds: float,
+    ) -> None:
+        """
+        Records a single outbound market data connector attempt and its duration.
+        Normalizes unknown connector or outcome labels to 'other' to bound cardinality.
+        """
+        clean_connector = (connector or "").strip().lower()
+        norm_connector = clean_connector if clean_connector in KNOWN_MARKET_CONNECTORS else "other"
+        clean_outcome = (outcome or "").strip().lower()
+        norm_outcome = clean_outcome if clean_outcome in KNOWN_CONNECTOR_OUTCOMES else "other"
+
+        self.market_connector_requests_total.labels(
+            connector=norm_connector,
+            outcome=norm_outcome,
+        ).inc()
+        self.market_connector_duration_seconds.labels(
+            connector=norm_connector,
+        ).observe(max(0.0, float(duration_seconds)))
+
+    def record_market_freshness(
+        self,
+        feed: str,
+        state: str,
+        age_seconds: float | None,
+    ) -> None:
+        """
+        Records the current freshness state and age for 'quotes' or 'fx'.
+        Normalizes unknown feeds to 'other', unknown states to STALE (0), and None age to -1.
+        """
+        clean_feed = (feed or "").strip().lower()
+        norm_feed = clean_feed if clean_feed in KNOWN_FRESHNESS_FEEDS else "other"
+        clean_state = (state or "").strip().upper()
+        numeric_state = float(FRESHNESS_STATE_VALUES.get(clean_state, 0))
+        numeric_age = -1.0 if age_seconds is None else max(0.0, float(age_seconds))
+
+        self.market_data_freshness_state.labels(feed=norm_feed).set(numeric_state)
+        self.market_data_freshness_age_seconds.labels(feed=norm_feed).set(numeric_age)
+
     def generate_metrics_payload(self) -> tuple[bytes, str]:
-        """Serializes current registry metrics into Prometheus exposition format."""
+        """Serializes metrics, aggregating all workers when PROMETHEUS_MULTIPROC_DIR is set."""
+        multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        if multiproc_dir:
+            multiproc_registry = CollectorRegistry()
+            multiprocess.MultiProcessCollector(multiproc_registry, path=multiproc_dir)
+            return generate_latest(multiproc_registry), CONTENT_TYPE_LATEST
         return generate_latest(self.registry), CONTENT_TYPE_LATEST
 
 
@@ -398,6 +549,16 @@ def record_cache_hit(cache_tier: str = "redis") -> None:
 def record_cache_miss(cache_tier: str = "redis") -> None:
     """Convenience wrapper delegating to default_metrics.record_cache_miss."""
     default_metrics.record_cache_miss(cache_tier)
+
+
+def record_connector_call(connector: str, outcome: str, duration_seconds: float) -> None:
+    """Convenience wrapper delegating to default_metrics.record_connector_call."""
+    default_metrics.record_connector_call(connector, outcome, duration_seconds)
+
+
+def record_market_freshness(feed: str, state: str, age_seconds: float | None) -> None:
+    """Convenience wrapper delegating to default_metrics.record_market_freshness."""
+    default_metrics.record_market_freshness(feed, state, age_seconds)
 
 
 class MetricsMiddleware(BaseHTTPMiddleware):

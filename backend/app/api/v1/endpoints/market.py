@@ -29,6 +29,7 @@ from app.api.deps import (
     resolve_active_user,
 )
 from app.api.middleware.trace import get_current_request_id
+from app.core.metrics import default_metrics
 from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.domain.services.fx_calculator import (
     FXCalculatorError,
@@ -164,7 +165,10 @@ async def get_live_market_quotes(
     force_refresh = refresh and token is not None
     if force_refresh:
         await resolve_active_user(token, db)
-    batch = await PublicMarket10YProvider.fetch_live_quotes_batch(force_refresh=force_refresh)
+    batch = await PublicMarket10YProvider.fetch_live_quotes_batch(
+        force_refresh=force_refresh,
+        on_connector_attempt=default_metrics.record_connector_call,
+    )
     quotes_list: list[dict[str, Any]] = batch.get("quotes", [])
 
     # Filtrar por categoría si se especifica
@@ -395,7 +399,9 @@ async def get_market_history(
                 ],
             )
         bars_raw = await PublicMarket10YProvider.fetch_live_historical_bars(
-            ticker, timeframe=tf_str
+            ticker,
+            timeframe=tf_str,
+            on_connector_attempt=default_metrics.record_connector_call,
         )
         return APIResponse[list[Any]](data=bars_raw, meta=_build_meta())
 
@@ -651,6 +657,7 @@ async def get_asset_10y_metrics(
     meta = await PublicMarket10YProvider.fetch_live_or_calibrated_metrics(
         normalized,
         attempt_network=live,
+        on_connector_attempt=default_metrics.record_connector_call,
     )
     if live:
         dto = AssetFundamentalQuantMetricsDTO(**meta)
@@ -714,7 +721,9 @@ async def sync_all_market_metrics(
     dtos: list[AssetFundamentalQuantMetricsDTO] = []
     for t in all_tickers:
         meta = await PublicMarket10YProvider.fetch_live_or_calibrated_metrics(
-            t, attempt_network=live
+            t,
+            attempt_network=live,
+            on_connector_attempt=default_metrics.record_connector_call,
         )
         await _upsert_asset_metrics_in_db(db, meta)
         dtos.append(AssetFundamentalQuantMetricsDTO(**meta))

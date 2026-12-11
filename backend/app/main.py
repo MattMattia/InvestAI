@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import logging
 import os
 import time
@@ -10,6 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from prometheus_client import multiprocess
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -54,7 +56,10 @@ async def lifespan(app: FastAPI):
         # Warm live quotes and main series in memory without delaying startup; the same
         # background sync is the only writer of holding prices (real prices only)
         price_sync = MarketPriceSync(AsyncSessionLocal)
-        PublicMarket10YProvider.start_background_sync(on_real_prices=price_sync.persist)
+        PublicMarket10YProvider.start_background_sync(
+            on_real_prices=price_sync.persist,
+            on_connector_attempt=default_metrics.record_connector_call,
+        )
     try:
         yield
     finally:
@@ -62,6 +67,9 @@ async def lifespan(app: FastAPI):
             await PublicMarket10YProvider.stop_background_sync()
         # Shutdown: clean disposal of connection pool
         await async_engine.dispose()
+        multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        if multiproc_dir and os.path.isdir(multiproc_dir):
+            multiprocess.mark_process_dead(os.getpid(), multiproc_dir)
 
 
 app = FastAPI(
@@ -298,12 +306,24 @@ async def prometheus_metrics(request: Request) -> Response:
         elif "X-Metrics-Token" in request.headers:
             token = request.headers["X-Metrics-Token"].strip()
 
-        if token != settings.METRICS_SCRAPE_TOKEN:
+        if not hmac.compare_digest(
+            token.encode("utf-8"), settings.METRICS_SCRAPE_TOKEN.encode("utf-8")
+        ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing Prometheus scrape token.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+
+    for feed, freshness in (
+        ("quotes", PublicMarket10YProvider.freshness_status()),
+        ("fx", PublicMarket10YProvider.fx_freshness_status()),
+    ):
+        default_metrics.record_market_freshness(
+            feed,
+            freshness.data_freshness.value,
+            freshness.age_seconds,
+        )
 
     payload, content_type = default_metrics.generate_metrics_payload()
     return Response(content=payload, media_type=content_type)

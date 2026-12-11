@@ -5,17 +5,21 @@ desactivación de redirecciones y mapeo estricto a DTOs canónicos de dominio.
 """
 
 import asyncio
+import time
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 
 import httpx
 
+from app.core.metrics import default_metrics
 from app.domain.services.market_connector import (
     BaseMarketConnector,
     MarketDataConnectorError,
     RateLimitExceededError,
+    SecuritySSRFViolationError,
     TickerNotFoundError,
+    classify_connector_outcome,
 )
 from app.infrastructure.market_data.ssrf_guard import validate_url_against_ssrf
 from app.schemas.market_data import MarketBarDTO, MarketQuoteDTO, Timeframe
@@ -105,10 +109,21 @@ class HttpMarketConnector(BaseMarketConnector):
         target_url = f"{self.base_url}{clean_endpoint}"
 
         # Validación previa antes de iniciar socket de red
-        validate_url_against_ssrf(target_url, dns_resolver=self.dns_resolver)
+        attempt_started = time.perf_counter()
+        try:
+            validate_url_against_ssrf(target_url, dns_resolver=self.dns_resolver)
+        except SecuritySSRFViolationError as exc:
+            default_metrics.record_connector_call(
+                "history_api",
+                classify_connector_outcome(error=exc),
+                time.perf_counter() - attempt_started,
+            )
+            raise
 
         retries = 0
         while retries <= self.max_retries:
+            if retries > 0:
+                attempt_started = time.perf_counter()
             try:
                 response = await self._client.request(
                     method=method,
@@ -118,11 +133,28 @@ class HttpMarketConnector(BaseMarketConnector):
 
                 if response.status_code == 200:
                     try:
-                        return response.json()
+                        payload = response.json()
                     except Exception as json_err:
+                        default_metrics.record_connector_call(
+                            "history_api",
+                            classify_connector_outcome(status_code=200, parsed=False),
+                            time.perf_counter() - attempt_started,
+                        )
                         raise MarketDataConnectorError(
                             f"Respuesta con formato JSON inválido desde {target_url}: {json_err}"
                         ) from json_err
+                    default_metrics.record_connector_call(
+                        "history_api",
+                        classify_connector_outcome(status_code=200, parsed=True),
+                        time.perf_counter() - attempt_started,
+                    )
+                    return payload
+
+                default_metrics.record_connector_call(
+                    "history_api",
+                    classify_connector_outcome(status_code=response.status_code),
+                    time.perf_counter() - attempt_started,
+                )
 
                 if response.status_code == 404:
                     raise TickerNotFoundError(
@@ -152,6 +184,11 @@ class HttpMarketConnector(BaseMarketConnector):
                 )
 
             except (httpx.ConnectError, httpx.TimeoutException) as exc:
+                default_metrics.record_connector_call(
+                    "history_api",
+                    classify_connector_outcome(error=exc),
+                    time.perf_counter() - attempt_started,
+                )
                 if retries < self.max_retries:
                     retries += 1
                     if self.backoff_factor > 0:

@@ -33,6 +33,41 @@ class SecuritySSRFViolationError(MarketDataConnectorError):
     pass
 
 
+def _is_timeout_exception(error: BaseException) -> bool:
+    if isinstance(error, TimeoutError):
+        return True
+    return any(
+        cls.__name__ == "TimeoutException" and cls.__module__.startswith("httpx")
+        for cls in type(error).__mro__
+    )
+
+
+def classify_connector_outcome(
+    *,
+    status_code: int | None = None,
+    error: BaseException | None = None,
+    parsed: bool = True,
+) -> str:
+    """
+    Clasifica un intento saliente hacia un proveedor de datos de mercado dentro de un
+    conjunto acotado de resultados, sin importar clientes HTTP en la capa de dominio.
+    """
+    if error is not None:
+        if isinstance(error, SecuritySSRFViolationError):
+            return "ssrf_blocked"
+        if _is_timeout_exception(error):
+            return "timeout"
+        return "other"
+
+    if status_code == 200:
+        return "success" if parsed else "parse_error"
+    if status_code == 429:
+        return "rate_limited"
+    if status_code is not None:
+        return "http_error"
+    return "other"
+
+
 class BaseMarketConnector(ABC):
     """
     Contrato abstracto canónico para proveedores de datos de mercado.

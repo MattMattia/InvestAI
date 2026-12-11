@@ -222,7 +222,7 @@ async def test_lifespan_wires_background_sync_to_price_persistence(
     async def no_op_init_db() -> None:
         return None
 
-    def fake_start(on_real_prices: Any = None) -> None:
+    def fake_start(on_real_prices: Any = None, **_kwargs: Any) -> None:
         received["sink"] = on_real_prices
 
     async def fake_stop() -> None:

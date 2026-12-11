@@ -28,6 +28,7 @@ from app.domain.services.data_freshness import (
     FreshnessStatus,
     freshness_status,
 )
+from app.domain.services.market_connector import classify_connector_outcome
 
 logger = logging.getLogger("investai.market_data")
 
@@ -35,6 +36,24 @@ logger = logging.getLogger("investai.market_data")
 # lleva "observed_at"; la frescura del conjunto (last_real_update_at, stale_after_seconds y
 # data_freshness) se lee con PublicMarket10YProvider.freshness_status() (L-03, T-1.1.8).
 RealPricesSink = Callable[[dict[str, dict[str, Any]]], Awaitable[object]]
+ConnectorAttemptSink = Callable[[str, str, float], None]
+
+
+def _observe_attempt(
+    sink: ConnectorAttemptSink | None,
+    connector: str,
+    started: float,
+    **kwargs: Any,
+) -> None:
+    """Classify and report a single connector attempt without interrupting the sync cycle."""
+    if sink is None:
+        return
+    duration = max(0.0, time.perf_counter() - started)
+    outcome = classify_connector_outcome(**kwargs)
+    try:
+        sink(connector, outcome, duration)
+    except Exception as exc:
+        logger.warning("market_connector_attempt_sink_failed error=%s", exc)
 
 
 def _utc_now() -> datetime:
@@ -1708,13 +1727,17 @@ class PublicMarket10YProvider:
 
     @classmethod
     async def fetch_live_fx_rates(
-        cls, client: httpx.AsyncClient | None = None
+        cls,
+        client: httpx.AsyncClient | None = None,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
     ) -> tuple[float, float]:
         """
         Consulta tipos de cambio financieros implícitos CCL y MEP en tiempo real desde DolarApi.
         Ante una falla conserva el último par conocido (ratchet), no una semilla fija, y no
         actualiza nunca un solo valor del par.
         """
+        started = time.perf_counter()
+        http_status: int | None = None
         try:
             url = await ssrf_checked_url(cls.DOLAR_API_URL)
             if client is not None:
@@ -1722,15 +1745,45 @@ class PublicMarket10YProvider:
             else:
                 async with httpx.AsyncClient(headers=cls.DEFAULT_HEADERS, timeout=1.8) as c:
                     r = await c.get(url)
+            http_status = r.status_code
             parsed = cls._parse_fx_rates(r.json()) if r.status_code == 200 else None
             if parsed is None:
+                _observe_attempt(
+                    on_connector_attempt,
+                    "dolarapi",
+                    started,
+                    status_code=http_status,
+                    parsed=False,
+                )
                 logger.warning(
                     "market_fx_fetch_unusable status=%s keeping_last_known=true", r.status_code
                 )
                 return cls._FX_STATE
             cls._FX_LAST_UPDATE_AT = cls._CLOCK()
+            _observe_attempt(
+                on_connector_attempt,
+                "dolarapi",
+                started,
+                status_code=200,
+                parsed=True,
+            )
             return parsed
         except Exception as exc:
+            if http_status == 200:
+                _observe_attempt(
+                    on_connector_attempt,
+                    "dolarapi",
+                    started,
+                    status_code=200,
+                    parsed=False,
+                )
+            else:
+                _observe_attempt(
+                    on_connector_attempt,
+                    "dolarapi",
+                    started,
+                    error=exc,
+                )
             logger.warning(
                 "market_fx_fetch_failed error=%s keeping_last_known=true", type(exc).__name__
             )
@@ -1741,6 +1794,7 @@ class PublicMarket10YProvider:
         cls,
         tickers: list[str] | None = None,
         force_refresh: bool = False,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
     ) -> dict[str, Any]:
         """
         Descarga en tiempo real las cotizaciones atómicas del universo BYMA mediante
@@ -1763,7 +1817,9 @@ class PublicMarket10YProvider:
         if needs_external_sync:
             try:
                 async with httpx.AsyncClient(headers=cls.DEFAULT_HEADERS, timeout=2.5) as client:
-                    ccl_rate, mep_rate = await cls.fetch_live_fx_rates(client)
+                    ccl_rate, mep_rate = await cls.fetch_live_fx_rates(
+                        client, on_connector_attempt=on_connector_attempt
+                    )
                     cls._FX_STATE = (ccl_rate, mep_rate)
 
                     async def _fetch_single_instrument(inst: dict[str, Any]) -> dict[str, Any]:
@@ -1771,13 +1827,21 @@ class PublicMarket10YProvider:
                         async with cls._semaphore:
                             # 1. Yahoo Finance (.BA)
                             yahoo_sym = inst.get("yahoo_symbol", f"{t}.BA")
+                            yahoo_started = time.perf_counter()
+                            yahoo_status: int | None = None
                             try:
                                 url = cls.YAHOO_V8_URL.format(
                                     symbol=yahoo_sym, range_param="5d", interval_param="1d"
                                 )
                                 r = await client.get(await ssrf_checked_url(url))
+                                yahoo_status = r.status_code
                                 if r.status_code == 200:
-                                    result = r.json().get("chart", {}).get("result", [])
+                                    payload = r.json()
+                                    result = (
+                                        (payload.get("chart") or {}).get("result", [])
+                                        if isinstance(payload, dict)
+                                        else []
+                                    )
                                     if result:
                                         meta = result[0].get("meta", {})
                                         indicators = (
@@ -1833,6 +1897,13 @@ class PublicMarket10YProvider:
                                             )
                                             if meta.get("regularMarketOpen") or opens:
                                                 cls._SESSION_OPEN[t] = round(float(day_open), 2)
+                                            _observe_attempt(
+                                                on_connector_attempt,
+                                                "yahoo",
+                                                yahoo_started,
+                                                status_code=200,
+                                                parsed=True,
+                                            )
                                             return {
                                                 "ticker": t,
                                                 "name": inst["name"],
@@ -1852,13 +1923,38 @@ class PublicMarket10YProvider:
                                                 "ccl_rate": ccl_rate,
                                                 "mep_rate": mep_rate,
                                             }
+                                _observe_attempt(
+                                    on_connector_attempt,
+                                    "yahoo",
+                                    yahoo_started,
+                                    status_code=yahoo_status,
+                                    parsed=False,
+                                )
                             except Exception as exc:
+                                if yahoo_status == 200:
+                                    _observe_attempt(
+                                        on_connector_attempt,
+                                        "yahoo",
+                                        yahoo_started,
+                                        status_code=200,
+                                        parsed=False,
+                                    )
+                                else:
+                                    _observe_attempt(
+                                        on_connector_attempt,
+                                        "yahoo",
+                                        yahoo_started,
+                                        error=exc,
+                                    )
                                 logger.debug("Market data step failed, falling back: %s", exc)
 
                             # 2. Google Finance Fallback (:BCBA)
+                            gf_started = time.perf_counter()
+                            gf_status: int | None = None
                             try:
                                 gf_url = cls.GOOGLE_FINANCE_URL.format(ticker=t)
                                 r = await client.get(await ssrf_checked_url(gf_url))
+                                gf_status = r.status_code
                                 if r.status_code == 200 and t.lower() in r.text.lower():
                                     m = re.search(r'data-last-price="([\d\.]+)"', r.text)
                                     if not m:
@@ -1893,6 +1989,13 @@ class PublicMarket10YProvider:
                                             if prev_val > 0
                                             else 0.0
                                         )
+                                        _observe_attempt(
+                                            on_connector_attempt,
+                                            "google",
+                                            gf_started,
+                                            status_code=200,
+                                            parsed=True,
+                                        )
                                         return {
                                             "ticker": t,
                                             "name": inst["name"],
@@ -1912,7 +2015,29 @@ class PublicMarket10YProvider:
                                             "ccl_rate": ccl_rate,
                                             "mep_rate": mep_rate,
                                         }
+                                _observe_attempt(
+                                    on_connector_attempt,
+                                    "google",
+                                    gf_started,
+                                    status_code=gf_status,
+                                    parsed=False,
+                                )
                             except Exception as exc:
+                                if gf_status == 200:
+                                    _observe_attempt(
+                                        on_connector_attempt,
+                                        "google",
+                                        gf_started,
+                                        status_code=200,
+                                        parsed=False,
+                                    )
+                                else:
+                                    _observe_attempt(
+                                        on_connector_attempt,
+                                        "google",
+                                        gf_started,
+                                        error=exc,
+                                    )
                                 logger.debug("Market data step failed, falling back: %s", exc)
 
                             # 3. Sin respuesta puntual: conservar el último estado en vivo
@@ -2085,26 +2210,82 @@ class PublicMarket10YProvider:
         range_param: str,
         interval_param: str,
         tz: timezone,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         url = cls.YAHOO_V8_URL.format(
             symbol=yahoo_sym, range_param=range_param, interval_param=interval_param
         )
-        r = await client.get(await ssrf_checked_url(url))
-        if r.status_code != 200:
-            return {}, []
-        return cls._parse_yahoo_chart(r.json(), tz)
+        started = time.perf_counter()
+        http_status: int | None = None
+        try:
+            r = await client.get(await ssrf_checked_url(url))
+            http_status = r.status_code
+            if r.status_code != 200:
+                _observe_attempt(
+                    on_connector_attempt,
+                    "yahoo",
+                    started,
+                    status_code=http_status,
+                    parsed=False,
+                )
+                return {}, []
+            payload = r.json()
+            has_result = isinstance(payload, dict) and bool(
+                (payload.get("chart") or {}).get("result")
+            )
+            meta, bars = (
+                cls._parse_yahoo_chart(payload, tz) if isinstance(payload, dict) else ({}, [])
+            )
+            _observe_attempt(
+                on_connector_attempt,
+                "yahoo",
+                started,
+                status_code=200,
+                parsed=has_result,
+            )
+            return meta, bars
+        except Exception as exc:
+            if http_status == 200:
+                _observe_attempt(
+                    on_connector_attempt,
+                    "yahoo",
+                    started,
+                    status_code=200,
+                    parsed=False,
+                )
+            else:
+                _observe_attempt(
+                    on_connector_attempt,
+                    "yahoo",
+                    started,
+                    error=exc,
+                )
+            raise
 
     @classmethod
     async def _download_intraday_session(
-        cls, client: httpx.AsyncClient, clean: str, yahoo_sym: str
+        cls,
+        client: httpx.AsyncClient,
+        clean: str,
+        yahoo_sym: str,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
     ) -> list[dict[str, Any]]:
         """
         Velas reales de 5 minutos de la última rueda operada. La primera vela abre en el
         precio de apertura real del día, que también se refleja en la cotización en vivo.
         """
-        meta, bars = await cls._download_chart_bars(client, yahoo_sym, "1d", "5m", cls._ART_TZ)
+        meta, bars = await cls._download_chart_bars(
+            client, yahoo_sym, "1d", "5m", cls._ART_TZ, on_connector_attempt=on_connector_attempt
+        )
         if len(bars) < 2:
-            meta, bars = await cls._download_chart_bars(client, yahoo_sym, "5d", "5m", cls._ART_TZ)
+            meta, bars = await cls._download_chart_bars(
+                client,
+                yahoo_sym,
+                "5d",
+                "5m",
+                cls._ART_TZ,
+                on_connector_attempt=on_connector_attempt,
+            )
         if len(bars) < 2:
             return []
         if yahoo_sym.endswith(".BA"):
@@ -2132,7 +2313,13 @@ class PublicMarket10YProvider:
         return session
 
     @classmethod
-    async def _get_real_bars(cls, clean: str, yahoo_sym: str, tf: str) -> list[dict[str, Any]]:
+    async def _get_real_bars(
+        cls,
+        clean: str,
+        yahoo_sym: str,
+        tf: str,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Serie real desde caché en memoria o Yahoo Finance v8. Ante una falla puntual sirve
         la última serie real conocida en lugar de degradar a una curva sintética.
@@ -2151,11 +2338,18 @@ class PublicMarket10YProvider:
         try:
             async with httpx.AsyncClient(headers=cls.DEFAULT_HEADERS, timeout=2.5) as client:
                 if tf == "1D":
-                    fresh = await cls._download_intraday_session(client, clean, yahoo_sym)
+                    fresh = await cls._download_intraday_session(
+                        client, clean, yahoo_sym, on_connector_attempt=on_connector_attempt
+                    )
                 else:
                     range_param, interval_param = cls._TIMEFRAME_RANGES.get(tf, ("1mo", "1d"))
                     _, bars = await cls._download_chart_bars(
-                        client, yahoo_sym, range_param, interval_param, UTC
+                        client,
+                        yahoo_sym,
+                        range_param,
+                        interval_param,
+                        UTC,
+                        on_connector_attempt=on_connector_attempt,
                     )
                     fresh = bars if len(bars) >= 5 else []
         except Exception as exc:
@@ -2313,6 +2507,7 @@ class PublicMarket10YProvider:
         cls,
         ticker: str,
         timeframe: str = "1M",
+        on_connector_attempt: ConnectorAttemptSink | None = None,
     ) -> list[dict[str, Any]]:
         """
         Descarga barras OHLCV históricas reales y ancla estrictamente la última barra
@@ -2327,9 +2522,11 @@ class PublicMarket10YProvider:
 
         # Asegurar precio actual en vivo
         if clean not in cls._LIVE_STATE:
-            await cls.fetch_live_quotes_batch([clean])
+            await cls.fetch_live_quotes_batch([clean], on_connector_attempt=on_connector_attempt)
 
-        real_bars = await cls._get_real_bars(clean, yahoo_sym, tf)
+        real_bars = await cls._get_real_bars(
+            clean, yahoo_sym, tf, on_connector_attempt=on_connector_attempt
+        )
 
         live_quote = cls._LIVE_STATE.get(clean) or {}
         curr_price = float(live_quote.get("last_price") or inst.get("target_price", 1000.0))
@@ -2360,12 +2557,18 @@ class PublicMarket10YProvider:
         return det_bars
 
     @classmethod
-    async def _refresh_prewarm_set(cls, force_quotes: bool) -> int:
+    async def _refresh_prewarm_set(
+        cls,
+        force_quotes: bool,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
+    ) -> int:
         """Refresca cotizaciones y series principales; retorna la cantidad de series en caché."""
-        await cls.fetch_live_quotes_batch(force_refresh=force_quotes)
+        await cls.fetch_live_quotes_batch(
+            force_refresh=force_quotes, on_connector_attempt=on_connector_attempt
+        )
         results = await asyncio.gather(
             *(
-                cls.fetch_live_historical_bars(t, tf)
+                cls.fetch_live_historical_bars(t, tf, on_connector_attempt=on_connector_attempt)
                 for t in cls.PREWARM_TICKERS
                 for tf in cls.PREWARM_TIMEFRAMES
             ),
@@ -2378,13 +2581,16 @@ class PublicMarket10YProvider:
         cls,
         force_quotes: bool,
         on_real_prices: RealPricesSink | None = None,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
     ) -> int:
         """
         Un ciclo de sincronización: refresca memoria y entrega los precios reales al
         receptor (persistencia MTM). Una falla del receptor se registra y no corta el ciclo.
         """
         try:
-            warmed = await cls._refresh_prewarm_set(force_quotes=force_quotes)
+            warmed = await cls._refresh_prewarm_set(
+                force_quotes=force_quotes, on_connector_attempt=on_connector_attempt
+            )
         finally:
             # Also on failure: a refresh that keeps failing is what makes prices go STALE
             cls._log_freshness_transition()
@@ -2426,7 +2632,11 @@ class PublicMarket10YProvider:
             )
 
     @classmethod
-    async def prewarm_and_loop(cls, on_real_prices: RealPricesSink | None = None) -> None:
+    async def prewarm_and_loop(
+        cls,
+        on_real_prices: RealPricesSink | None = None,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
+    ) -> None:
         """
         Pre-calienta en memoria cotizaciones y series principales al arranque y luego las
         mantiene frescas en segundo plano, para que la primera vista de mercado responda
@@ -2434,7 +2644,11 @@ class PublicMarket10YProvider:
         """
         started = time.perf_counter()
         try:
-            warmed = await cls.run_sync_cycle(force_quotes=True, on_real_prices=on_real_prices)
+            warmed = await cls.run_sync_cycle(
+                force_quotes=True,
+                on_real_prices=on_real_prices,
+                on_connector_attempt=on_connector_attempt,
+            )
             logger.info(
                 "market_prewarm_completed series=%d quotes=%d duration_ms=%.1f",
                 warmed,
@@ -2449,7 +2663,11 @@ class PublicMarket10YProvider:
             cycle_started = time.perf_counter()
             try:
                 # Sin forzar: respeta la ventana de sincronización externa de cotizaciones
-                await cls.run_sync_cycle(force_quotes=False, on_real_prices=on_real_prices)
+                await cls.run_sync_cycle(
+                    force_quotes=False,
+                    on_real_prices=on_real_prices,
+                    on_connector_attempt=on_connector_attempt,
+                )
                 logger.debug(
                     "market_background_sync duration_ms=%.1f",
                     (time.perf_counter() - cycle_started) * 1000.0,
@@ -2459,12 +2677,15 @@ class PublicMarket10YProvider:
 
     @classmethod
     def start_background_sync(
-        cls, on_real_prices: RealPricesSink | None = None
+        cls,
+        on_real_prices: RealPricesSink | None = None,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
     ) -> asyncio.Task[None]:
         """Inicia (una sola vez) la tarea de pre-calentamiento y sincronización continua."""
         if cls._BG_TASK is None or cls._BG_TASK.done():
             cls._BG_TASK = asyncio.create_task(
-                cls.prewarm_and_loop(on_real_prices), name="investai-market-prewarm"
+                cls.prewarm_and_loop(on_real_prices, on_connector_attempt=on_connector_attempt),
+                name="investai-market-prewarm",
             )
         return cls._BG_TASK
 
@@ -2485,6 +2706,7 @@ class PublicMarket10YProvider:
         cls,
         ticker: str,
         attempt_network: bool = False,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
     ) -> dict[str, Any]:
         """
         Retorna el diccionario completo de métricas históricas de 10 años (o máxima
@@ -2499,15 +2721,22 @@ class PublicMarket10YProvider:
 
         if attempt_network:
             yahoo_sym = meta.get("yahoo_symbol", ticker)
+            started = time.perf_counter()
+            http_status: int | None = None
             try:
                 async with httpx.AsyncClient(timeout=1.2) as client:
                     resp = await client.get(
                         await ssrf_checked_url(cls.YAHOO_CHART_URL.format(symbol=yahoo_sym)),
                         headers={"User-Agent": "Mozilla/5.0 InvestAI-QuantEngine/2.0"},
                     )
+                    http_status = resp.status_code
                     if resp.status_code == 200:
                         payload = resp.json()
-                        result = (payload.get("chart") or {}).get("result") or []
+                        result = (
+                            (payload.get("chart") or {}).get("result") or []
+                            if isinstance(payload, dict)
+                            else []
+                        )
                         if result:
                             timestamps = result[0].get("timestamp") or []
                             indicators = ((result[0].get("indicators") or {}).get("quote") or [{}])[
@@ -2527,7 +2756,45 @@ class PublicMarket10YProvider:
                                     start_dt = datetime.fromtimestamp(timestamps[0], tz=UTC)
                                     meta["history_start_date"] = start_dt.strftime("%Y-%m-%d")
                                 meta["data_source"] = "YAHOO_FINANCE_V8_LIVE_10Y"
+                            _observe_attempt(
+                                on_connector_attempt,
+                                "yahoo",
+                                started,
+                                status_code=200,
+                                parsed=True,
+                            )
+                        else:
+                            _observe_attempt(
+                                on_connector_attempt,
+                                "yahoo",
+                                started,
+                                status_code=200,
+                                parsed=False,
+                            )
+                    else:
+                        _observe_attempt(
+                            on_connector_attempt,
+                            "yahoo",
+                            started,
+                            status_code=http_status,
+                            parsed=False,
+                        )
             except Exception as exc:
+                if http_status == 200:
+                    _observe_attempt(
+                        on_connector_attempt,
+                        "yahoo",
+                        started,
+                        status_code=200,
+                        parsed=False,
+                    )
+                else:
+                    _observe_attempt(
+                        on_connector_attempt,
+                        "yahoo",
+                        started,
+                        error=exc,
+                    )
                 logger.debug("Market data step failed, falling back: %s", exc)
 
         return meta

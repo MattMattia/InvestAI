@@ -103,11 +103,15 @@ def provider_calls(monkeypatch) -> list[tuple[Any, ...]]:
     """Replace the public provider so no test reaches the network."""
     calls: list[tuple[Any, ...]] = []
 
-    async def _fake_batch(tickers=None, force_refresh: bool = False) -> dict[str, Any]:
+    async def _fake_batch(
+        tickers=None, force_refresh: bool = False, **_kwargs: Any
+    ) -> dict[str, Any]:
         calls.append(("quotes", force_refresh))
         return {"quotes": []}
 
-    async def _fake_bars(ticker: str, timeframe: str = "1M") -> list[dict[str, Any]]:
+    async def _fake_bars(
+        ticker: str, timeframe: str = "1M", **_kwargs: Any
+    ) -> list[dict[str, Any]]:
         calls.append(("bars", ticker, timeframe))
         return []
 

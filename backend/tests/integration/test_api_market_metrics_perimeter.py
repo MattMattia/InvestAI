@@ -79,7 +79,7 @@ def network_calls(monkeypatch) -> list[bool]:
     calls: list[bool] = []
     original = PublicMarket10YProvider.fetch_live_or_calibrated_metrics
 
-    async def _fake(ticker: str, attempt_network: bool = False) -> dict:
+    async def _fake(ticker: str, attempt_network: bool = False, **_kwargs) -> dict:
         calls.append(attempt_network)
         meta = await original(ticker, attempt_network=False)
         if attempt_network:
