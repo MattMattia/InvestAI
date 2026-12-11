@@ -347,3 +347,18 @@ class TestAlembicSetup(unittest.TestCase):
                 mock_engine_ok.dispose.assert_awaited_once()
 
         asyncio.run(_inside_loop_caller())
+
+
+@pytest.mark.unit
+def test_migrations_stay_in_a_single_transaction() -> None:
+    """
+    L-04 (I4): the transaction-level advisory lock only covers the whole run while Alembic
+    applies every revision in one transaction. A lot that needs non-transactional DDL must
+    switch to a session lock first.
+    """
+    sources = [_ENV_PY_PATH, *sorted((_BACKEND_DIR / "alembic" / "versions").glob("*.py"))]
+
+    for source in sources:
+        text = source.read_text(encoding="utf-8")
+        assert "transaction_per_migration=True" not in text, source.name
+        assert "autocommit_block(" not in text, source.name

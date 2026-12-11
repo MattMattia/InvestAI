@@ -2,11 +2,18 @@ import asyncio
 import concurrent.futures
 import logging
 import socket
+from urllib.parse import quote
 
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger("investai.config")
+
+# Development-only placeholders; production rejects them (L-04, D15).
+DEV_JWT_SECRET_KEY = "investai-insecure-dev-secret-key-change-in-production-min-32-bytes-length-xyz"  # noqa: S105
+DEV_POSTGRES_PASSWORD = "postgres"  # noqa: S105
+# Per-process ceiling for pool_size + max_overflow (L-04, I5).
+MAX_DB_CONNECTIONS_PER_PROCESS = 15
 
 
 def check_postgres_connection(
@@ -60,9 +67,7 @@ class Settings(BaseSettings):
     PROJECT_NAME: str = "InvestAI Portfolio & Risk Platform"
     API_V1_STR: str = "/api/v1"
     SECRET_KEY: str = "change_this_to_a_secure_random_secret_in_production_32_chars_min"  # noqa: S105  # development-only placeholder default
-    JWT_SECRET_KEY: SecretStr = SecretStr(
-        "investai-insecure-dev-secret-key-change-in-production-min-32-bytes-length-xyz"
-    )
+    JWT_SECRET_KEY: SecretStr = SecretStr(DEV_JWT_SECRET_KEY)
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -94,8 +99,16 @@ class Settings(BaseSettings):
     POSTGRES_SERVER: str = "localhost"
     POSTGRES_PORT: int = 5432
     POSTGRES_USER: str = "postgres"
-    POSTGRES_PASSWORD: str = "postgres"  # noqa: S105  # local development default
+    POSTGRES_PASSWORD: str = DEV_POSTGRES_PASSWORD
     POSTGRES_DB: str = "investai_db"
+
+    # Connection pool per process and bounded wait for the migration locks (L-04, I4/I5)
+    DB_POOL_SIZE: int = Field(default=5, ge=1)
+    DB_MAX_OVERFLOW: int = Field(default=10, ge=0)
+    MIGRATION_LOCK_TIMEOUT_SECONDS: int = Field(default=30, ge=1)
+
+    # Taskiq broker (L-04)
+    REDIS_URL: str = "redis://localhost:6379/0"
 
     # SQLite fallback for local development without Docker
     USE_SQLITE_FALLBACK: bool = True
@@ -144,6 +157,48 @@ class Settings(BaseSettings):
     SECRET_VAULT_KEKS: SecretStr | None = None
     SECRET_VAULT_ACTIVE_KEK_ID: str | None = None
 
+    @model_validator(mode="after")
+    def validate_connection_budget(self) -> "Settings":
+        total = self.DB_POOL_SIZE + self.DB_MAX_OVERFLOW
+        if total > MAX_DB_CONNECTIONS_PER_PROCESS:
+            raise ValueError(
+                f"DB_POOL_SIZE + DB_MAX_OVERFLOW is {total}; "
+                f"the per-process maximum is {MAX_DB_CONNECTIONS_PER_PROCESS}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> "Settings":
+        """Fail closed in production (L-04, D15). Messages name variables, never values."""
+        if self.ENVIRONMENT != "production":
+            return self
+
+        keks = self.SECRET_VAULT_KEKS.get_secret_value() if self.SECRET_VAULT_KEKS else ""
+        checks = {
+            "POSTGRES_PASSWORD": self.POSTGRES_PASSWORD in ("", DEV_POSTGRES_PASSWORD),
+            "JWT_SECRET_KEY": self.JWT_SECRET_KEY.get_secret_value() == DEV_JWT_SECRET_KEY,
+            "METRICS_SCRAPE_TOKEN": not self.METRICS_SCRAPE_TOKEN,
+            "SECRET_VAULT_KEKS": not keks,
+            "SECRET_VAULT_ACTIVE_KEK_ID": not self.SECRET_VAULT_ACTIVE_KEK_ID,
+            "DATABASE_URL": (self.DATABASE_URL or "").startswith("sqlite"),
+        }
+        invalid = [name for name, failed in checks.items() if failed]
+        if invalid:
+            raise ValueError(
+                "Missing or development-only values are not allowed in production: "
+                + ", ".join(invalid)
+            )
+        return self
+
+    def _postgres_uri(self, driver: str) -> str:
+        """Build a PostgreSQL URI with percent-encoded credentials (L-04, R17)."""
+        user = quote(self.POSTGRES_USER, safe="")
+        password = quote(self.POSTGRES_PASSWORD, safe="")
+        return (
+            f"{driver}://{user}:{password}"
+            f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        )
+
     @property
     def is_postgres_available(self) -> bool:
         if self.ENVIRONMENT == "production":
@@ -164,17 +219,13 @@ class Settings(BaseSettings):
         """
         if self.DATABASE_URL:
             return self.DATABASE_URL
-        if self.ENVIRONMENT == "production":
-            return (
-                f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
-                f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
-            )
-        if self.USE_SQLITE_FALLBACK and not self.is_postgres_available:
+        if (
+            self.ENVIRONMENT != "production"
+            and self.USE_SQLITE_FALLBACK
+            and not self.is_postgres_available
+        ):
             return f"sqlite+aiosqlite:///./{self.SQLITE_DB_PATH}"
-        return (
-            f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
-            f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
-        )
+        return self._postgres_uri("postgresql+asyncpg")
 
     @property
     def SYNC_DATABASE_URI(self) -> str:
@@ -183,23 +234,21 @@ class Settings(BaseSettings):
         """
         if self.DATABASE_URL:
             return self.DATABASE_URL.replace("+asyncpg", "").replace("+aiosqlite", "")
-        if self.ENVIRONMENT == "production":
-            return (
-                f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
-                f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
-            )
-        if self.USE_SQLITE_FALLBACK and not self.is_postgres_available:
+        if (
+            self.ENVIRONMENT != "production"
+            and self.USE_SQLITE_FALLBACK
+            and not self.is_postgres_available
+        ):
             return f"sqlite:///./{self.SQLITE_DB_PATH}"
-        return (
-            f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
-            f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
-        )
+        return self._postgres_uri("postgresql")
 
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="ignore",
+        # Validation errors must never echo secrets into logs.
+        hide_input_in_errors=True,
     )
 
 

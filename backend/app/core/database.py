@@ -6,8 +6,10 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
-from sqlalchemy import Connection, MetaData, inspect
+from sqlalchemy import Connection, MetaData, inspect, text
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -27,8 +29,8 @@ if is_sqlite:
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
     engine_kwargs["pool_pre_ping"] = True
-    engine_kwargs["pool_size"] = 10
-    engine_kwargs["max_overflow"] = 20
+    engine_kwargs["pool_size"] = settings.DB_POOL_SIZE
+    engine_kwargs["max_overflow"] = settings.DB_MAX_OVERFLOW
 
 # Configure asynchronous SQLAlchemy 2.0 Engine
 async_engine = create_async_engine(
@@ -70,6 +72,11 @@ LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
     {("rebalance_orders", "currency")}
 )
 
+# PostgreSQL advisory lock keys (L-04, D2). They must differ: stamp/upgrade open their own
+# connection and take the migration lock while migrate_to_head still holds the adoption lock.
+MIGRATION_LOCK_KEY: int = 0x496E766573740001
+SCHEMA_ADOPTION_LOCK_KEY: int = 0x496E766573740002
+
 _db_initialized = False
 _init_lock = asyncio.Lock()
 
@@ -83,6 +90,20 @@ def build_alembic_config() -> Config:
     if not ALEMBIC_INI_PATH.is_file():
         raise RuntimeError(f"Alembic configuration not found at {ALEMBIC_INI_PATH}")
     return Config(str(ALEMBIC_INI_PATH))
+
+
+def acquire_bounded_xact_lock(sync_conn: Connection, key: int, timeout_s: int) -> None:
+    """
+    Take a transaction-level advisory lock, waiting at most ``timeout_s`` seconds (L-04, I4).
+
+    The previous ``lock_timeout`` is restored so the statements that follow do not inherit it.
+    """
+    set_timeout = text("SELECT set_config('lock_timeout', :value, true)")
+    previous = sync_conn.execute(text("SELECT current_setting('lock_timeout')")).scalar_one()
+    # set_config instead of SET LOCAL: SET does not accept bound parameters.
+    sync_conn.execute(set_timeout, {"value": f"{timeout_s}s"})
+    sync_conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+    sync_conn.execute(set_timeout, {"value": previous})
 
 
 def _legacy_schema_drift(sync_conn: Connection) -> list[str] | None:
@@ -112,12 +133,48 @@ def _legacy_schema_drift(sync_conn: Connection) -> list[str] | None:
     return drift
 
 
-def _run_migrations(legacy_in_sync: bool) -> None:
-    """Run Alembic synchronously (called from a worker thread, outside the event loop)."""
+async def _adopt_legacy_schema(conn: AsyncConnection, cfg: Config) -> None:
+    """Stamp an unversioned database that matches the models; fail fast if it drifted."""
+    drift = await conn.run_sync(_legacy_schema_drift)
+    if drift:
+        raise SchemaDriftError(
+            "Database was created outside Alembic and differs from the ORM schema: "
+            + ", ".join(drift)
+            + ". Back it up and recreate it (local SQLite: delete the file and re-run the seed)."
+        )
+    if drift is not None:
+        await asyncio.to_thread(command.stamp, cfg, BASELINE_REVISION)
+
+
+async def migrate_to_head(engine: AsyncEngine) -> None:
+    """
+    Adopt a legacy schema if needed and upgrade the database behind ``engine`` to head.
+
+    Shared by ``init_db()`` and the ``python -m app.core.migrate`` entry point. On PostgreSQL,
+    drift detection and stamp are serialized across processes by the adoption lock; the upgrade
+    itself is serialized by the migration lock taken in ``alembic/env.py``.
+    """
+    import app.models  # noqa: F401 - registers every ORM table on Base.metadata
+
     cfg = build_alembic_config()
-    if legacy_in_sync:
-        command.stamp(cfg, BASELINE_REVISION)
-    command.upgrade(cfg, "head")
+    url = engine.url.render_as_string(hide_password=False)
+    # Without this, env.py falls back to settings and could migrate a different database.
+    cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+
+    if engine.dialect.name == "postgresql":
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                acquire_bounded_xact_lock,
+                SCHEMA_ADOPTION_LOCK_KEY,
+                settings.MIGRATION_LOCK_TIMEOUT_SECONDS,
+            )
+            await _adopt_legacy_schema(conn, cfg)
+    else:
+        async with engine.connect() as conn:
+            await _adopt_legacy_schema(conn, cfg)
+
+    # Alembic runs synchronously, in a worker thread outside the event loop.
+    await asyncio.to_thread(command.upgrade, cfg, "head")
 
 
 async def init_db() -> None:
@@ -129,19 +186,7 @@ async def init_db() -> None:
     fails fast with the list of differences instead of patching tables in place.
     """
     global _db_initialized
-    import app.models  # noqa: F401 - registers every ORM table on Base.metadata
-
-    async with async_engine.connect() as conn:
-        drift = await conn.run_sync(_legacy_schema_drift)
-
-    if drift:
-        raise SchemaDriftError(
-            "Database was created outside Alembic and differs from the ORM schema: "
-            + ", ".join(drift)
-            + ". Back it up and recreate it (local SQLite: delete the file and re-run the seed)."
-        )
-
-    await asyncio.to_thread(_run_migrations, drift is not None)
+    await migrate_to_head(async_engine)
     _db_initialized = True
 
 

@@ -7,11 +7,21 @@ compound unique constraints, transactional rollback atomicity, and schema roundt
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import logging
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import uuid
+import warnings
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -25,8 +35,20 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from app.core import database
+from app.core.config import settings
+from app.core.database import BASELINE_REVISION, Base
+from app.models import (
+    AssetModel,
+    HoldingModel,
+    PortfolioModel,
+    RiskAuditSnapshotModel,
+    UserModel,
+)
 from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, SAWarning
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 _DOMAIN_TABLES = {
@@ -688,3 +710,425 @@ def test_postgres_002_preflight_backfill_and_reversibility() -> None:
         assert state_reup["orders"][ord_usd_asset_id][0] == "USD"
     finally:
         asyncio.run(_drop_temp_db())
+
+
+# ----------------------------------------------------------------------------------------------
+# L-04: migration locks, bounded wait and the migrator entry point (I4, D2)
+# ----------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _DisposableDatabase:
+    """A throwaway PostgreSQL database with the DSN forms the tests need."""
+
+    dsn: str
+    async_url: str
+    cfg: Config
+
+
+@contextmanager
+def _disposable_postgres(prefix: str) -> Iterator[_DisposableDatabase]:
+    raw_url = os.environ.get("TEST_DATABASE_URL", "").strip()
+    if not raw_url:
+        pytest.skip("TEST_DATABASE_URL is not configured")
+
+    parsed = make_url(raw_url)
+    name = f"{prefix}_{uuid.uuid4().hex[:8]}_test"
+
+    def _dsn(database: str) -> str:
+        url = parsed.set(drivername="postgresql", database=database)
+        return url.render_as_string(hide_password=False)
+
+    async def _admin(statement: str) -> None:
+        conn = await asyncpg.connect(_dsn("postgres"))
+        try:
+            await conn.execute(statement)
+        finally:
+            await conn.close()
+
+    async_url = parsed.set(database=name).render_as_string(hide_password=False)
+    cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", async_url.replace("%", "%%"))
+
+    asyncio.run(_admin(f'CREATE DATABASE "{name}"'))
+    try:
+        yield _DisposableDatabase(dsn=_dsn(name), async_url=async_url, cfg=cfg)
+    finally:
+        asyncio.run(_admin(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+
+
+async def _fetchval(dsn: str, query: str) -> Any:
+    conn = await asyncpg.connect(dsn)
+    try:
+        return await conn.fetchval(query)
+    finally:
+        await conn.close()
+
+
+def _alembic_version(dsn: str) -> str | None:
+    async def _read() -> str | None:
+        if await _fetchval(dsn, "SELECT to_regclass('public.alembic_version')") is None:
+            return None
+        return await _fetchval(dsn, "SELECT version_num FROM alembic_version")
+
+    return asyncio.run(_read())
+
+
+def _make_legacy_database(db: _DisposableDatabase) -> None:
+    """Unversioned database that matches the 001 schema (what ``create_all`` used to leave)."""
+    command.upgrade(db.cfg, BASELINE_REVISION)
+    asyncio.run(_fetchval(db.dsn, "DROP TABLE alembic_version"))
+
+
+def _head_revision(cfg: Config) -> str:
+    return ScriptDirectory.from_config(cfg).get_current_head()
+
+
+@contextmanager
+def _held_advisory_lock(dsn: str, key: int) -> Iterator[Callable[[], None]]:
+    """Hold a transaction-level advisory lock from a separate session until released."""
+    loop = asyncio.new_event_loop()
+    conn = loop.run_until_complete(asyncpg.connect(dsn))
+    transaction = conn.transaction()
+    loop.run_until_complete(transaction.start())
+    loop.run_until_complete(conn.execute("SELECT pg_advisory_xact_lock($1)", key))
+    released = False
+
+    def _release() -> None:
+        nonlocal released
+        if not released:
+            loop.run_until_complete(transaction.commit())
+            released = True
+
+    try:
+        yield _release
+    finally:
+        _release()
+        loop.run_until_complete(conn.close())
+        loop.close()
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_upgrade_waits_for_the_migration_lock() -> None:
+    with _disposable_postgres("investai_l04_lock") as db:
+        with _held_advisory_lock(db.dsn, database.MIGRATION_LOCK_KEY) as release:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                upgrade = executor.submit(command.upgrade, db.cfg, "head")
+                time.sleep(1)
+                assert not upgrade.done()
+                assert _alembic_version(db.dsn) is None
+
+                release()
+                upgrade.result(timeout=30)
+
+        assert _alembic_version(db.dsn) == _head_revision(db.cfg)
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_migrate_to_head_waits_for_the_adoption_lock() -> None:
+    with _disposable_postgres("investai_l04_lock") as db:
+
+        async def _scenario() -> None:
+            engine = create_async_engine(db.async_url, poolclass=NullPool)
+            holder = await asyncpg.connect(db.dsn)
+            try:
+                transaction = holder.transaction()
+                await transaction.start()
+                await holder.execute(
+                    "SELECT pg_advisory_xact_lock($1)", database.SCHEMA_ADOPTION_LOCK_KEY
+                )
+                task = asyncio.create_task(database.migrate_to_head(engine))
+                await asyncio.sleep(1)
+                assert not task.done()
+
+                await transaction.commit()
+                await asyncio.wait_for(task, timeout=30)
+            finally:
+                await holder.close()
+                await engine.dispose()
+
+        asyncio.run(_scenario())
+
+        assert _alembic_version(db.dsn) == _head_revision(db.cfg)
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_migrate_to_head_adopts_a_legacy_database_without_self_deadlock() -> None:
+    with _disposable_postgres("investai_l04_lock") as db:
+        _make_legacy_database(db)
+
+        async def _scenario() -> None:
+            engine = create_async_engine(db.async_url, poolclass=NullPool)
+            try:
+                await asyncio.wait_for(database.migrate_to_head(engine), timeout=10)
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_scenario())
+
+        assert _alembic_version(db.dsn) == _head_revision(db.cfg)
+
+
+def _run_migrator(async_url: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [sys.executable, "-m", "app.core.migrate"],
+        cwd=_BACKEND_DIR,
+        env={**os.environ, "DATABASE_URL": async_url},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_migrator_adopts_a_legacy_database() -> None:
+    with _disposable_postgres("investai_l04_lock") as db:
+        _make_legacy_database(db)
+
+        result = _run_migrator(db.async_url)
+
+        assert result.returncode == 0, result.stderr
+        assert _alembic_version(db.dsn) == _head_revision(db.cfg)
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_migrator_fails_on_a_drifted_database() -> None:
+    with _disposable_postgres("investai_l04_lock") as db:
+        asyncio.run(_fetchval(db.dsn, "CREATE TABLE portfolios (id INTEGER PRIMARY KEY)"))
+
+        result = _run_migrator(db.async_url)
+
+        assert result.returncode != 0
+        assert "differs from the ORM schema" in result.stderr
+        assert _alembic_version(db.dsn) is None
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_migration_lock_wait_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "MIGRATION_LOCK_TIMEOUT_SECONDS", 1)
+
+    with _disposable_postgres("investai_l04_lock") as db:
+        with _held_advisory_lock(db.dsn, database.MIGRATION_LOCK_KEY):
+            started = time.monotonic()
+            with pytest.raises(DBAPIError, match="lock timeout"):
+                command.upgrade(db.cfg, "head")
+            assert time.monotonic() - started < 5
+
+        assert _alembic_version(db.dsn) is None
+
+
+# ----------------------------------------------------------------------------------------------
+# L-04 (T-1.2.3): migrations, JSONB and Numeric(20, 8) on a real PostgreSQL 16 (I7)
+# ----------------------------------------------------------------------------------------------
+
+_NUMERIC_20_8_COLUMNS = (
+    ("portfolios", "cash_balance_ars"),
+    ("portfolios", "cash_balance_usd"),
+    ("holdings", "quantity"),
+    ("holdings", "average_buy_price"),
+    ("holdings", "current_price"),
+    ("rebalance_orders", "current_weight"),
+    ("rebalance_orders", "target_weight"),
+    ("rebalance_orders", "delta_amount"),
+    ("rebalance_orders", "price_used"),
+    ("assets", "cedear_ratio"),
+)
+_MARKET_BAR_PRICE_COLUMNS = ("open_price", "high_price", "low_price", "close_price", "vwap")
+_EXACT_VALUE = Decimal("123456789012.12345678")
+
+
+def _public_tables(dsn: str) -> set[str]:
+    async def _read() -> set[str]:
+        conn = await asyncpg.connect(dsn)
+        try:
+            rows = await conn.fetch("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        finally:
+            await conn.close()
+        return {row["tablename"] for row in rows}
+
+    return asyncio.run(_read())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_full_migration_cycle_has_no_drift_and_no_warnings(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # env.py reconfigures logging from alembic.ini, which would detach the capture handler.
+    monkeypatch.setattr("logging.config.fileConfig", lambda *args, **kwargs: None)
+
+    with (
+        _disposable_postgres("investai_l04_mig") as db,
+        warnings.catch_warnings(record=True) as seen,
+    ):
+        warnings.simplefilter("always", SAWarning)
+
+        command.upgrade(db.cfg, "head")
+        command.check(db.cfg)  # raises on any difference between models and schema
+
+        command.downgrade(db.cfg, "base")
+        assert not _public_tables(db.dsn) & _DOMAIN_TABLES
+        orphan_enums = asyncio.run(
+            _fetchval(db.dsn, "SELECT count(*) FROM pg_type WHERE typname = 'userrole'")
+        )
+        assert orphan_enums == 0
+
+        command.upgrade(db.cfg, "head")
+        command.upgrade(db.cfg, "head")
+        command.check(db.cfg)
+        assert _alembic_version(db.dsn) == _head_revision(db.cfg)
+
+    assert [str(w.message) for w in seen if issubclass(w.category, SAWarning)] == []
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_offline_sql_for_002_compiles_the_guarded_conversion() -> None:
+    with _disposable_postgres("investai_l04_mig") as db:
+        buffer = io.StringIO()
+        db.cfg.output_buffer = buffer
+
+        command.upgrade(db.cfg, "001_initial_schema:002_monetary_numeric_20_8", sql=True)
+
+        script = buffer.getvalue()
+        for fragment in (
+            "DO $$",
+            "LOCK TABLE",
+            "SET LOCAL lock_timeout = '5s'",
+            "::numeric(20, 8)",
+            "RESET lock_timeout",
+        ):
+            assert fragment in script, fragment
+        # Offline mode never touches the database.
+        assert _alembic_version(db.dsn) is None
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_column_types_match_the_dialect_inventory() -> None:
+    with _disposable_postgres("investai_l04_mig") as db:
+        command.upgrade(db.cfg, "head")
+
+        async def _read() -> dict[tuple[str, str], asyncpg.Record]:
+            conn = await asyncpg.connect(db.dsn)
+            try:
+                rows = await conn.fetch(
+                    """
+                    SELECT table_name, column_name, data_type, numeric_precision,
+                           numeric_scale, character_maximum_length, is_nullable, column_default
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                    """
+                )
+            finally:
+                await conn.close()
+            return {(r["table_name"], r["column_name"]): r for r in rows}
+
+        columns = asyncio.run(_read())
+
+    def _type(table: str, column: str) -> tuple[str, int | None, int | None]:
+        row = columns[(table, column)]
+        return row["data_type"], row["numeric_precision"], row["numeric_scale"]
+
+    assert columns[("risk_audit_snapshots", "report_payload")]["data_type"] == "jsonb"
+    assert columns[("assets", "metrics_payload")]["data_type"] == "json"
+    for table, column in _NUMERIC_20_8_COLUMNS:
+        assert _type(table, column) == ("numeric", 20, 8), f"{table}.{column}"
+    assert columns[("assets", "cedear_ratio")]["is_nullable"] == "YES"
+    for column in ("cash_balance_ars", "cash_balance_usd"):
+        assert "0" in columns[("portfolios", column)]["column_default"]
+    for column in _MARKET_BAR_PRICE_COLUMNS:
+        assert _type("market_bars", column) == ("numeric", 18, 4), column
+    assert _type("market_bars", "volume") == ("numeric", 24, 4)
+    assert columns[("market_bars", "id")]["data_type"] == "uuid"
+    role = columns[("users", "role")]
+    assert (role["data_type"], role["character_maximum_length"]) == ("character varying", 20)
+
+    timestamp_columns = [
+        (table.name, column.name)
+        for table in Base.metadata.tables.values()
+        for column in table.columns
+        if getattr(column.type, "timezone", False)
+    ]
+    assert timestamp_columns
+    for key in timestamp_columns:
+        assert columns[key]["data_type"] == "timestamp with time zone", key
+
+
+@pytest.mark.integration
+@pytest.mark.postgres_only
+def test_postgres_native_jsonb_operators_and_exact_decimals() -> None:
+    with _disposable_postgres("investai_l04_mig") as db:
+        command.upgrade(db.cfg, "head")
+
+        async def _scenario() -> None:
+            engine = create_async_engine(db.async_url, poolclass=NullPool)
+            try:
+                async with AsyncSession(engine, expire_on_commit=False) as session:
+                    user = UserModel(email="l04@investai.com", hashed_password="h", full_name="L04")
+                    session.add(user)
+                    await session.flush()
+                    portfolio = PortfolioModel(
+                        user_id=str(user.id),
+                        name="L04",
+                        cash_balance_ars=_EXACT_VALUE,
+                        cash_balance_usd=Decimal("0.00000001"),
+                    )
+                    asset = AssetModel(
+                        ticker="GGAL",
+                        name="Galicia",
+                        asset_type="EQUITY",
+                        currency="ARS",
+                        sector="FINANCIALS",
+                        market="BYMA",
+                    )
+                    session.add_all([portfolio, asset])
+                    await session.flush()
+                    session.add_all(
+                        [
+                            HoldingModel(
+                                portfolio_id=portfolio.id,
+                                asset_ticker="GGAL",
+                                quantity=_EXACT_VALUE,
+                                average_buy_price=_EXACT_VALUE,
+                                current_price=_EXACT_VALUE,
+                            ),
+                            RiskAuditSnapshotModel(
+                                portfolio_id=portfolio.id,
+                                compliance_status="APPROVED",
+                                report_payload={"summary": {"status": "APPROVED"}},
+                            ),
+                        ]
+                    )
+                    await session.commit()
+
+                async with engine.connect() as conn:
+                    matches = await conn.scalar(
+                        sa.text(
+                            "SELECT count(*) FROM risk_audit_snapshots WHERE report_payload "
+                            """@> '{"summary": {"status": "APPROVED"}}'::jsonb """
+                            "AND jsonb_typeof(report_payload) = 'object' "
+                            "AND jsonb_exists(report_payload, 'summary')"
+                        )
+                    )
+                    assert matches == 1
+
+                async with AsyncSession(engine) as session:
+                    stored = await session.get(PortfolioModel, portfolio.id)
+                    holding = (await session.scalars(sa.select(HoldingModel))).one()
+                    assert stored.cash_balance_ars == _EXACT_VALUE
+                    assert stored.cash_balance_usd == Decimal("0.00000001")
+                    assert holding.quantity == _EXACT_VALUE
+                    assert holding.current_price == _EXACT_VALUE
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_scenario())

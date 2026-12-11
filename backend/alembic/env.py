@@ -16,7 +16,7 @@ import app.models  # noqa: F401 - ensures all domain models register on Base.met
 from alembic import context
 from alembic.config import Config
 from app.core.config import settings
-from app.core.database import Base
+from app.core.database import MIGRATION_LOCK_KEY, Base, acquire_bounded_xact_lock
 from sqlalchemy import Connection, pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -94,6 +94,11 @@ def do_run_migrations(connection: Connection) -> None:
     )
 
     with context.begin_transaction():
+        if connection.dialect.name == "postgresql":
+            # Serializes every online run (CLI, migrator, init_db); released on commit (L-04, I4).
+            acquire_bounded_xact_lock(
+                connection, MIGRATION_LOCK_KEY, settings.MIGRATION_LOCK_TIMEOUT_SECONDS
+            )
         context.run_migrations()
 
 
