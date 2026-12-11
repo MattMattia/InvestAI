@@ -1,0 +1,13 @@
+# Secrets and local databases never enter the build context (L-04, I3/R8).
+**/.env
+**/.env.*
+**/*.env
+**/*.db
+**/*.sqlite*
+.git
+.venv
+tests
+**/.hypothesis
+**/.pytest_cache
+**/.ruff_cache
+**/__pycache__

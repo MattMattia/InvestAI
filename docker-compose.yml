@@ -1,92 +1,384 @@
-version: "3.8"
+# InvestAI stack (L-04). Spec: profiles, networks and limits are described in the L-04 design.
+#
+#   dev:   docker compose --profile dev --profile observability up -d --wait
+#          (or set COMPOSE_PROFILES=dev,observability in .env and run `docker compose up -d`)
+#   prod:  docker compose -p investai-prod --profile prod --profile observability up -d --wait
+#
+# Never run dev and prod in the same project, and never `docker compose down -v` on dev: it
+# deletes the investai_postgres_data volume.
+
+x-security: &security
+  security_opt:
+    - no-new-privileges:true
+
+# Credentials. Merged per service: YAML merge keys are not recursive.
+x-db-env: &db-env
+  POSTGRES_USER: ${POSTGRES_USER:-postgres}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+  POSTGRES_DB: ${POSTGRES_DB:-investai_db}
+
+x-app-env: &app-env
+  POSTGRES_SERVER: db
+  POSTGRES_PORT: "5432"
+  USE_SQLITE_FALLBACK: "false"
+
+# Pass-through without a value: an unset variable does not reach the container, so Settings
+# keeps its development default (production rejects those defaults).
+x-app-secrets: &app-secrets
+  JWT_SECRET_KEY:
+  SECRET_VAULT_KEKS:
+  SECRET_VAULT_ACTIVE_KEK_ID:
+  METRICS_SCRAPE_TOKEN:
+
+x-db: &db
+  <<: *security
+  image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+  restart: unless-stopped
+  shm_size: 128mb
+  environment: *db-env
+  healthcheck:
+    # -h 127.0.0.1: the temporary server of the first initialization only listens on the socket.
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+    interval: 5s
+    timeout: 5s
+    retries: 10
+    start_period: 10s
+  deploy:
+    resources:
+      limits: { cpus: "1.00", memory: 512M }
+      reservations: { memory: 256M }
+
+x-migrator: &migrator
+  <<: *security
+  build: { context: ./backend, target: runtime }
+  command: ["python", "-m", "app.core.migrate"]
+  restart: "no"
+  networks: [data_net]
+  deploy:
+    resources:
+      limits: { cpus: "0.50", memory: 256M }
+      reservations: { memory: 64M }
+
+x-backend: &backend
+  <<: *security
+  restart: unless-stopped
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/liveness', timeout=2)"
+    interval: 10s
+    timeout: 4s
+    retries: 3
+    # 2 x MIGRATION_LOCK_TIMEOUT_SECONDS plus about 20 s of normal startup.
+    start_period: 80s
 
 services:
-  # ==========================================
-  # Database Service: PostgreSQL 16
-  # investai_db holds development data (rebuilt by backend/scripts/seed_smoke_test.py);
-  # investai_test is created by docker/postgres-init/ for the pytest harness (ADR-0007).
-  # Init scripts run only on a fresh volume. PostgreSQL 16 cannot start on a 15 volume: recreate
-  # it once with `docker compose down -v` (deletes local data), `docker compose up -d db`, then
-  # re-run the seed from backend/.
-  # ==========================================
   db:
-    image: postgres:16-alpine
-    container_name: investai_db
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-investai_db}
+    <<: *db
+    profiles: [prod]
+    volumes:
+      - postgres_prod_data:/var/lib/postgresql/data
+    networks: [data_net]
+
+  db-dev:
+    <<: *db
+    profiles: [dev]
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      # Creates investai_test (pytest harness, ADR-0007) on a fresh volume only.
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-investai_db}"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
     networks:
-      - investai_network
+      data_net:
+        aliases: [db]
+      db_host_net:
 
-  # ==========================================
-  # Backend Service: FastAPI
-  # ==========================================
-  backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: investai_backend
+  redis:
+    <<: *security
+    profiles: [dev, prod]
+    image: redis:7.4.12-alpine
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - volatile-lru
     volumes:
-      - ./backend:/app
+      - redis_data:/data
+    networks: [data_net]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q '^PONG$$'"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 256M }
+        reservations: { memory: 64M }
+
+  migrator:
+    <<: *migrator
+    profiles: [prod]
     environment:
-      - ENVIRONMENT=${ENVIRONMENT:-development}
-      - PROJECT_NAME=${PROJECT_NAME:-InvestAI Portfolio & Risk Platform}
-      - API_V1_STR=${API_V1_STR:-/api/v1}
-      - SECRET_KEY=${SECRET_KEY:-change_this_to_a_secure_random_secret_in_production_32_chars_min}
-      - POSTGRES_SERVER=db
-      - POSTGRES_PORT=5432
-      - POSTGRES_USER=${POSTGRES_USER:-postgres}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
-      - POSTGRES_DB=${POSTGRES_DB:-investai_db}
-      - BACKEND_CORS_ORIGINS=${BACKEND_CORS_ORIGINS:-["http://localhost:5173","http://localhost:3000","http://127.0.0.1:5173"]}
+      <<: [*db-env, *app-env]
     depends_on:
       db:
         condition: service_healthy
-    networks:
-      - investai_network
 
-  # ==========================================
-  # Frontend Service: React (Vite)
-  # ==========================================
+  migrator-dev:
+    <<: *migrator
+    profiles: [dev]
+    environment:
+      <<: [*db-env, *app-env]
+      DATABASE_URL: ""
+    # Same code and Alembic revisions as backend-dev.
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db-dev:
+        condition: service_healthy
+
+  backend:
+    <<: *backend
+    profiles: [prod]
+    build: { context: ./backend, target: runtime }
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "${WEB_CONCURRENCY:-1}"
+      - --no-access-log
+    environment:
+      <<: [*db-env, *app-env, *app-secrets]
+      ENVIRONMENT: production
+      PROMETHEUS_MULTIPROC_DIR: /tmp/investai_multiproc
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    networks: [edge_net, data_net, observability_net]
+    depends_on:
+      db:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits: { cpus: "1.50", memory: 1024M }
+        reservations: { memory: 384M }
+
+  backend-dev:
+    <<: *backend
+    profiles: [dev]
+    build: { context: ./backend, target: dev }
+    environment:
+      <<: [*db-env, *app-env, *app-secrets]
+      DATABASE_URL: ""
+      # Windows bind mounts do not forward file events.
+      WATCHFILES_FORCE_POLLING: "true"
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - ./backend:/app
+    networks:
+      edge_net:
+        aliases: [backend]
+      observability_net:
+        aliases: [backend]
+      data_net:
+    depends_on:
+      db-dev:
+        condition: service_healthy
+      migrator-dev:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits: { cpus: "1.00", memory: 768M }
+        reservations: { memory: 256M }
+
+  # No database credentials or vault keys until a task needs them (L-05).
+  taskiq-worker:
+    <<: *security
+    profiles: [dev, prod]
+    build: { context: ./backend, target: runtime }
+    command:
+      - taskiq
+      - worker
+      - app.infrastructure.tasks.broker:broker
+      - --workers
+      - "${TASKIQ_WORKERS:-1}"
+    restart: unless-stopped
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      USE_SQLITE_FALLBACK: "false"
+      DATABASE_URL: ""
+    networks: [data_net]
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.infrastructure.tasks.healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 384M }
+        reservations: { memory: 128M }
+
   frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    container_name: investai_frontend
+    <<: *security
+    profiles: [prod]
+    build: { context: ./frontend, target: runtime }
     restart: unless-stopped
     ports:
-      - "5173:5173"
+      - "127.0.0.1:${FRONTEND_PROD_PORT:-8080}:8080"
+    networks: [edge_net]
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/nginx-health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 70s
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 128M }
+        reservations: { memory: 32M }
+
+  frontend-dev:
+    <<: *security
+    profiles: [dev]
+    build: { context: ./frontend, target: dev }
+    restart: unless-stopped
+    environment:
+      # The SPA calls relative URLs; the Vite proxy forwards them over the Compose network.
+      API_PROXY_TARGET: http://backend:8000
+      CHOKIDAR_USEPOLLING: "true"
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:5173"
     volumes:
       - ./frontend:/app
       - /app/node_modules
-    environment:
-      # The SPA calls relative URLs; the Vite proxy forwards them over the Compose network.
-      - API_PROXY_TARGET=http://backend:8000
+    networks: [edge_net]
     depends_on:
-      - backend
-    networks:
-      - investai_network
+      backend-dev:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:5173/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 4s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits: { cpus: "1.00", memory: 512M }
+        reservations: { memory: 128M }
 
+  prometheus:
+    <<: *security
+    profiles: [observability]
+    image: prom/prometheus:v2.54.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    configs:
+      - source: metrics_scrape_token
+        target: /run/secrets/metrics_scrape_token
+    networks: [observability_net]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 512M }
+        reservations: { memory: 128M }
+
+  grafana:
+    <<: *security
+    profiles: [observability]
+    image: grafana/grafana-oss:11.2.2
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      # Applied only when the Grafana volume is first created. Set a real value for prod.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks: [edge_net, observability_net]
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits: { cpus: "0.50", memory: 384M }
+        reservations: { memory: 128M }
+
+# An inline config rather than an environment-sourced secret: Compose mounts no file at all
+# when the variable is empty or unset, which breaks scraping in development. The trailing
+# newline keeps the file present; Prometheus trims it.
+configs:
+  metrics_scrape_token:
+    content: |
+      ${METRICS_SCRAPE_TOKEN:-}
+
+# Only the development database has a fixed name; every other volume is project-scoped, so
+# prod never shares data with dev.
 volumes:
   postgres_data:
     name: investai_postgres_data
+  postgres_prod_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
 
 networks:
-  investai_network:
-    name: investai_network
-    driver: bridge
+  # Web entry layer; also the backend's outbound path to market data providers.
+  edge_net:
+  data_net:
+    internal: true
+  observability_net:
+    internal: true
+  # Development only: Docker cannot publish ports from internal networks.
+  db_host_net:

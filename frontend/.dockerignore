@@ -1,0 +1,10 @@
+# Secrets, dependencies and build/test artifacts stay out of the build context (L-04, I3/R8).
+**/.env
+**/.env.*
+**/*.env
+node_modules
+dist
+e2e
+playwright-report
+test-results
+blob-report

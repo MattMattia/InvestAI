@@ -1,0 +1,12 @@
+# Static scrape configuration (L-04, D13). The bearer token is a Compose secret because this
+# file cannot interpolate environment variables.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "investai-backend"
+    static_configs:
+      - targets: ["backend:8000"]
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/metrics_scrape_token
