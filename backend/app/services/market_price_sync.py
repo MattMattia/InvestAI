@@ -12,9 +12,10 @@ from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.database import MARKET_PRICE_SYNC_LOCK_KEY
 from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
@@ -23,6 +24,22 @@ logger = logging.getLogger("investai.market_price_sync")
 
 _EXACT_SCALE = Decimal("0.00000001")
 _MAX_EXACT_ABS = Decimal("1000000000000")
+
+
+async def acquire_writer_slot(session: AsyncSession) -> bool:
+    """
+    Claim the single mark-to-market writer slot for the current transaction (L-04.1).
+
+    Every uvicorn worker keeps its own in-memory quotes and runs the sync, but only one may
+    write per cycle: on PostgreSQL the slot is a non-blocking transaction advisory lock,
+    released at commit or rollback. SQLite only backs single-process development.
+    """
+    if session.get_bind().dialect.name != "postgresql":
+        return True
+    result = await session.execute(
+        text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": MARKET_PRICE_SYNC_LOCK_KEY}
+    )
+    return bool(result.scalar_one())
 
 
 class MarketPriceSync:
@@ -72,6 +89,9 @@ class MarketPriceSync:
 
         written: set[str] = set()
         async with self._session_factory() as session:
+            if not await acquire_writer_slot(session):
+                logger.debug("market_price_sync_skipped_other_writer")
+                return 0
             for ticker, (price, entry) in valid.items():
                 result = await session.execute(
                     update(HoldingModel)

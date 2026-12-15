@@ -76,6 +76,8 @@ LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
 # connection and take the migration lock while migrate_to_head still holds the adoption lock.
 MIGRATION_LOCK_KEY: int = 0x496E766573740001
 SCHEMA_ADOPTION_LOCK_KEY: int = 0x496E766573740002
+# Serializes mark-to-market writes when several uvicorn workers run the market sync (L-04.1).
+MARKET_PRICE_SYNC_LOCK_KEY: int = 0x496E766573740003
 
 _db_initialized = False
 _init_lock = asyncio.Lock()

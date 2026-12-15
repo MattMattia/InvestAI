@@ -11,6 +11,7 @@ from typing import Any
 import app.models  # noqa: F401 - register ORM metadata
 import httpx
 import pytest
+from app.core.database import MARKET_PRICE_SYNC_LOCK_KEY
 from app.core.security import get_password_hash
 from app.domain.services.market_data_provider import PublicMarket10YProvider as Provider
 from app.models.asset import AssetModel
@@ -18,8 +19,9 @@ from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
 from app.models.user import UserModel
 from app.schemas.user import UserRole
+from app.services import market_price_sync
 from app.services.market_price_sync import MarketPriceSync
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.integration
@@ -291,3 +293,40 @@ async def test_sync_restores_real_price_after_an_external_overwrite(
 
     assert await sync.persist({ticker: _real_price(110.0, previous_close=100.0)}) == 1
     assert await _holding_prices(session_factory, holding_ids) == [110.0]
+
+
+async def test_sync_skips_cycle_while_another_worker_holds_the_writer_slot(
+    session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+):
+    """With several uvicorn workers, only the one holding the writer slot persists (L-04.1)."""
+    ticker = _unique_ticker()
+    holding_ids = await _seed_holdings(session_factory, ticker, owners=1)
+    sync = MarketPriceSync(session_factory)
+
+    async def _slot_taken(_session: AsyncSession) -> bool:
+        return False
+
+    monkeypatch.setattr(market_price_sync, "acquire_writer_slot", _slot_taken)
+
+    written = await sync.persist({ticker: _real_price(110.0, previous_close=100.0)})
+
+    assert written == 0
+    assert await _holding_prices(session_factory, holding_ids) == [INITIAL_PRICE]
+    assert (await _asset_payload(session_factory, ticker))["current_price"] == INITIAL_PRICE
+
+
+@pytest.mark.postgres_only
+async def test_writer_slot_is_a_transaction_advisory_lock_on_postgres(
+    session_factory: async_sessionmaker[AsyncSession],
+):
+    """The slot is pg_try_advisory_xact_lock on its own key, held until the transaction ends."""
+    async with session_factory() as session:
+        assert await market_price_sync.acquire_writer_slot(session) is True
+        held = await session.execute(
+            text(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
+                "AND ((classid::bigint << 32) | objid::bigint) = :key"
+            ),
+            {"key": MARKET_PRICE_SYNC_LOCK_KEY},
+        )
+        assert held.scalar_one() == 1
