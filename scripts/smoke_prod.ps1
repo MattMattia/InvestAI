@@ -72,6 +72,11 @@ function Invoke-PromQuery([string]$Query) {
     return ($raw | ConvertFrom-Json)
 }
 
+if ([string]::IsNullOrWhiteSpace($env:GRAFANA_ADMIN_PASSWORD) -or $env:GRAFANA_ADMIN_PASSWORD -eq "admin") {
+    Write-Host "FAIL: GRAFANA_ADMIN_PASSWORD must be set (and not 'admin') for prod." -ForegroundColor Red
+    exit 1
+}
+
 # Ephemeral values. The database password carries URI reserved characters on purpose (R17).
 $Ephemeral = @{
     POSTGRES_PASSWORD          = "p@ss:w/rd#%" + (New-RandomHex 12)
@@ -79,7 +84,6 @@ $Ephemeral = @{
     SECRET_VAULT_KEKS          = "smoke:" + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes((New-RandomHex 16)))
     SECRET_VAULT_ACTIVE_KEK_ID = "smoke"
     METRICS_SCRAPE_TOKEN       = New-RandomHex 24
-    GRAFANA_ADMIN_PASSWORD     = New-RandomHex 16
     WEB_CONCURRENCY            = "2"
 }
 $Previous = @{}
@@ -167,7 +171,7 @@ try {
 
         $grafanaPublished = Invoke-Compose port grafana 3000
         $grafanaUrl = "http://127.0.0.1:" + ($grafanaPublished -split ":")[-1]
-        $basicRaw = [Text.Encoding]::ASCII.GetBytes("admin:" + $Ephemeral["GRAFANA_ADMIN_PASSWORD"])
+        $basicRaw = [Text.Encoding]::ASCII.GetBytes("admin:" + $env:GRAFANA_ADMIN_PASSWORD)
         $grafanaHeaders = @{ Authorization = "Basic " + [Convert]::ToBase64String($basicRaw) }
 
         $dashResp = Invoke-WebRequest -Uri "$grafanaUrl/api/dashboards/uid/investai-red-v1" -Headers $grafanaHeaders -UseBasicParsing -TimeoutSec 10

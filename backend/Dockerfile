@@ -27,6 +27,11 @@ ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 # Development: the code arrives through a bind mount.
 FROM base AS dev
+USER root
+RUN --mount=type=bind,source=requirements.txt,target=/tmp/requirements.txt \
+    --mount=type=bind,source=requirements-dev.txt,target=/tmp/requirements-dev.txt \
+    pip install --no-cache-dir -r /tmp/requirements-dev.txt
+USER 10001
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
 
