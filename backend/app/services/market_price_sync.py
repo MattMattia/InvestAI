@@ -73,53 +73,67 @@ class MarketPriceSync:
             return None
         return quantized
 
+    @classmethod
+    async def persist_in_session(
+        cls,
+        session: AsyncSession,
+        real_prices: Mapping[str, Mapping[str, Any]],
+    ) -> int:
+        """
+        Persist real prices within the caller's session and return how many tickers changed.
+        Claims ``acquire_writer_slot`` inside the same transaction so concurrent writers skip
+        cleanly and repeating the same snapshot writes 0 rows.
+        """
+        valid = {
+            ticker: (price, entry)
+            for ticker, entry in real_prices.items()
+            if (price := cls._valid_price(ticker, entry)) is not None
+        }
+        if not valid:
+            return 0
+
+        if not await acquire_writer_slot(session):
+            logger.debug("market_price_sync_skipped_other_writer")
+            return 0
+
+        written: set[str] = set()
+        for ticker, (price, entry) in valid.items():
+            result = await session.execute(
+                update(HoldingModel)
+                .where(HoldingModel.asset_ticker == ticker)
+                .where(HoldingModel.current_price != price)
+                .values(current_price=price)
+            )
+            if result.rowcount:
+                written.add(ticker)
+
+            payload_price = float(price)
+            asset = (
+                await session.execute(select(AssetModel).where(AssetModel.ticker == ticker))
+            ).scalar_one_or_none()
+            if (
+                asset is not None
+                and (asset.metrics_payload or {}).get("current_price") != payload_price
+            ):
+                asset.metrics_payload = cls._merged_payload(
+                    asset.metrics_payload, payload_price, entry
+                )
+                asset.metrics_updated_at = datetime.now(UTC)
+                written.add(ticker)
+        await session.commit()
+
+        if written:
+            logger.info("market_prices_persisted tickers=%d", len(written))
+        return len(written)
+
     async def persist(self, real_prices: Mapping[str, Mapping[str, Any]]) -> int:
         """
         Persist real prices and return how many tickers had at least one stale row.
         All tickers share one transaction: on failure nothing is written and the whole
         set is retried on the next cycle.
         """
-        valid = {
-            ticker: (price, entry)
-            for ticker, entry in real_prices.items()
-            if (price := self._valid_price(ticker, entry)) is not None
-        }
-        if not valid:
-            return 0
-
-        written: set[str] = set()
         async with self._session_factory() as session:
-            if not await acquire_writer_slot(session):
-                logger.debug("market_price_sync_skipped_other_writer")
-                return 0
-            for ticker, (price, entry) in valid.items():
-                result = await session.execute(
-                    update(HoldingModel)
-                    .where(HoldingModel.asset_ticker == ticker)
-                    .where(HoldingModel.current_price != price)
-                    .values(current_price=price)
-                )
-                if result.rowcount:
-                    written.add(ticker)
-
-                payload_price = float(price)
-                asset = (
-                    await session.execute(select(AssetModel).where(AssetModel.ticker == ticker))
-                ).scalar_one_or_none()
-                if (
-                    asset is not None
-                    and (asset.metrics_payload or {}).get("current_price") != payload_price
-                ):
-                    asset.metrics_payload = self._merged_payload(
-                        asset.metrics_payload, payload_price, entry
-                    )
-                    asset.metrics_updated_at = datetime.now(UTC)
-                    written.add(ticker)
-            await session.commit()
-
-        if written:
-            logger.info("market_prices_persisted tickers=%d", len(written))
-        return len(written)
+            return await self.persist_in_session(session, real_prices)
 
     @staticmethod
     def _merged_payload(

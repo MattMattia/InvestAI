@@ -76,6 +76,30 @@ x-backend: &backend
     # 2 x MIGRATION_LOCK_TIMEOUT_SECONDS plus about 20 s of normal startup.
     start_period: 80s
 
+x-taskiq-worker: &taskiq-worker
+  <<: *security
+  command:
+    - taskiq
+    - worker
+    - app.infrastructure.tasks.broker:broker
+    - app.infrastructure.tasks.market_tasks
+    - --workers
+    - "${TASKIQ_WORKERS:-1}"
+  restart: unless-stopped
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  networks: [data_net]
+  healthcheck:
+    test: ["CMD", "python", "-m", "app.infrastructure.tasks.healthcheck"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
+  deploy:
+    resources:
+      limits: { cpus: "0.50", memory: 384M }
+      reservations: { memory: 128M }
+
 services:
   db:
     <<: *db
@@ -218,17 +242,51 @@ services:
         limits: { cpus: "1.00", memory: 768M }
         reservations: { memory: 256M }
 
-  # No database credentials or vault keys until a task needs them (L-05).
+  # Taskiq workers reuse PostgreSQL and Redis on data_net; no vault keys or egress (L-05).
   taskiq-worker:
+    <<: *taskiq-worker
+    profiles: [prod]
+    build: { context: ./backend, target: runtime }
+    environment:
+      <<: [*db-env, *app-env]
+      TASKIQ_WORKERS: "${TASKIQ_WORKERS:-1}"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  taskiq-worker-dev:
+    <<: *taskiq-worker
+    profiles: [dev]
+    build: { context: ./backend, target: dev }
+    environment:
+      <<: [*db-env, *app-env]
+      DATABASE_URL: ""
+      TASKIQ_WORKERS: "${TASKIQ_WORKERS:-1}"
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db-dev:
+        condition: service_healthy
+      migrator-dev:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  # Single-replica scheduler (LabelScheduleSource has no distributed lock, L-05 D4).
+  taskiq-scheduler:
     <<: *security
     profiles: [dev, prod]
     build: { context: ./backend, target: runtime }
     command:
       - taskiq
-      - worker
-      - app.infrastructure.tasks.broker:broker
-      - --workers
-      - "${TASKIQ_WORKERS:-1}"
+      - scheduler
+      - app.infrastructure.tasks.scheduler:scheduler
+      - app.infrastructure.tasks.market_tasks
+      - --skip-first-run
     restart: unless-stopped
     environment:
       REDIS_URL: redis://redis:6379/0
@@ -238,16 +296,10 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-m", "app.infrastructure.tasks.healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
     deploy:
       resources:
-        limits: { cpus: "0.50", memory: 384M }
-        reservations: { memory: 128M }
+        limits: { cpus: "0.25", memory: 128M }
+        reservations: { memory: 64M }
 
   frontend:
     <<: *security
