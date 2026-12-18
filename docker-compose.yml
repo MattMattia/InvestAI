@@ -21,6 +21,8 @@ x-app-env: &app-env
   POSTGRES_SERVER: db
   POSTGRES_PORT: "5432"
   USE_SQLITE_FALLBACK: "false"
+  # Without it the backend would fall back to localhost (L-05). R21: no password, data_net only.
+  REDIS_URL: redis://redis:6379/0
 
 # Pass-through without a value: an unset variable does not reach the container, so Settings
 # keeps its development default (production rejects those defaults).
@@ -165,11 +167,16 @@ services:
       <<: [*db-env, *app-env, *app-secrets]
       ENVIRONMENT: production
       PROMETHEUS_MULTIPROC_DIR: /tmp/investai_multiproc
+      # Shared market state and a single sync leader across workers (L-05, D3).
+      MARKET_STATE_BACKEND: redis
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
     tmpfs:
       - /tmp:size=64m,mode=1777
     networks: [edge_net, data_net, observability_net]
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       migrator:
         condition: service_completed_successfully
@@ -187,6 +194,8 @@ services:
       DATABASE_URL: ""
       # Windows bind mounts do not forward file events.
       WATCHFILES_FORCE_POLLING: "true"
+      MARKET_STATE_BACKEND: redis
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     volumes:
@@ -199,6 +208,8 @@ services:
       data_net:
     depends_on:
       db-dev:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       migrator-dev:
         condition: service_completed_successfully

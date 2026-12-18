@@ -83,12 +83,14 @@ def pytest_report_header(config) -> str:
 
 
 def pytest_collection_modifyitems(config, items) -> None:
-    if USES_POSTGRES:
-        return
-    skip_marker = pytest.mark.skip(reason="postgres_only: TEST_DATABASE_URL is not set")
+    skip_postgres = pytest.mark.skip(reason="postgres_only: TEST_DATABASE_URL is not set")
+    skip_redis = pytest.mark.skip(reason="redis_real: TEST_REDIS_URL is not set")
+    uses_redis = bool(os.environ.get("TEST_REDIS_URL"))
     for item in items:
-        if "postgres_only" in item.keywords:
-            item.add_marker(skip_marker)
+        if not USES_POSTGRES and "postgres_only" in item.keywords:
+            item.add_marker(skip_postgres)
+        if not uses_redis and "redis_real" in item.keywords:
+            item.add_marker(skip_redis)
 
 
 @pytest.fixture(scope="session")

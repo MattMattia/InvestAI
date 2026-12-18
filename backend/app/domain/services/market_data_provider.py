@@ -22,6 +22,12 @@ from typing import Any
 import httpx
 import numpy as np
 
+from app.domain.ports.market_state_store import (
+    BarsEntry,
+    MarketSnapshot,
+    MarketStateStore,
+    MarketSyncCoordinatorPort,
+)
 from app.domain.services.data_freshness import (
     DataFreshness,
     FreshnessPolicy,
@@ -1588,6 +1594,22 @@ class PublicMarket10YProvider:
     PREWARM_INTERVAL_SECONDS: float = 15.0
     # Tiempo máximo para entregar precios reales al receptor (p. ej. escritura en BD)
     SINK_TIMEOUT_SECONDS: float = 10.0
+    # Ventana mínima entre dos descargas externas de cotizaciones (compartida vía snapshot)
+    EXTERNAL_SYNC_WINDOW_SECONDS: float = 45.0
+
+    # Shared market state between uvicorn workers (L-05, T-1.2.5). The app lifespan assigns
+    # both; None keeps the single-process behaviour that tests and scripts rely on. With a
+    # shared store only the coordinator's leader calls external providers; every worker keeps
+    # its local copy (L1) in the class attributes above, refreshed from the single snapshot.
+    _STATE_STORE: MarketStateStore | None = None
+    _COORDINATOR: MarketSyncCoordinatorPort | None = None
+    _L1_MONOTONIC: Callable[[], float] = staticmethod(time.monotonic)
+    _L1_REFRESHED_AT: float | None = None
+    _L1_GENERATED_AT: datetime | None = None
+    SNAPSHOT_L1_MAX_AGE_SECONDS: float = 5.0
+    # Real (non-simulated) fields of a live quote that travel in the shared snapshot
+    _SNAPSHOT_QUOTE_TEXT_FIELDS: tuple[str, ...] = ("name", "asset_type", "currency")
+    _SNAPSHOT_QUOTE_PRICE_FIELDS: tuple[str, ...] = ("base_price", "open_price", "previous_close")
 
     # Rueda oficial BYMA en hora de Argentina (ART, UTC-3)
     _ART_TZ = timezone(timedelta(hours=-3))
@@ -1710,6 +1732,166 @@ class PublicMarket10YProvider:
             "last_real_update_at": entry["observed_at"] if entry else None,
         }
 
+    # ------------------------------------------------------------------
+    # Shared state between workers (L-05, T-1.2.5)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def configure_shared_state(
+        cls,
+        store: MarketStateStore | None,
+        coordinator: MarketSyncCoordinatorPort | None,
+    ) -> None:
+        """Wire (or, with None, unwire) the shared store and the leader coordinator."""
+        cls._STATE_STORE = store
+        cls._COORDINATOR = coordinator
+        cls._L1_REFRESHED_AT = None
+        cls._L1_GENERATED_AT = None
+
+    @classmethod
+    def _shared_store(cls) -> MarketStateStore | None:
+        """The store only when it is shared; a single-process store is its own only reader."""
+        store = cls._STATE_STORE
+        return store if store is not None and store.shared else None
+
+    @staticmethod
+    def _finite_number(value: Any, *, positive: bool = False) -> bool:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return False
+        return math.isfinite(value) and (value > 0 or not positive)
+
+    @classmethod
+    def _seed_price(cls, inst: dict[str, Any]) -> float:
+        """Fallback seed: the last real price of the L1 copy, else the calibrated seed."""
+        real = cls._REAL_PRICES.get(inst["ticker"])
+        if real is not None and cls._finite_number(real.get("price"), positive=True):
+            return float(real["price"])
+        return float(inst.get("target_price", 1000.0))
+
+    @classmethod
+    def build_snapshot(cls) -> MarketSnapshot:
+        """
+        The leader's view of one cycle: real prices, the real fields of each live quote, FX
+        and freshness marks. Micro-ticked fields and seeds never enter it.
+        """
+        real_prices = {
+            ticker: entry
+            for ticker, entry in cls.real_price_snapshot().items()
+            if cls._finite_number(entry.get("price"), positive=True)
+            and cls._finite_number(entry.get("previous_close"))
+        }
+        quotes: dict[str, dict[str, Any]] = {}
+        for ticker, live in cls._LIVE_STATE.items():
+            if ticker not in real_prices:
+                continue
+            if not all(isinstance(live.get(f), str) for f in cls._SNAPSHOT_QUOTE_TEXT_FIELDS):
+                continue
+            if not all(cls._finite_number(live.get(f)) for f in cls._SNAPSHOT_QUOTE_PRICE_FIELDS):
+                continue
+            quotes[ticker] = {
+                f: live[f]
+                for f in cls._SNAPSHOT_QUOTE_TEXT_FIELDS + cls._SNAPSHOT_QUOTE_PRICE_FIELDS
+            }
+        last_sync = cls._LAST_EXTERNAL_SYNC
+        generated_at = cls._CLOCK()
+        cls._L1_GENERATED_AT = generated_at
+        return MarketSnapshot(
+            generated_at=generated_at,
+            last_external_sync_at=datetime.fromtimestamp(last_sync, UTC) if last_sync > 0 else None,
+            real_prices=real_prices,
+            quotes=quotes,
+            session_open={
+                t: float(v)
+                for t, v in cls._SESSION_OPEN.items()
+                if cls._finite_number(v, positive=True)
+            },
+            fx=cls._FX_STATE,
+            fx_last_update_at=cls._FX_LAST_UPDATE_AT,
+            last_real_update_at=cls._LAST_REAL_UPDATE_AT,
+        )
+
+    @classmethod
+    def _quote_from_snapshot(
+        cls, ticker: str, real: Any, fx: tuple[float, float], now_iso: str
+    ) -> dict[str, Any]:
+        base = float(real["base_price"])
+        open_p = float(real["open_price"])
+        prev = float(real["previous_close"])
+        chg_nom = round(base - prev, 2)
+        return {
+            "ticker": ticker,
+            "name": real["name"],
+            "asset_type": real["asset_type"],
+            "currency": real["currency"],
+            "last_price": base,
+            "base_price": base,
+            "open_price": open_p,
+            "high_price": round(max(base, open_p), 2),
+            "low_price": round(min(base, open_p), 2),
+            "previous_close": prev,
+            "change_pct": round(chg_nom / prev * 100.0, 2) if prev > 0 else 0.0,
+            "change_nominal": chg_nom,
+            "volume_shares": BYMA_CURATED_UNIVERSE_MAP.get(ticker, {}).get("volume_shares", 100000),
+            "updated_at": now_iso,
+            "data_source": "YAHOO_BCBA_LIVE_5S",
+            "ccl_rate": fx[0],
+            "mep_rate": fx[1],
+        }
+
+    @classmethod
+    def _apply_snapshot(cls, snapshot: MarketSnapshot) -> None:
+        """
+        Overwrite the real fields of the local copy. The simulated last price, high, low and
+        volume stay local: the next micro-tick pulls them into the band of the new real price.
+        """
+        cls._REAL_PRICES.clear()
+        cls._REAL_PRICES.update({t: dict(e) for t, e in snapshot.real_prices.items()})
+        cls._SESSION_OPEN.clear()
+        cls._SESSION_OPEN.update(snapshot.session_open)
+        cls._FX_STATE = snapshot.fx
+        cls._FX_LAST_UPDATE_AT = snapshot.fx_last_update_at
+        cls._LAST_REAL_UPDATE_AT = snapshot.last_real_update_at
+        if snapshot.last_external_sync_at is not None:
+            cls._LAST_EXTERNAL_SYNC = snapshot.last_external_sync_at.timestamp()
+        now_iso = datetime.now(UTC).isoformat()
+        for ticker, real in snapshot.quotes.items():
+            live = cls._LIVE_STATE.get(ticker)
+            if live is None:
+                cls._LIVE_STATE[ticker] = cls._quote_from_snapshot(
+                    ticker, real, snapshot.fx, now_iso
+                )
+                continue
+            live.update({f: real[f] for f in cls._SNAPSHOT_QUOTE_TEXT_FIELDS})
+            live.update({f: float(real[f]) for f in cls._SNAPSHOT_QUOTE_PRICE_FIELDS})
+            live["ccl_rate"], live["mep_rate"] = snapshot.fx
+        cls._L1_GENERATED_AT = snapshot.generated_at
+
+    @classmethod
+    async def refresh_local_state(cls) -> bool:
+        """
+        Refresh the L1 copy from the shared snapshot when a newer one exists. A miss (no key,
+        unreadable document, Redis down) keeps the L1 copy: freshness then ages honestly.
+        """
+        store = cls._shared_store()
+        if store is None:
+            return False
+        cls._L1_REFRESHED_AT = cls._L1_MONOTONIC()
+        snapshot = await store.load_snapshot()
+        if snapshot is None:
+            return False
+        last = cls._L1_GENERATED_AT
+        if last is not None and snapshot.generated_at <= last:
+            return False
+        cls._apply_snapshot(snapshot)
+        return True
+
+    @classmethod
+    async def _refresh_local_state_if_old(cls) -> None:
+        last = cls._L1_REFRESHED_AT
+        if last is not None and cls._L1_MONOTONIC() - last < cls.SNAPSHOT_L1_MAX_AGE_SECONDS:
+            return
+        await cls.refresh_local_state()
+
     @staticmethod
     def _parse_fx_rates(payload: Any) -> tuple[float, float] | None:
         """CCL y MEP de DolarApi; None si falta o es inválido alguno (nunca medio par)."""
@@ -1801,17 +1983,35 @@ class PublicMarket10YProvider:
         Yahoo Finance (.BA) y Google Finance (:BCBA), enriquecidas con Dólar CCL/MEP.
         Mantiene un estado en vivo continuo 24/7 con micro-ticks estocásticos cada 5s
         tanto en horario regular como en After-Hours / Mercado Cerrado.
+
+        Con estado compartido (L-05) ningún request consulta afuera: se lee la copia local
+        refrescada desde el snapshot del líder, y force_refresh solo deja un pedido al líder.
+        """
+        store = cls._shared_store()
+        if store is None:
+            await cls._download_quotes_if_due(force_refresh, on_connector_attempt)
+        else:
+            if force_refresh:
+                await store.request_refresh()
+            await cls._refresh_local_state_if_old()
+        return cls._present_quotes(tickers)
+
+    @classmethod
+    async def _download_quotes_if_due(
+        cls,
+        force: bool,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
+    ) -> None:
+        """
+        Descarga cotizaciones y FX si se fuerza, si pasó la ventana externa o si no hay estado.
+        Solo la llama el proceso que puede consultar afuera: el líder, o el único proceso.
         """
         now = time.time()
         now_iso = datetime.now(UTC).isoformat()
-        requested_tickers = (
-            [t.strip().upper() for t in tickers]
-            if tickers
-            else [i["ticker"] for i in BYMA_CURATED_UNIVERSE_CATALOG]
-        )
-
         needs_external_sync = (
-            force_refresh or (now - cls._LAST_EXTERNAL_SYNC > 45.0) or not cls._LIVE_STATE
+            force
+            or (now - cls._LAST_EXTERNAL_SYNC > cls.EXTERNAL_SYNC_WINDOW_SECONDS)
+            or not cls._LIVE_STATE
         )
 
         if needs_external_sync:
@@ -2089,11 +2289,24 @@ class PublicMarket10YProvider:
             except Exception as exc:
                 logger.debug("Market data step failed, falling back: %s", exc)
 
-        # Inicialización de respaldo si el estado continúa vacío
-        if not cls._LIVE_STATE:
+    @classmethod
+    def _present_quotes(cls, tickers: list[str] | None) -> dict[str, Any]:
+        """Vista de presentación: semilla de respaldo, micro-ticks locales y frescura."""
+        now_iso = datetime.now(UTC).isoformat()
+        requested_tickers = (
+            [t.strip().upper() for t in tickers]
+            if tickers
+            else [i["ticker"] for i in BYMA_CURATED_UNIVERSE_CATALOG]
+        )
+
+        # Inicialización de respaldo si el estado continúa vacío. Con estado compartido se
+        # completa ticker por ticker: el snapshot solo trae los que tienen precio real.
+        if not cls._LIVE_STATE or cls._shared_store() is not None:
             for inst in BYMA_CURATED_UNIVERSE_CATALOG:
                 t = inst["ticker"]
-                bp = float(inst.get("target_price", 1000.0))
+                if t in cls._LIVE_STATE:
+                    continue
+                bp = cls._seed_price(inst)
                 cls._LIVE_STATE[t] = {
                     "ticker": t,
                     "name": inst["name"],
@@ -2319,10 +2532,16 @@ class PublicMarket10YProvider:
         yahoo_sym: str,
         tf: str,
         on_connector_attempt: ConnectorAttemptSink | None = None,
+        *,
+        as_leader: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Serie real desde caché en memoria o Yahoo Finance v8. Ante una falla puntual sirve
         la última serie real conocida en lugar de degradar a una curva sintética.
+
+        Con estado compartido (L-05) se lee primero la serie publicada en el store. Las series
+        de PREWARM_TICKERS solo las descarga el líder; las demás, el worker que gana el
+        single-flight de esa clave. El que pierde sirve la última serie conocida o nada.
         """
         key = f"{clean}:{tf}"
         cached = cls._BARS_CACHE.get(key)
@@ -2333,6 +2552,19 @@ class PublicMarket10YProvider:
             ttl_seconds = max(ttl_seconds, cls._CLOSED_SESSION_INTRADAY_TTL_SECONDS)
         if cached and now_mono - cached[0] < ttl_seconds:
             return [dict(b) for b in cached[1]]
+
+        store = cls._shared_store()
+        if store is not None:
+            shared = await store.get_bars(clean, tf)
+            if shared is not None:
+                age = max(0.0, (cls._CLOCK() - shared.fetched_at).total_seconds())
+                cls._BARS_CACHE[key] = (now_mono - age, shared.bars)
+                return [dict(b) for b in shared.bars]
+            may_download = as_leader or (
+                clean not in cls.PREWARM_TICKERS and await store.try_bars_flight(clean, tf)
+            )
+            if not may_download:
+                return [dict(b) for b in cached[1]] if cached else []
 
         fresh: list[dict[str, Any]] = []
         try:
@@ -2357,6 +2589,10 @@ class PublicMarket10YProvider:
 
         if fresh:
             cls._BARS_CACHE[key] = (now_mono, fresh)
+            if store is not None:
+                await store.set_bars(
+                    clean, tf, BarsEntry(fetched_at=cls._CLOCK(), bars=fresh), ttl_seconds
+                )
             return [dict(b) for b in fresh]
         if cached:
             return [dict(b) for b in cached[1]]
@@ -2508,12 +2744,15 @@ class PublicMarket10YProvider:
         ticker: str,
         timeframe: str = "1M",
         on_connector_attempt: ConnectorAttemptSink | None = None,
+        *,
+        as_leader: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Descarga barras OHLCV históricas reales y ancla estrictamente la última barra
         al precio vivo actual (last_price) de _LIVE_STATE para perfecta sincronía.
         Para timeframe == '1D' devuelve las velas intradiarias reales de la rueda (5m) con
         is_market_open por vela y, con la rueda cerrada, un tramo After-Hours corto.
+        as_leader solo lo pasa el pre-calentamiento del líder (L-05).
         """
         clean = (ticker or "GGAL").strip().upper()
         tf = (timeframe or "1M").upper()
@@ -2525,7 +2764,7 @@ class PublicMarket10YProvider:
             await cls.fetch_live_quotes_batch([clean], on_connector_attempt=on_connector_attempt)
 
         real_bars = await cls._get_real_bars(
-            clean, yahoo_sym, tf, on_connector_attempt=on_connector_attempt
+            clean, yahoo_sym, tf, on_connector_attempt=on_connector_attempt, as_leader=as_leader
         )
 
         live_quote = cls._LIVE_STATE.get(clean) or {}
@@ -2566,15 +2805,49 @@ class PublicMarket10YProvider:
         await cls.fetch_live_quotes_batch(
             force_refresh=force_quotes, on_connector_attempt=on_connector_attempt
         )
+        return await cls._refresh_prewarm_series(on_connector_attempt)
+
+    @classmethod
+    async def _refresh_prewarm_series(
+        cls,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
+    ) -> int:
+        """Series principales del pre-calentamiento; solo las corre quien puede consultar afuera."""
         results = await asyncio.gather(
             *(
-                cls.fetch_live_historical_bars(t, tf, on_connector_attempt=on_connector_attempt)
+                cls.fetch_live_historical_bars(
+                    t, tf, on_connector_attempt=on_connector_attempt, as_leader=True
+                )
                 for t in cls.PREWARM_TICKERS
                 for tf in cls.PREWARM_TIMEFRAMES
             ),
             return_exceptions=True,
         )
         return sum(1 for r in results if isinstance(r, list) and r)
+
+    @classmethod
+    async def run_leader_fetch(
+        cls,
+        on_connector_attempt: ConnectorAttemptSink | None = None,
+    ) -> MarketSnapshot:
+        """
+        Mitad líder de un tick (L-05): descarga lo que corresponde según la ventana externa
+        compartida (o un pedido de refresco pendiente) y arma el snapshot a publicar.
+        """
+        store = cls._STATE_STORE
+        force = await store.consume_refresh() if store is not None else False
+        try:
+            await cls._download_quotes_if_due(force, on_connector_attempt)
+            await cls._refresh_prewarm_series(on_connector_attempt)
+        finally:
+            cls._log_freshness_transition()
+        return cls.build_snapshot()
+
+    @classmethod
+    async def _follow_tick(cls) -> None:
+        """Mitad seguidora de un tick: refresca la copia local desde el snapshot compartido."""
+        await cls.refresh_local_state()
+        cls._log_freshness_transition()
 
     @classmethod
     async def run_sync_cycle(
@@ -2641,7 +2914,14 @@ class PublicMarket10YProvider:
         Pre-calienta en memoria cotizaciones y series principales al arranque y luego las
         mantiene frescas en segundo plano, para que la primera vista de mercado responda
         desde memoria en lugar de esperar a los proveedores externos.
+
+        Con coordinador (L-05) cada tick pasa por try_lead -> descarga acotada ->
+        publish_if_owner -> receptor; si no es líder, refresca la copia local.
         """
+        coordinator = cls._COORDINATOR
+        if coordinator is not None:
+            await cls._coordinated_loop(coordinator, on_real_prices, on_connector_attempt)
+            return
         started = time.perf_counter()
         try:
             warmed = await cls.run_sync_cycle(
@@ -2674,6 +2954,38 @@ class PublicMarket10YProvider:
                 )
             except Exception as exc:
                 logger.debug("market_background_sync_failed error=%s", exc)
+
+    @classmethod
+    async def _coordinated_loop(
+        cls,
+        coordinator: MarketSyncCoordinatorPort,
+        on_real_prices: RealPricesSink | None,
+        on_connector_attempt: ConnectorAttemptSink | None,
+    ) -> None:
+        """Un tick cada PREWARM_INTERVAL_SECONDS; el lease solo se renueva aquí, en el bucle."""
+
+        async def fetch() -> MarketSnapshot:
+            return await cls.run_leader_fetch(on_connector_attempt)
+
+        first_tick = True
+        while True:
+            if not first_tick:
+                await asyncio.sleep(cls.PREWARM_INTERVAL_SECONDS)
+            cycle_started = time.perf_counter()
+            try:
+                outcome = await coordinator.run_tick(
+                    fetch=fetch, sink=on_real_prices, on_follow=cls._follow_tick
+                )
+                log = logger.info if first_tick else logger.debug
+                log(
+                    "market_sync_tick outcome=%s quotes=%d duration_ms=%.1f",
+                    outcome.value,
+                    len(cls._LIVE_STATE),
+                    (time.perf_counter() - cycle_started) * 1000.0,
+                )
+            except Exception as exc:
+                logger.warning("market_sync_tick_failed error=%s", type(exc).__name__)
+            first_tick = False
 
     @classmethod
     def start_background_sync(

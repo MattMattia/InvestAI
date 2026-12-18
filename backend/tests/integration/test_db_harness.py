@@ -20,11 +20,15 @@ INTEGRATION_DIR = Path(__file__).resolve().parent
 ENGINE_FACTORIES = frozenset({"create_async_engine", "create_engine"})
 # Alembic tests that pin their own SQLite URL until L-09 (ADR-0007, D1), plus the migration 002
 # hardening tests, which need a disposable PostgreSQL database and an injected sync connection.
+# The L-05 multi-process market sync test (redis_real + postgres_only) and its worker module:
+# two OS processes only see committed rows, which the rollback harness never produces.
 ENGINE_GUARD_EXEMPT = frozenset(
     {
         "test_db_migrations_startup.py",
         "test_alembic_lifecycle.py",
         "test_migration_002_hardening.py",
+        "test_multiworker_market_sync.py",
+        "multiworker_market_sync_worker.py",
     }
 )
 

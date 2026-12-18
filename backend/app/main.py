@@ -24,6 +24,8 @@ from app.core.database import AsyncSessionLocal, async_engine, init_db
 from app.core.metrics import MetricsMiddleware, default_metrics
 from app.domain.services.data_freshness import FreshnessPolicy
 from app.domain.services.market_data_provider import PublicMarket10YProvider
+from app.infrastructure.cache.market_sync_coordinator import MarketSyncCoordinator
+from app.infrastructure.cache.redis_market_state import open_market_state
 from app.schemas.envelope import APIErrorResponse, ErrorDetail, ResponseMeta, SubErrorDetail
 from app.services.market_price_sync import MarketPriceSync
 
@@ -51,10 +53,16 @@ async def lifespan(app: FastAPI):
     PublicMarket10YProvider.FRESHNESS_POLICY = _market_freshness_policy()
     # Startup: bring the schema to the latest migration (PostgreSQL or local SQLite)
     await init_db()
+    # Shared market state (L-05, D3): "redis" must answer PING or startup fails
+    market_store, redis_client = await open_market_state(
+        settings.MARKET_STATE_BACKEND, settings.REDIS_URL
+    )
+    coordinator = MarketSyncCoordinator(market_store)
+    PublicMarket10YProvider.configure_shared_state(market_store, coordinator)
     prewarm_enabled = _market_prewarm_enabled()
     if prewarm_enabled:
-        # Warm live quotes and main series in memory without delaying startup; the same
-        # background sync is the only writer of holding prices (real prices only)
+        # Warm live quotes and main series without delaying startup. Every worker runs the
+        # loop; only the lease holder calls providers and persists (real prices only)
         price_sync = MarketPriceSync(AsyncSessionLocal)
         PublicMarket10YProvider.start_background_sync(
             on_real_prices=price_sync.persist,
@@ -65,6 +73,11 @@ async def lifespan(app: FastAPI):
     finally:
         if prewarm_enabled:
             await PublicMarket10YProvider.stop_background_sync()
+        # Compare-and-delete: frees the lease at once instead of waiting for it to expire
+        await coordinator.release()
+        PublicMarket10YProvider.configure_shared_state(None, None)
+        if redis_client is not None:
+            await redis_client.aclose()
         # Shutdown: clean disposal of connection pool
         await async_engine.dispose()
         multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")

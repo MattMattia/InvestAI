@@ -2,6 +2,7 @@ import asyncio
 import concurrent.futures
 import logging
 import socket
+from typing import Literal
 from urllib.parse import quote
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -107,8 +108,15 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = Field(default=10, ge=0)
     MIGRATION_LOCK_TIMEOUT_SECONDS: int = Field(default=30, ge=1)
 
-    # Taskiq broker (L-04)
+    # Taskiq broker (L-04) and shared market state (L-05)
     REDIS_URL: str = "redis://localhost:6379/0"
+
+    # Shared market state (L-05, T-1.2.5, D3). "memory" keeps one process as the only source;
+    # "redis" shares one snapshot between uvicorn workers and elects a single leader that
+    # calls external providers. No automatic fallback from "redis" to "memory".
+    MARKET_STATE_BACKEND: Literal["memory", "redis"] = "memory"
+    # Uvicorn workers; Compose passes the same value to --workers.
+    WEB_CONCURRENCY: int = Field(default=1, ge=1)
 
     # SQLite fallback for local development without Docker
     USE_SQLITE_FALLBACK: bool = True
@@ -164,6 +172,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"DB_POOL_SIZE + DB_MAX_OVERFLOW is {total}; "
                 f"the per-process maximum is {MAX_DB_CONNECTIONS_PER_PROCESS}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_market_state_backend(self) -> "Settings":
+        """Per-process market state cannot serve several workers, in any environment (D3)."""
+        if self.MARKET_STATE_BACKEND == "memory" and self.WEB_CONCURRENCY > 1:
+            raise ValueError(
+                "MARKET_STATE_BACKEND=memory supports a single worker; "
+                "use MARKET_STATE_BACKEND=redis or WEB_CONCURRENCY=1"
             )
         return self
 
