@@ -201,6 +201,9 @@ jobs:
         run: npm ci
       - name: Biome
         run: npx @biomejs/biome ci frontend/src frontend/e2e
+      - name: Unit tests (Vitest)
+        working-directory: frontend
+        run: npm run test:unit
       - name: Type-check and build
         working-directory: frontend
         run: npm run build
