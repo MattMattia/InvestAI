@@ -207,6 +207,9 @@ jobs:
       - name: Type-check and build
         working-directory: frontend
         run: npm run build
+      - name: Bundle budget
+        working-directory: frontend
+        run: npm run build:check
 
   e2e-playwright:
     name: E2E + accessibility (Playwright + axe)

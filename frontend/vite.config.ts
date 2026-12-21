@@ -18,6 +18,25 @@ export default defineConfig({
       "@": path.resolve(__dirname, "./src"),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, "/");
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
+            return "vendor-react";
+          }
+          if (/\/node_modules\/@tanstack\//.test(normalized)) {
+            return "vendor-query";
+          }
+          if (/\/node_modules\/axios\//.test(normalized)) {
+            return "vendor-http";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,
