@@ -152,7 +152,7 @@ jobs:
           uv pip install --python .venv -r requirements.txt
       - name: Start API
         run: |
-          .venv/bin/python -m uvicorn app.main:app --port 8000 > uvicorn.log 2>&1 &
+          .venv/bin/python -m uvicorn app.main:app --port 8000 --ws-max-size 4096 --ws-per-message-deflate false > uvicorn.log 2>&1 &
           for i in $(seq 1 30); do
             curl -sf -o /dev/null http://127.0.0.1:8000/api/v1/openapi.json && exit 0
             sleep 1

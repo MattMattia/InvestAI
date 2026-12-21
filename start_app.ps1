@@ -48,7 +48,7 @@ $frontendDir = Join-Path $PSScriptRoot "frontend"
 # 3. Iniciar Backend FastAPI
 Write-Host "[1/3] Iniciando Backend FastAPI en http://127.0.0.1:8000..." -ForegroundColor Yellow
 $backendProcess = Start-Process -FilePath "python" `
-    -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--reload" `
+    -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--ws-max-size", "4096", "--ws-per-message-deflate", "false", "--reload" `
     -WorkingDirectory $backendDir `
     -Environment @{ PYTHONPATH = $backendDir } `
     -PassThru

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from redis.asyncio import BlockingConnectionPool, Redis
@@ -30,6 +31,8 @@ LOCK_KEY = "investai:lock:market_sync"
 REFRESH_KEY = "investai:market:refresh_requested"
 BARS_KEY_PREFIX = "investai:market:bars"
 BARS_LOCK_PREFIX = "investai:lock:bars"
+# Pub/Sub notification of a new snapshot (L-06, T-1.2.7). Not a key: it travels in ARGV.
+MARKET_EVENTS_CHANNEL = "investai:market:events"
 
 LEASE_MS = 45_000
 SNAPSHOT_TTL_SECONDS = 86_400
@@ -53,10 +56,12 @@ end
 return 0
 """
 
-# Write the snapshot only while the caller still owns the lock.
+# Write the snapshot and notify subscribers only while the caller still owns the lock
+# (L-06, T-1.2.7). The PUBLISH result (receivers) never changes the lease semantics.
 _PUBLISH_IF_OWNER_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+  redis.call('PUBLISH', ARGV[4], ARGV[2])
   return 1
 end
 return 0
@@ -217,7 +222,8 @@ class RedisMarketStateStore:
             return False
         try:
             published = await self._publish(
-                keys=[LOCK_KEY, SNAPSHOT_KEY], args=[token, payload, self._snapshot_ttl]
+                keys=[LOCK_KEY, SNAPSHOT_KEY],
+                args=[token, payload, self._snapshot_ttl, MARKET_EVENTS_CHANNEL],
             )
         except _BACKEND_ERRORS as exc:
             self._backend_failed("publish_if_owner", exc)
@@ -285,12 +291,19 @@ class InMemoryMarketStateStore:
     """
     Single-process store (``MARKET_STATE_BACKEND=memory``): the lock is always granted and the
     process is its own only reader, so ``shared`` is False and no L1 refresh ever runs.
+
+    ``on_publish`` stands in for Pub/Sub (L-06): it is called synchronously with every published
+    snapshot, so the market socket hub fans out without opening any socket.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_publish: Callable[[MarketSnapshot], None] | None = None) -> None:
         self._snapshot: MarketSnapshot | None = None
         self._bars: dict[str, tuple[float, BarsEntry]] = {}
         self._refresh_requested = False
+        self._on_publish = on_publish
+
+    def set_publish_listener(self, listener: Callable[[MarketSnapshot], None] | None) -> None:
+        self._on_publish = listener
 
     @property
     def shared(self) -> bool:
@@ -304,6 +317,8 @@ class InMemoryMarketStateStore:
 
     async def publish_if_owner(self, token: str, snapshot: MarketSnapshot) -> bool:
         self._snapshot = snapshot
+        if self._on_publish is not None:
+            self._on_publish(snapshot)
         return True
 
     async def release(self, token: str) -> bool:

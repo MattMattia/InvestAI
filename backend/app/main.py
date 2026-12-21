@@ -6,6 +6,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
@@ -18,6 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.deps import get_db_session
 from app.api.middleware.trace import RequestTraceMiddleware, get_current_request_id
+from app.api.v1.endpoints import ws_market
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, async_engine, init_db
@@ -26,6 +28,11 @@ from app.domain.services.data_freshness import FreshnessPolicy
 from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.infrastructure.cache.market_sync_coordinator import MarketSyncCoordinator
 from app.infrastructure.cache.redis_market_state import open_market_state
+from app.infrastructure.realtime.ws_market_hub import (
+    MarketWebSocketHub,
+    WsLimits,
+    build_pubsub_client,
+)
 from app.schemas.envelope import APIErrorResponse, ErrorDetail, ResponseMeta, SubErrorDetail
 from app.services.market_price_sync import MarketPriceSync
 
@@ -59,6 +66,17 @@ async def lifespan(app: FastAPI):
     )
     coordinator = MarketSyncCoordinator(market_store)
     PublicMarket10YProvider.configure_shared_state(market_store, coordinator)
+    # Market socket fan-out (L-06, T-1.2.7): one Pub/Sub subscription per worker
+    ws_hub = MarketWebSocketHub(
+        market_store,
+        limits=WsLimits.from_settings(settings),
+        redis_client=redis_client,
+        pubsub_client_factory=(
+            partial(build_pubsub_client, settings.REDIS_URL) if redis_client is not None else None
+        ),
+    )
+    await ws_hub.start()
+    app.state.market_ws_hub = ws_hub
     prewarm_enabled = _market_prewarm_enabled()
     if prewarm_enabled:
         # Warm live quotes and main series without delaying startup. Every worker runs the
@@ -71,6 +89,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        # Before the lease release and the Redis client close: closes every socket with 1001
+        await ws_hub.stop()
+        app.state.market_ws_hub = None
         if prewarm_enabled:
             await PublicMarket10YProvider.stop_background_sync()
         # Compare-and-delete: frees the lease at once instead of waiting for it to expire
@@ -344,3 +365,6 @@ async def prometheus_metrics(request: Request) -> Response:
 
 # Register Version 1 Routers
 app.include_router(api_router, prefix=settings.API_V1_STR)
+
+# Authenticated market socket (L-06, T-1.2.7), outside the versioned REST prefix
+app.include_router(ws_market.router)

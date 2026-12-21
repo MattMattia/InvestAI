@@ -2,17 +2,24 @@ import asyncio
 import concurrent.futures
 import logging
 import socket
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 logger = logging.getLogger("investai.config")
 
 # Development-only placeholders; production rejects them (L-04, D15).
 DEV_JWT_SECRET_KEY = "investai-insecure-dev-secret-key-change-in-production-min-32-bytes-length-xyz"  # noqa: S105
 DEV_POSTGRES_PASSWORD = "postgres"  # noqa: S105
+# Browser origins allowed to open /ws/market in development (L-06, T-1.2.7).
+DEFAULT_WS_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
 # Per-process ceiling for pool_size + max_overflow (L-04, I5).
 MAX_DB_CONNECTIONS_PER_PROCESS = 15
 
@@ -117,6 +124,29 @@ class Settings(BaseSettings):
     MARKET_STATE_BACKEND: Literal["memory", "redis"] = "memory"
     # Uvicorn workers; Compose passes the same value to --workers.
     WEB_CONCURRENCY: int = Field(default=1, ge=1)
+
+    # Market socket /ws/market (L-06, T-1.2.7). A browser Origin outside this list is rejected
+    # in the handshake (CSWSH); "*" fails startup. Comma-separated in the environment.
+    WS_ALLOWED_ORIGINS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: list(DEFAULT_WS_ALLOWED_ORIGINS)
+    )
+    WS_AUTH_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0)
+    WS_MAX_CONNECTIONS_PER_USER: int = Field(default=5, ge=1)
+    WS_MAX_CONNECTIONS_PER_WORKER: int = Field(default=250, ge=1)
+    # Must match uvicorn's --ws-max-size in every launch command.
+    WS_MAX_MESSAGE_BYTES: int = Field(default=4096, ge=256)
+
+    @field_validator("WS_ALLOWED_ORIGINS", mode="before")
+    @classmethod
+    def parse_ws_allowed_origins(cls, v: str | list[str]) -> list[str]:
+        if isinstance(v, str):
+            v = [item.strip() for item in v.split(",")]
+        if not isinstance(v, list):
+            raise ValueError("WS_ALLOWED_ORIGINS must be a comma-separated list of origins")
+        origins = [str(item).strip() for item in v if str(item).strip()]
+        if "*" in origins:
+            raise ValueError("WS_ALLOWED_ORIGINS must list explicit origins; '*' is not allowed")
+        return origins
 
     # SQLite fallback for local development without Docker
     USE_SQLITE_FALLBACK: bool = True

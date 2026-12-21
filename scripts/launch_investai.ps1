@@ -256,7 +256,7 @@ try {
 
     # 4. Backend FastAPI y Frontend Vite en paralelo, ocultos y con salida a archivos de log
     Set-SplashStage -Percent 60 -Message $stageServers
-    $backendCommand = "/c `"`"$pythonCmd`" -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > `"$backendLog`" 2>&1`""
+    $backendCommand = "/c `"`"$pythonCmd`" -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --ws-max-size 4096 --ws-per-message-deflate false > `"$backendLog`" 2>&1`""
     $frontendCommand = "/c `"npm --prefix frontend run dev -- --host 127.0.0.1 --port 5173 --strictPort > `"$frontendLog`" 2>&1`""
     $backendProc = Start-Process -FilePath 'cmd.exe' -ArgumentList $backendCommand -WindowStyle Hidden -PassThru
     $frontendProc = Start-Process -FilePath 'cmd.exe' -ArgumentList $frontendCommand -WindowStyle Hidden -PassThru

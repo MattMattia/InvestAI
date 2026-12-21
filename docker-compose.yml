@@ -186,6 +186,10 @@ services:
       - "8000"
       - --workers
       - "${WEB_CONCURRENCY:-1}"
+      - --ws-max-size
+      - "4096"
+      - --ws-per-message-deflate
+      - "false"
       - --no-access-log
     environment:
       <<: [*db-env, *app-env, *app-secrets]
@@ -194,6 +198,9 @@ services:
       # Shared market state and a single sync leader across workers (L-05, D3).
       MARKET_STATE_BACKEND: redis
       WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
+      # Browser origins allowed on /ws/market (L-06). Unset keeps the development origins,
+      # which reject the production domain: it fails closed.
+      WS_ALLOWED_ORIGINS:
     tmpfs:
       - /tmp:size=64m,mode=1777
     networks: [edge_net, data_net, observability_net]

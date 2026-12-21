@@ -1879,6 +1879,14 @@ class PublicMarket10YProvider:
         snapshot = await store.load_snapshot()
         if snapshot is None:
             return False
+        return cls.adopt_snapshot(snapshot)
+
+    @classmethod
+    def adopt_snapshot(cls, snapshot: MarketSnapshot) -> bool:
+        """
+        Apply a snapshot pushed to this worker (L-06, market socket hub) only when it is newer
+        than the L1 copy. Returns whether the L1 copy changed.
+        """
         last = cls._L1_GENERATED_AT
         if last is not None and snapshot.generated_at <= last:
             return False

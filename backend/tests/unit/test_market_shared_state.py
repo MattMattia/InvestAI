@@ -20,7 +20,9 @@ from app.domain.ports.market_state_store import BarsEntry, MarketSnapshot
 from app.domain.services import market_data_provider as mdp
 from app.domain.services.data_freshness import DataFreshness
 from app.domain.services.market_data_provider import PublicMarket10YProvider as Provider
+from app.infrastructure.cache import codec
 from app.infrastructure.cache.redis_market_state import (
+    MARKET_EVENTS_CHANNEL,
     REFRESH_KEY,
     SNAPSHOT_KEY,
     RedisMarketStateStore,
@@ -355,3 +357,29 @@ class TestSeries:
         shared = await follower.get_bars("KO", "1M")
         assert shared is not None
         assert [b["open"] for b in shared.bars] == [50.0] * 10
+
+
+class TestPublishIfOwner:
+    async def test_publish_reaches_the_channel_only_while_owning_the_lock(
+        self, server: fakeredis.FakeServer
+    ) -> None:
+        client = fakeredis.FakeAsyncRedis(server=server)
+        listener = fakeredis.FakeAsyncRedis(server=server)
+        store = RedisMarketStateStore(client)
+        pubsub = listener.pubsub()
+        await pubsub.subscribe(MARKET_EVENTS_CHANNEL)
+        await pubsub.get_message(timeout=1.0)
+
+        assert await store.try_lead("owner") is True
+        assert await store.publish_if_owner("intruder", _snapshot()) is False
+        assert await pubsub.get_message(timeout=0.2) is None
+
+        assert await store.publish_if_owner("owner", _snapshot()) is True
+        message = await pubsub.get_message(timeout=1.0)
+        assert message is not None
+        assert message["data"] == await client.get(SNAPSHOT_KEY)
+        assert codec.decode_snapshot(message["data"]) == _snapshot()
+
+        await pubsub.aclose()
+        await listener.aclose()
+        await client.aclose()

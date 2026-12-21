@@ -53,7 +53,7 @@ echo.
 
 :: 4. Iniciar Backend FastAPI con Uvicorn en 127.0.0.1:8000
 echo [1/3] Iniciando Backend FastAPI (http://127.0.0.1:8000)...
-start "InvestAI Backend (FastAPI)" cmd /k "set PYTHONPATH=%~dp0backend && cd /d %~dp0backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload || (echo. && echo ======================================================== && echo [ERROR CRITICO] El Backend FastAPI fallo al iniciar. && echo Revisa el mensaje de error anterior para depurar. && echo ======================================================== && echo. && pause)"
+start "InvestAI Backend (FastAPI)" cmd /k "set PYTHONPATH=%~dp0backend && cd /d %~dp0backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --ws-max-size 4096 --ws-per-message-deflate false --reload || (echo. && echo ======================================================== && echo [ERROR CRITICO] El Backend FastAPI fallo al iniciar. && echo Revisa el mensaje de error anterior para depurar. && echo ======================================================== && echo. && pause)"
 
 :: Esperar a que el backend inicialice las tablas
 timeout /t 3 /nobreak >nul
