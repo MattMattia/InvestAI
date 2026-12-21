@@ -28,6 +28,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, status
+from opentelemetry import trace
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.deps import resolve_active_user
@@ -245,50 +246,74 @@ class MarketSocketSession:
             return _Rejection(CLOSE_POLICY, WsErrorCode.INVALID_MESSAGE)
         try:
             parsed = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):  # deeply nested JSON fits in the size limit
             return _Rejection(CLOSE_POLICY, WsErrorCode.INVALID_MESSAGE)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("type"), str):
             return _Rejection(CLOSE_POLICY, WsErrorCode.INVALID_MESSAGE)
         return parsed
 
     async def _authenticate_first(self) -> None:
-        try:
-            message = await self._receive(self._limits.auth_timeout_seconds)
-        except TimeoutError:
-            self.request_close(CLOSE_UNAUTHORIZED, WsErrorCode.AUTH_REQUIRED)
-            return
-        if isinstance(message, _Rejection):
-            if message.error is WsErrorCode.MESSAGE_TOO_LARGE:
-                self.request_close(message.code, message.error)
-            else:
-                self.request_close(CLOSE_UNAUTHORIZED, WsErrorCode.AUTH_REQUIRED)
-            return
-        token = message.get("token")
-        if message["type"] != "auth" or not isinstance(token, str):
-            self.request_close(CLOSE_UNAUTHORIZED, WsErrorCode.AUTH_REQUIRED)
-            return
-        result = await _validate_token(token)
-        if isinstance(result, _Rejection):
-            self.request_close(result.code, result.error)
-            return
-        lease = await self._hub.limiter.acquire(result.user_id, self.conn_id)
-        if lease is None:
-            self._identity = result
-            self.request_close(CLOSE_TOO_MANY, WsErrorCode.TOO_MANY_CONNECTIONS)
-            return
-        self._identity, self._lease = result, lease
-        self._last_seen = time.monotonic()
-        try:
-            async with asyncio.timeout(self._limits.send_timeout_seconds):
-                await self._ws.send_text(auth_ok_frame(result.exp))
-        except TimeoutError:
-            self.request_close(CLOSE_POLICY, WsErrorCode.SLOW_CONSUMER)
-            return
+        tracer = trace.get_tracer("investai.ws")
+        outcome = "error"
+        with tracer.start_as_current_span("ws.auth") as span:
+            span.set_attribute("investai.ws.conn_id", self.conn_id)
+            try:
+                try:
+                    message = await self._receive(self._limits.auth_timeout_seconds)
+                except TimeoutError:
+                    outcome = WsErrorCode.AUTH_REQUIRED.value
+                    self.request_close(CLOSE_UNAUTHORIZED, WsErrorCode.AUTH_REQUIRED)
+                    return
+                if isinstance(message, _Rejection):
+                    if message.error is WsErrorCode.MESSAGE_TOO_LARGE:
+                        outcome = message.error.value
+                        self.request_close(message.code, message.error)
+                    else:
+                        outcome = WsErrorCode.AUTH_REQUIRED.value
+                        self.request_close(CLOSE_UNAUTHORIZED, WsErrorCode.AUTH_REQUIRED)
+                    return
+                token = message.get("token")
+                if message["type"] != "auth" or not isinstance(token, str):
+                    outcome = WsErrorCode.AUTH_REQUIRED.value
+                    self.request_close(CLOSE_UNAUTHORIZED, WsErrorCode.AUTH_REQUIRED)
+                    return
+                result = await _validate_token(token)
+                if isinstance(result, _Rejection):
+                    outcome = result.error.value if result.error is not None else "backend_error"
+                    self.request_close(result.code, result.error)
+                    return
+                span.set_attribute("enduser.id", result.user_id)
+                lease = await self._hub.limiter.acquire(result.user_id, self.conn_id)
+                if lease is None:
+                    self._identity = result
+                    outcome = WsErrorCode.TOO_MANY_CONNECTIONS.value
+                    self.request_close(CLOSE_TOO_MANY, WsErrorCode.TOO_MANY_CONNECTIONS)
+                    return
+                self._identity, self._lease = result, lease
+                self._last_seen = time.monotonic()
+                try:
+                    async with asyncio.timeout(self._limits.send_timeout_seconds):
+                        await self._ws.send_text(auth_ok_frame(result.exp))
+                except TimeoutError:
+                    outcome = WsErrorCode.SLOW_CONSUMER.value
+                    self.request_close(CLOSE_POLICY, WsErrorCode.SLOW_CONSUMER)
+                    return
+                outcome = "ok"
+                logger.info(
+                    "ws_market_authenticated conn_id=%s user_id=%s",
+                    self.conn_id,
+                    result.user_id,
+                )
+            except _ClientGone:
+                outcome = "client_gone"
+                raise
+            finally:
+                span.set_attribute("investai.ws.outcome", outcome)
+        # Spawned outside the span: a task copies the context, and these live as long as the socket.
         self._spawn(self._write_loop(), "writer")
         self._hub.activate(self)
         self._arm_expiry(result.exp)
         self._spawn(self._heartbeat_loop(), "heartbeat")
-        logger.info("ws_market_authenticated conn_id=%s user_id=%s", self.conn_id, result.user_id)
 
     async def _read_loop(self) -> None:
         while not self._close_request.done():

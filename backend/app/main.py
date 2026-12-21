@@ -23,7 +23,15 @@ from app.api.v1.endpoints import ws_market
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, async_engine, init_db
+from app.core.logging import configure_logging
 from app.core.metrics import MetricsMiddleware, default_metrics
+from app.core.telemetry import (
+    configure_telemetry,
+    instrument_fastapi_app,
+    instrument_redis,
+    instrument_sqlalchemy_engine,
+    shutdown_telemetry,
+)
 from app.domain.services.data_freshness import FreshnessPolicy
 from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.infrastructure.cache.market_sync_coordinator import MarketSyncCoordinator
@@ -57,6 +65,10 @@ def _market_freshness_policy() -> FreshnessPolicy:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan context manager for startup and shutdown hooks."""
+    configure_logging("investai-backend")
+    configure_telemetry("investai-backend")
+    instrument_sqlalchemy_engine(async_engine)
+    instrument_redis()
     PublicMarket10YProvider.FRESHNESS_POLICY = _market_freshness_policy()
     # Startup: bring the schema to the latest migration (PostgreSQL or local SQLite)
     await init_db()
@@ -101,6 +113,7 @@ async def lifespan(app: FastAPI):
             await redis_client.aclose()
         # Shutdown: clean disposal of connection pool
         await async_engine.dispose()
+        await shutdown_telemetry()
         multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
         if multiproc_dir and os.path.isdir(multiproc_dir):
             multiprocess.mark_process_dead(os.getpid(), multiproc_dir)
@@ -137,8 +150,13 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Request-ID", "X-Execution-Time-Ms"],
+    expose_headers=["X-Request-ID", "X-Execution-Time-Ms", "X-Trace-ID"],
 )
+
+# Structured JSON logs and OpenTelemetry tracing (L-06, T-1.2.8)
+configure_logging("investai-backend")
+configure_telemetry("investai-backend")
+instrument_fastapi_app(app)
 
 
 @app.exception_handler(StarletteHTTPException)

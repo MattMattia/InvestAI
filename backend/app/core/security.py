@@ -290,7 +290,7 @@ def decode_token(
         )
     except jwt.ExpiredSignatureError as e:
         raise ExpiredTokenError("Token has expired") from e
-    except jwt.PyJWTError as e:
+    except (jwt.PyJWTError, UnicodeError) as e:
         raise InvalidTokenError("Token is invalid or corrupted") from e
 
     try:

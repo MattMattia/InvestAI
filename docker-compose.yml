@@ -23,6 +23,10 @@ x-app-env: &app-env
   USE_SQLITE_FALLBACK: "false"
   # Without it the backend would fall back to localhost (L-05). R21: no password, data_net only.
   REDIS_URL: redis://redis:6379/0
+  # OpenTelemetry defaults to disabled (L-06, T-1.2.8); enable with observability profile.
+  OTEL_EXPORTER: ${OTEL_EXPORTER:-none}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+  OTEL_TRACES_SAMPLER_RATIO: ${OTEL_TRACES_SAMPLER_RATIO:-1.0}
 
 # Pass-through without a value: an unset variable does not reach the container, so Settings
 # keeps its development default (production rejects those defaults).
@@ -88,7 +92,7 @@ x-taskiq-worker: &taskiq-worker
   restart: unless-stopped
   tmpfs:
     - /tmp:size=16m,mode=1777
-  networks: [data_net]
+  networks: [data_net, observability_net]
   healthcheck:
     test: ["CMD", "python", "-m", "app.infrastructure.tasks.healthcheck"]
     interval: 10s
@@ -424,6 +428,20 @@ services:
       resources:
         limits: { cpus: "0.50", memory: 384M }
         reservations: { memory: 128M }
+
+  otel-collector:
+    <<: *security
+    profiles: [observability]
+    image: otel/opentelemetry-collector-contrib:0.128.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yml"]
+    volumes:
+      - ./docker/otel/otel-collector.yml:/etc/otelcol/config.yml:ro
+    networks: [observability_net]
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 256M }
+        reservations: { memory: 64M }
 
 # An inline config rather than an environment-sourced secret: Compose mounts no file at all
 # when the variable is empty or unset, which breaks scraping in development. The trailing

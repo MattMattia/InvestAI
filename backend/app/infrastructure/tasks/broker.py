@@ -20,7 +20,15 @@ from taskiq_redis import RedisAsyncResultBackend, RedisStreamBroker
 
 from app.core import database
 from app.core.config import settings
+from app.core.logging import configure_logging
+from app.core.telemetry import (
+    configure_telemetry,
+    instrument_redis,
+    instrument_sqlalchemy_engine,
+    shutdown_telemetry,
+)
 from app.infrastructure.cache.redis_market_state import build_redis_client
+from app.infrastructure.tasks.telemetry_middleware import OtelTaskiqMiddleware
 
 logger = logging.getLogger("investai.tasks.broker")
 
@@ -42,8 +50,9 @@ def worker_heartbeat_path(pid: int | None = None, directory: Path | None = None)
 
 def build_broker(redis_url: str, *, testing: bool = False) -> AsyncBroker:
     """Bounded Redis Streams broker + JSON result backend (never pickle), or in-memory."""
+    otel_middleware = OtelTaskiqMiddleware()
     if testing:
-        return InMemoryBroker()
+        return InMemoryBroker().with_middlewares(otel_middleware)
     serializer = JSONSerializer()
     result_backend = RedisAsyncResultBackend(
         redis_url=redis_url,
@@ -60,6 +69,7 @@ def build_broker(redis_url: str, *, testing: bool = False) -> AsyncBroker:
         )
         .with_serializer(serializer)
         .with_result_backend(result_backend)
+        .with_middlewares(otel_middleware)
     )
 
 
@@ -89,6 +99,10 @@ def register_worker_hooks(
 
     @target_broker.on_event(TaskiqEvents.WORKER_STARTUP)
     async def _on_worker_startup(state: TaskiqState) -> None:
+        configure_logging("investai-worker")
+        configure_telemetry("investai-worker")
+        instrument_sqlalchemy_engine(database.async_engine)
+        instrument_redis()
         # Reuse the process-wide SQLAlchemy engine and session factory (L-04, I5).
         state.session_factory = database.AsyncSessionLocal
         if create_redis and not isinstance(target_broker, InMemoryBroker):
@@ -112,6 +126,7 @@ def register_worker_hooks(
         if redis_client is not None:
             await redis_client.aclose()
         await database.async_engine.dispose()
+        await shutdown_telemetry()
 
 
 broker = build_broker(settings.REDIS_URL)

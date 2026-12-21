@@ -91,7 +91,10 @@ def build_alembic_config() -> Config:
     """Build the Alembic config from backend/alembic.ini, independent of the current cwd."""
     if not ALEMBIC_INI_PATH.is_file():
         raise RuntimeError(f"Alembic configuration not found at {ALEMBIC_INI_PATH}")
-    return Config(str(ALEMBIC_INI_PATH))
+    config = Config(str(ALEMBIC_INI_PATH))
+    # In-process migrations must not let env.py replace the application's log handlers.
+    config.attributes["configure_logger"] = False
+    return config
 
 
 def acquire_bounded_xact_lock(sync_conn: Connection, key: int, timeout_s: int) -> None:

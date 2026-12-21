@@ -189,6 +189,10 @@ class Settings(BaseSettings):
 
     # Observability & Metrics Scrape Authentication (Módulo 8.3)
     METRICS_SCRAPE_TOKEN: str | None = None
+    # OpenTelemetry tracing (L-06, T-1.2.8). "none" keeps trace IDs in logs with zero network I/O.
+    OTEL_EXPORTER: Literal["none", "console", "otlp"] = "none"
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = "http://otel-collector:4318"
+    OTEL_TRACES_SAMPLER_RATIO: float = Field(default=1.0, ge=0.0, le=1.0)
 
     # SecretVault envelope encryption (L-02). No defaults: the vault fails closed without them.
     # SECRET_VAULT_KEKS: comma-separated "<kek_id>:<base64 32-byte key>" pairs.

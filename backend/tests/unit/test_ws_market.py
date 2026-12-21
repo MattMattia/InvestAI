@@ -335,8 +335,12 @@ class TestAuthentication:
         await _expect_close(ws, 4403, "AUTH_FAILED")
 
     async def test_disallowed_origin_is_rejected_in_the_handshake(
-        self, memory_hub: MarketWebSocketHub
+        self,
+        memory_hub: MarketWebSocketHub,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        # Independent from any local .env value.
+        monkeypatch.setattr(ws_market.settings, "WS_ALLOWED_ORIGINS", [ALLOWED_ORIGIN])
         with pytest.raises(HandshakeRejected):
             await _open(_app(memory_hub), origin="https://evil.example")
 
@@ -349,8 +353,13 @@ class TestAuthentication:
         await ws.disconnect()
 
     async def test_allowed_origin_is_accepted(
-        self, memory_hub: MarketWebSocketHub, users: dict[str, uuid.UUID]
+        self,
+        memory_hub: MarketWebSocketHub,
+        users: dict[str, uuid.UUID],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        # Independent from any local .env value.
+        monkeypatch.setattr(ws_market.settings, "WS_ALLOWED_ORIGINS", [ALLOWED_ORIGIN])
         ws = await _open(_app(memory_hub), _token(users["alice"]), origin=ALLOWED_ORIGIN)
 
         assert (await ws.receive_json())["type"] == "auth.ok"
@@ -536,6 +545,28 @@ class TestLimits:
         await ws.send_text("{not json")
 
         await _expect_close(ws, 1008, "INVALID_MESSAGE")
+
+    @pytest.mark.parametrize(
+        ("raw", "code"),
+        [
+            ("[" * 4000, "AUTH_REQUIRED"),
+            ('{"type":"auth","token":"\\ud800"}', "AUTH_FAILED"),
+        ],
+        ids=["deeply-nested-json", "lone-surrogate-token"],
+    )
+    async def test_hostile_first_message_is_rejected_without_an_internal_error(
+        self,
+        memory_hub: MarketWebSocketHub,
+        caplog: pytest.LogCaptureFixture,
+        raw: str,
+        code: str,
+    ) -> None:
+        ws = await _open(_app(memory_hub))
+
+        await ws.send_text(raw)
+
+        await _expect_close(ws, 4401, code)
+        assert "ws_market_session_failed" not in caplog.text
 
     async def test_message_burst_closes_with_1008(
         self, memory_hub: MarketWebSocketHub, users: dict[str, uuid.UUID]

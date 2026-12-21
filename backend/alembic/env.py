@@ -202,7 +202,11 @@ def _is_alembic_running() -> bool:
 
 if _is_alembic_running():
     _cfg = context.config
-    if _cfg.config_file_name is not None and os.path.exists(_cfg.config_file_name):
+    if (
+        _cfg.attributes.get("configure_logger", True)
+        and _cfg.config_file_name is not None
+        and os.path.exists(_cfg.config_file_name)
+    ):
         fileConfig(_cfg.config_file_name, disable_existing_loggers=False)
 
     if context.is_offline_mode():

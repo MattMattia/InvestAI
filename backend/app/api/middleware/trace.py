@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable
 from contextvars import ContextVar
 
+from opentelemetry import trace
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -36,6 +37,9 @@ class RequestTraceMiddleware(BaseHTTPMiddleware):
         # 2. Registrar en ContextVar y en request.state
         token = request_id_ctx.set(req_id)
         request.state.request_id = req_id
+        span = trace.get_current_span()
+        if span.is_recording():
+            span.set_attribute("investai.request_id", req_id)
 
         # 3. Medir tiempo de ejecución
         start_time = time.perf_counter()
@@ -44,6 +48,9 @@ class RequestTraceMiddleware(BaseHTTPMiddleware):
             execution_time_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
             response.headers["X-Request-ID"] = req_id
             response.headers["X-Execution-Time-Ms"] = str(execution_time_ms)
+            span_ctx = span.get_span_context()
+            if span_ctx.is_valid:
+                response.headers["X-Trace-ID"] = f"{span_ctx.trace_id:032x}"
             return response
         finally:
             request_id_ctx.reset(token)
