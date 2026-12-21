@@ -267,6 +267,11 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
   const activePoint = hoverIndex !== null && points[hoverIndex] ? points[hoverIndex] : null;
   const activeBar = activePoint ? activePoint.bar : convertedBars[convertedBars.length - 1] || null;
 
+  // The header shows the live quote; bar closes only while hovering or without a quote.
+  const quotePrice = Number(quote?.last_price) * fxFactor;
+  const headerPrice =
+    !activePoint && Number.isFinite(quotePrice) && quotePrice > 0 ? quotePrice : activeBar?.close;
+
   const periodChange = firstPrice > 0 ? (lastPrice - firstPrice) / firstPrice : 0;
   const periodMetrics = formatSignedPercent(periodChange);
   const isIntradiary = timeframe === "1D";
@@ -300,20 +305,22 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
             )}
           </div>
 
-          {activeBar && (
+          {headerPrice !== undefined && (
             <div className="flex items-center gap-3 mt-1 font-mono">
               <span className="text-xl font-bold text-slate-100 tabular-nums">
-                {formatMoney(activeBar.close, displayCurrency)}
+                {formatMoney(headerPrice, displayCurrency)}
               </span>
-              <span
-                className={`text-xs font-semibold px-2 py-0.5 rounded-full border ${
-                  isPositive
-                    ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
-                    : "bg-rose-500/15 text-rose-400 border-rose-500/30"
-                }`}
-              >
-                {periodMetrics.text} ({timeframe})
-              </span>
+              {points.length > 0 && (
+                <span
+                  className={`text-xs font-semibold px-2 py-0.5 rounded-full border ${
+                    isPositive
+                      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                      : "bg-rose-500/15 text-rose-400 border-rose-500/30"
+                  }`}
+                >
+                  {periodMetrics.text} ({timeframe})
+                </span>
+              )}
             </div>
           )}
 

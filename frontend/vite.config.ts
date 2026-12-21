@@ -43,6 +43,7 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       "/api": backendProxy,
+      "/ws": { ...backendProxy, ws: true },
       "/health": backendProxy,
       "/ready": backendProxy,
       "/metrics": backendProxy,

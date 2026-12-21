@@ -6,12 +6,15 @@
 
 import { AlertTriangle, Clock } from "lucide-react";
 import type React from "react";
+import { useEffect, useState } from "react";
 import type { DataFreshness } from "@/types/api";
 
 export interface DataFreshnessBannerProps {
   dataFreshness?: DataFreshness;
   lastRealUpdateAt?: string | null;
   ageSeconds?: number | null;
+  /** Client time (ms) when `ageSeconds` was measured, so the age keeps growing. */
+  receivedAt?: number;
   fxDataFreshness?: DataFreshness;
   fxLastRealUpdateAt?: string | null;
   variant?: "banner" | "compact";
@@ -62,6 +65,7 @@ export const DataFreshnessBanner: React.FC<DataFreshnessBannerProps> = ({
   dataFreshness,
   lastRealUpdateAt,
   ageSeconds,
+  receivedAt,
   fxDataFreshness,
   fxLastRealUpdateAt,
   variant = "banner",
@@ -71,11 +75,23 @@ export const DataFreshnessBanner: React.FC<DataFreshnessBannerProps> = ({
   const isDelayed = dataFreshness === "DELAYED";
   const isFxStale = fxDataFreshness === "STALE";
 
-  if (!isStale && !isDelayed && !isFxStale) {
+  const isVisible = isStale || isDelayed || isFxStale;
+
+  // A preserved payload does not change during an outage, so the banner re-renders itself.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!isVisible) return;
+    const timer = setInterval(() => setTick((tick) => tick + 1), 1000);
+    return () => clearInterval(timer);
+  }, [isVisible]);
+
+  if (!isVisible) {
     return null;
   }
 
-  const priceAge = formatFreshnessAge(lastRealUpdateAt, ageSeconds);
+  const elapsedSinceReceipt = receivedAt ? Math.max(0, (Date.now() - receivedAt) / 1000) : 0;
+  const currentAge = typeof ageSeconds === "number" ? ageSeconds + elapsedSinceReceipt : ageSeconds;
+  const priceAge = formatFreshnessAge(lastRealUpdateAt, currentAge);
   const fxAge = formatFreshnessAge(fxLastRealUpdateAt);
 
   if (variant === "compact") {

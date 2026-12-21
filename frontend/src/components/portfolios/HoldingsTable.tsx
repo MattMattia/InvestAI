@@ -23,7 +23,7 @@ interface HoldingsTableProps {
 
 export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
   const holdings: Holding[] = portfolio.holdings || [];
-  const { data: freshness } = useMarketFreshness();
+  const { data: freshness, dataUpdatedAt } = useMarketFreshness();
 
   // Compute total valuation across portfolio for accurate weights
   const totalValuation = useMemo(() => {
@@ -69,6 +69,7 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
             dataFreshness={freshness?.data_freshness}
             lastRealUpdateAt={freshness?.last_real_update_at}
             ageSeconds={freshness?.age_seconds}
+            receivedAt={dataUpdatedAt}
             fxDataFreshness={freshness?.fx_data_freshness}
             fxLastRealUpdateAt={freshness?.fx_last_real_update_at}
             variant="compact"

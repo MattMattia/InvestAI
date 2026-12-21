@@ -124,25 +124,88 @@ function generateRequestId(): string {
   return `req-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 }
 
-// Global Refresh Mutex State
-let isRefreshing = false;
-interface QueueItem {
-  resolve: (value: AxiosResponse | PromiseLike<AxiosResponse>) => void;
-  reject: (reason?: unknown) => void;
-  config: InternalAxiosRequestConfig;
-}
-let failedQueue: QueueItem[] = [];
+// Shared single-flight refresh promise used by both Axios 401 interceptor and WebSocket client.
+let activeRefreshPromise: Promise<string> | null = null;
+const REFRESH_TIMEOUT_MS = 15_000;
 
-function processQueue(error: unknown, token: string | null = null): void {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error);
-    } else if (token) {
-      prom.config.headers.Authorization = `Bearer ${token}`;
-      apiClient(prom.config).then(prom.resolve).catch(prom.reject);
+function isAuthRejection(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) return false;
+  const status = error.response?.status;
+  return status === 401 || status === 403;
+}
+
+/**
+ * Refreshes the access token using a single in-flight request.
+ * Clears tokens only when no refresh token exists or the server rejects it with 401/403.
+ * Network errors, 429, and 5xx preserve the stored session.
+ */
+export function refreshAccessToken(): Promise<string> {
+  if (activeRefreshPromise) {
+    return activeRefreshPromise;
+  }
+
+  const refreshPromise = (async () => {
+    const sentRefreshToken = authStorage.getRefreshToken();
+    if (!sentRefreshToken) {
+      authStorage.clearTokens();
+      throw new ApiError("No refresh token available.", 401, {
+        code: "NO_REFRESH_TOKEN",
+        detail: "No refresh token available.",
+      });
     }
+
+    try {
+      const refreshResponse = await axios.post(
+        `${apiClient.defaults.baseURL}/auth/refresh`,
+        { refresh_token: sentRefreshToken },
+        {
+          headers: {
+            "Content-Type": "application/json",
+            "X-Request-ID": generateRequestId(),
+          },
+          // Every queued caller waits on this request: it must always settle.
+          timeout: REFRESH_TIMEOUT_MS,
+        },
+      );
+
+      const data = refreshResponse.data as Record<string, unknown>;
+      const payloadData =
+        data.data && typeof data.data === "object" ? (data.data as Record<string, unknown>) : data;
+
+      const newAccessToken = String(payloadData.access_token || "");
+      const newRefreshToken = String(payloadData.refresh_token || sentRefreshToken);
+
+      if (!newAccessToken) {
+        throw new Error("Invalid token refresh payload received from backend");
+      }
+
+      // Discard if the user logged out or another tab replaced the refresh token in flight.
+      if (authStorage.getRefreshToken() !== sentRefreshToken) {
+        throw new ApiError("Session changed during token refresh.", 409, {
+          code: "SESSION_CHANGED",
+          detail: "Session changed during token refresh.",
+        });
+      }
+
+      const tokens: AuthTokens = {
+        accessToken: newAccessToken,
+        refreshToken: newRefreshToken,
+      };
+      authStorage.setTokens(tokens);
+      return newAccessToken;
+    } catch (refreshErr) {
+      // A rejection of a superseded token says nothing about the session stored now.
+      if (isAuthRejection(refreshErr) && authStorage.getRefreshToken() === sentRefreshToken) {
+        authStorage.clearTokens();
+      }
+      throw normalizeError(refreshErr);
+    }
+  })().finally(() => {
+    activeRefreshPromise = null;
   });
-  failedQueue = [];
+
+  activeRefreshPromise = refreshPromise;
+  return refreshPromise;
 }
 
 const rawBaseUrl =
@@ -218,67 +281,12 @@ apiClient.interceptors.response.use(
       // Mark request as retried
       originalRequest._retry = true;
 
-      if (isRefreshing) {
-        // Enqueue request until active refresh completes
-        return new Promise<AxiosResponse>((resolve, reject) => {
-          failedQueue.push({ resolve, reject, config: originalRequest });
-        });
-      }
-
-      isRefreshing = true;
-      const currentRefreshToken = authStorage.getRefreshToken();
-
-      if (!currentRefreshToken) {
-        isRefreshing = false;
-        authStorage.clearTokens();
-        return Promise.reject(normalizeError(error));
-      }
-
       try {
-        // Perform atomic refresh using isolated axios instance to prevent interceptor loops
-        const refreshResponse = await axios.post(
-          `${apiClient.defaults.baseURL}/auth/refresh`,
-          { refresh_token: currentRefreshToken },
-          {
-            headers: {
-              "Content-Type": "application/json",
-              "X-Request-ID": generateRequestId(),
-            },
-          },
-        );
-
-        const data = refreshResponse.data as Record<string, unknown>;
-        const payloadData =
-          data.data && typeof data.data === "object"
-            ? (data.data as Record<string, unknown>)
-            : data;
-
-        const newAccessToken = String(payloadData.access_token || "");
-        const newRefreshToken = String(payloadData.refresh_token || currentRefreshToken);
-
-        if (!newAccessToken) {
-          throw new Error("Invalid token refresh payload received from backend");
-        }
-
-        const tokens: AuthTokens = {
-          accessToken: newAccessToken,
-          refreshToken: newRefreshToken,
-        };
-
-        authStorage.setTokens(tokens);
-
-        // Notify and drain all enqueued requests
-        processQueue(null, newAccessToken);
-
-        // Retry original request with newly acquired access token
+        const newAccessToken = await refreshAccessToken();
         originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
         return apiClient(originalRequest);
       } catch (refreshErr) {
-        authStorage.clearTokens();
-        processQueue(refreshErr, null);
         return Promise.reject(normalizeError(refreshErr));
-      } finally {
-        isRefreshing = false;
       }
     }
 

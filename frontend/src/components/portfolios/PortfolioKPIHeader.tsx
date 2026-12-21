@@ -42,7 +42,7 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
   const profile = (portfolio.investor_profile || "MODERATE")
     .toString()
     .toUpperCase() as InvestorProfile;
-  const { data: freshness } = useMarketFreshness();
+  const { data: freshness, dataUpdatedAt } = useMarketFreshness();
 
   const profileBadgeStyle =
     {
@@ -161,6 +161,7 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
         dataFreshness={freshness?.data_freshness}
         lastRealUpdateAt={freshness?.last_real_update_at}
         ageSeconds={freshness?.age_seconds}
+        receivedAt={dataUpdatedAt}
         fxDataFreshness={freshness?.fx_data_freshness}
         fxLastRealUpdateAt={freshness?.fx_last_real_update_at}
         variant="banner"

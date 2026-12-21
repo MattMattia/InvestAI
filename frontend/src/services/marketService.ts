@@ -1,8 +1,7 @@
 /**
  * Market Service for InvestAI Enterprise Frontend.
  * Interacts with FastAPI /api/v1/market endpoints, calculates official BYMA trading
- * schedule in ART (UTC-3), and generates deterministic historical series fallbacks
- * calibrated to realistic Argentine capital market (BYMA) prices.
+ * schedule in ART (UTC-3), and provides a calibrated quote catalog for offline use.
  */
 
 import { apiClient } from "@/lib/apiClient";
@@ -36,6 +35,8 @@ export interface LiveMarketFeedPayload {
   stale_after_seconds?: number;
   delayed_after_seconds?: number;
   age_seconds?: number | null;
+  /** Client time (ms) when `age_seconds` was measured. */
+  received_at?: number;
   fx_data_freshness?: DataFreshness;
   fx_last_real_update_at?: string | null;
 }
@@ -371,100 +372,10 @@ function buildCalibratedQuote(inst: CalibratedInstrumentSeed): MarketQuote {
   };
 }
 
-/**
- * Synchronously generates a calibrated, deterministic OHLCV series for any BYMA ticker
- * and timeframe ('1D', '1W', '1M', '1Y'), anchored so the final bar's close matches
- * the exact live calibrated quote price.
- */
-export function buildDeterministicHistoricalBars(
-  ticker: string,
-  timeframe: "1D" | "1W" | "1M" | "1Y" = "1M",
-): HistoricalBar[] {
-  const cleanTicker = (ticker || "GGAL").trim().toUpperCase();
-  const matchedSeed = CURATED_INSTRUMENTS.find((i) => i.ticker === cleanTicker);
-  const anchorClose = matchedSeed ? matchedSeed.target_price : 1000.0;
-  const baseVolume = matchedSeed
-    ? Math.max(25000, Math.floor(matchedSeed.volume_shares / 18))
-    : 120000;
-
-  const pointsCount =
-    timeframe === "1D" ? 24 : timeframe === "1W" ? 14 : timeframe === "1M" ? 30 : 52;
-
-  const stepVolatility =
-    timeframe === "1D" ? 0.0045 : timeframe === "1W" ? 0.009 : timeframe === "1M" ? 0.014 : 0.022;
-
-  // Deterministic seed from ticker + timeframe
-  let seedHash = 0;
-  const key = `${cleanTicker}:${timeframe}`;
-  for (let i = 0; i < key.length; i++) {
-    seedHash = (seedHash << 5) - seedHash + key.charCodeAt(i);
-    seedHash |= 0;
-  }
-  const phase = (Math.abs(seedHash) % 360) * (Math.PI / 180);
-  const driftBias = ((Math.abs(seedHash) % 100) - 38) * 0.00012;
-
-  // Build relative multipliers backward from the final anchored close price
-  const closes: number[] = new Array(pointsCount + 1);
-  closes[pointsCount] = Number(anchorClose.toFixed(2));
-
-  for (let idx = pointsCount - 1; idx >= 0; idx--) {
-    const wave =
-      Math.sin(idx * 0.65 + phase) * stepVolatility +
-      Math.cos(idx * 0.27 - phase * 0.5) * (stepVolatility * 0.55) +
-      driftBias;
-    const prevClose = closes[idx + 1] / (1 + wave);
-    closes[idx] = Number(Math.max(0.05, prevClose).toFixed(2));
-  }
-
-  const now = new Date();
-  const bars: HistoricalBar[] = [];
-
-  for (let idx = 0; idx <= pointsCount; idx++) {
-    const stepsFromNow = pointsCount - idx;
-    const date = new Date(now);
-
-    if (timeframe === "1D") {
-      date.setMinutes(date.getMinutes() - stepsFromNow * 15);
-    } else if (timeframe === "1W") {
-      date.setHours(date.getHours() - stepsFromNow * 12);
-    } else if (timeframe === "1M") {
-      date.setDate(date.getDate() - stepsFromNow);
-    } else {
-      date.setDate(date.getDate() - stepsFromNow * 7);
-    }
-
-    const close = closes[idx];
-    const open =
-      idx === 0 ? Number((close * (1 - stepVolatility * 0.35)).toFixed(2)) : closes[idx - 1];
-
-    const intrabarSpread = Math.max(
-      Math.abs(close - open) * 0.55,
-      close * (stepVolatility * 0.45),
-      0.01,
-    );
-    const high = Number((Math.max(open, close) + intrabarSpread).toFixed(2));
-    const low = Number(Math.max(0.01, Math.min(open, close) - intrabarSpread).toFixed(2));
-
-    const volMultiplier = 0.65 + Math.abs(Math.sin(idx * 1.13 + phase)) * 0.85;
-    const volume = Math.max(1000, Math.floor(baseVolume * volMultiplier));
-
-    bars.push({
-      timestamp: date.toISOString(),
-      open,
-      high,
-      low,
-      close,
-      volume,
-    });
-  }
-
-  return bars;
-}
-
 export const marketService = {
   /**
    * Returns the complete curated list of BYMA instruments synchronously.
-   * Useful for instant pre-trade selectors and zero-latency chart fallbacks.
+   * Useful for instant pre-trade selectors.
    */
   getCuratedQuotesSync(category?: string): MarketQuote[] {
     const quotes = CURATED_INSTRUMENTS.map(buildCalibratedQuote);
@@ -568,6 +479,7 @@ export const marketService = {
           mep_rate: Number(data.mep_rate) > 0 ? Number(data.mep_rate) : 1581.1,
           data_source: data.data_source || "YAHOO_LIVE",
           updated_at: data.updated_at || new Date().toISOString(),
+          received_at: Date.now(),
           is_market_open:
             typeof data.is_market_open === "boolean" ? data.is_market_open : undefined,
           market_open_time: data.market_open_time || undefined,
@@ -676,32 +588,25 @@ export const marketService = {
   /**
    * Retrieves historical OHLCV bars for any BYMA asset across selectable timeframes:
    * '1D' (intradiary), '1W' (1 week), '1M' (1 month), '1Y' (1 year).
-   * Queries FastAPI backend /api/v1/market/history with real Yahoo Finance .BA bars,
-   * falling back gracefully to deterministic series anchored to the latest price.
+   * Throws when FastAPI /api/v1/market/history has no bars: seed history is never
+   * presented as real, and TanStack Query keeps the last real series.
    */
   async getHistoricalBars(
     ticker: string,
     timeframe: "1D" | "1W" | "1M" | "1Y" = "1M",
   ): Promise<HistoricalBarExtended[]> {
-    try {
-      const clean = (ticker || "GGAL").trim().toUpperCase();
-      const response = await apiClient.get<APIResponse<HistoricalBarExtended[]>>(
-        `/market/history/${encodeURIComponent(clean)}`,
-        {
-          params: { timeframe },
-        },
-      );
-      if (
-        response.data?.data &&
-        Array.isArray(response.data.data) &&
-        response.data.data.length > 0
-      ) {
-        return response.data.data.map(sanitizeBar);
-      }
-    } catch {
-      // Fallback to calibrated deterministic bars
+    const clean = (ticker || "GGAL").trim().toUpperCase();
+    const response = await apiClient.get<APIResponse<HistoricalBarExtended[]>>(
+      `/market/history/${encodeURIComponent(clean)}`,
+      {
+        params: { timeframe },
+      },
+    );
+    const bars = response.data?.data;
+    if (!Array.isArray(bars) || bars.length === 0) {
+      throw new Error(`No historical bars available for ${clean}.`);
     }
-    return buildDeterministicHistoricalBars(ticker, timeframe).map(sanitizeBar);
+    return bars.map(sanitizeBar);
   },
 
   /**

@@ -9,9 +9,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Search, X } from "lucide-react";
 import React, { useMemo, useState } from "react";
 import { OrderExecutionModal } from "@/components/orders/OrderExecutionModal";
+import { useMarketStream } from "@/hooks/useMarketStream";
+import { isRealFeedPayload, mergeMarketSnapshot } from "@/lib/marketStream";
 import { useHashRoute } from "@/lib/navigation";
 import { marketKeys, portfolioKeys } from "@/lib/queryKeys";
-import { marketService } from "@/services/marketService";
+import { type LiveMarketFeedPayload, marketService } from "@/services/marketService";
 import type { MarketQuote } from "@/types/api";
 import { DataFreshnessBanner } from "./DataFreshnessBanner";
 import { type ChartTimeframe, FinancialTimeSeriesChart } from "./FinancialTimeSeriesChart";
@@ -129,13 +131,26 @@ export const MarketDataView: React.FC = () => {
     refetchIntervalInBackground: false,
   });
 
-  // 2. Query the full live feed with 5s continuous polling. No seed initialData: the first
-  // paint shows real quotes (pre-warmed server side and prefetched at app start) or a loader.
-  // Category tabs filter client-side, so the active quote is always the real one.
+  // Real-time WebSocket stream with automatic polling fallback (L-07, T-1.2.12).
+  const { transport, getLastSnapshot, getTransport } = useMarketStream();
+
+  // 2. Query the full live feed: 5s polling when WS is down, 60s reconciliation when WS is active.
+  // Preserves last real payload marked STALE instead of replacing it with CACHE_FALLBACK seeds.
   const feedQuery = useQuery({
     queryKey: marketKeys.quotes("ALL"),
-    queryFn: () => marketService.getLiveMarketFeed("ALL", isRefreshingManual),
-    refetchInterval: 5000,
+    queryFn: async (): Promise<LiveMarketFeedPayload> => {
+      const next = await marketService.getLiveMarketFeed("ALL", isRefreshingManual);
+      const prev = queryClient.getQueryData<LiveMarketFeedPayload>(marketKeys.quotes("ALL"));
+      if (next.data_source === "CACHE_FALLBACK" && isRealFeedPayload(prev)) {
+        return { ...prev, data_freshness: "STALE", fx_data_freshness: "STALE" };
+      }
+      const latestSnapshot = getLastSnapshot();
+      if (getTransport() === "ws" && latestSnapshot && isRealFeedPayload(next)) {
+        return mergeMarketSnapshot(next, latestSnapshot);
+      }
+      return next;
+    },
+    refetchInterval: transport === "ws" ? 60_000 : 5000,
     staleTime: 0,
     refetchIntervalInBackground: true,
   });
@@ -192,8 +207,11 @@ export const MarketDataView: React.FC = () => {
 
   // Active quote data for chart header (real feed only, never a static seed)
   const activeQuote = useMemo(
-    () => (feedQuery.data?.quotes || []).find((q) => q.ticker === activeTicker),
-    [feedQuery.data?.quotes, activeTicker],
+    () =>
+      isRealFeedPayload(feedQuery.data)
+        ? feedQuery.data.quotes.find((q) => q.ticker === activeTicker)
+        : undefined,
+    [feedQuery.data, activeTicker],
   );
 
   // 10-Year Quantitative & Fundamental Metrics for activeTicker
@@ -222,6 +240,7 @@ export const MarketDataView: React.FC = () => {
         dataFreshness={feedQuery.data?.data_freshness}
         lastRealUpdateAt={feedQuery.data?.last_real_update_at}
         ageSeconds={feedQuery.data?.age_seconds}
+        receivedAt={feedQuery.data?.received_at}
         fxDataFreshness={feedQuery.data?.fx_data_freshness}
         fxLastRealUpdateAt={feedQuery.data?.fx_last_real_update_at}
       />
@@ -234,7 +253,8 @@ export const MarketDataView: React.FC = () => {
             <span>Actualizando 5s...</span>
           </div>
         )}
-        {hasRealBars ? (
+        {/* After a failed load the chart renders empty, keeping its timeframe selector. */}
+        {hasRealBars || historyQuery.errorUpdateCount > 0 ? (
           <ChartErrorBoundary key={`${activeTicker}-${timeframe}`}>
             <FinancialTimeSeriesChart
               bars={resolvedBars}

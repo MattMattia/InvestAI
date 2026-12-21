@@ -5,6 +5,7 @@ import {
   type ChartTimeframe,
   FinancialTimeSeriesChart,
 } from "@/components/market/FinancialTimeSeriesChart";
+import { formatMoney } from "@/lib/formatters";
 import { CCL_REFERENCE_RATE } from "@/services/marketService";
 import type { HistoricalBar, MarketQuote } from "@/types/api";
 
@@ -248,5 +249,19 @@ describe("FinancialTimeSeriesChart", () => {
 
     expect(screen.queryByText("Cierre:")).not.toBeInTheDocument();
     expect(screen.getByText("$ 5.200,00")).toBeInTheDocument();
+  });
+
+  it("shows the active quote price in the header, whatever the last bar says", () => {
+    const props = {
+      activeTicker: "GGAL",
+      timeframe: "1M" as const,
+      onTimeframeChange: vi.fn(),
+      quote: makeQuote({ last_price: 30060 }),
+    };
+    const { rerender } = render(<FinancialTimeSeriesChart {...props} bars={SAMPLE_BARS} />);
+    expect(screen.getByText(formatMoney(30060, "ARS"))).toBeInTheDocument();
+
+    rerender(<FinancialTimeSeriesChart {...props} bars={SAMPLE_BARS.slice(0, 2)} />);
+    expect(screen.getByText(formatMoney(30060, "ARS"))).toBeInTheDocument();
   });
 });
