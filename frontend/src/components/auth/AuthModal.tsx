@@ -204,7 +204,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, initialMo
         <form onSubmit={handleSubmit} autoComplete="off" className="p-6 flex flex-col gap-4">
           {/* Error Banner */}
           {errorMessage && (
-            <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-rose-300 text-xs flex items-start gap-2.5">
+            <div
+              role="alert"
+              className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-rose-300 text-xs flex items-start gap-2.5"
+            >
               <AlertCircle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
               <div className="flex-1">
                 <p className="font-semibold">{errorMessage}</p>

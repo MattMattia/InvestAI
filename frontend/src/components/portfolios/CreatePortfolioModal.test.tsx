@@ -47,6 +47,9 @@ describe("CreatePortfolioModal", () => {
     expect(
       await screen.findByText("Por favor ingrese un nombre para la cartera."),
     ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Por favor ingrese un nombre para la cartera.",
+    );
     expect(mockedCreatePortfolio).not.toHaveBeenCalled();
   });
 
@@ -125,6 +128,7 @@ describe("CreatePortfolioModal", () => {
     await user.click(screen.getByRole("button", { name: "Crear Portafolio" }));
 
     expect(await screen.findByText("Error de validación")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Error de validación");
     expect(screen.getByText("cash_balance_ars: Debe ser mayor o igual a cero")).toBeInTheDocument();
   });
 
@@ -153,5 +157,6 @@ describe("CreatePortfolioModal", () => {
     expect(
       screen.queryByText("Por favor ingrese un nombre para la cartera."),
     ).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Cerrar modal" })).toHaveLength(2);
   });
 });

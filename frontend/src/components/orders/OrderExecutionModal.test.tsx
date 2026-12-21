@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { OrderExecutionModal } from "@/components/orders/OrderExecutionModal";
@@ -136,9 +136,13 @@ describe("OrderExecutionModal", () => {
 
     await screen.findByRole("button", { name: /Confirmar Compra/ });
     await user.click(screen.getByRole("button", { name: /VENTA \(ARS\)/ }));
-    const qtyInput = screen.getByLabelText(/Cantidad \(Nominal\)/, { selector: "input" });
-    // Current input coerces empty string to 1 on change, so clear()+type("2") yields 12.
-    fireEvent.change(qtyInput, { target: { value: "2" } });
+    const qtyInput = screen.getByLabelText("Cantidad (Nominal):");
+    await user.clear(qtyInput);
+    expect(qtyInput).toHaveValue(null);
+    expect(screen.getByRole("button", { name: /Confirmar Venta/ })).toBeDisabled();
+
+    await user.type(qtyInput, "2");
+    expect(qtyInput).toHaveValue(2);
 
     await user.click(screen.getByRole("button", { name: /Confirmar Venta/ }));
 
@@ -199,6 +203,7 @@ describe("OrderExecutionModal", () => {
     );
 
     expect(await screen.findByText(/Saldo de caja en ARS insuficiente/)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/Saldo de caja en ARS insuficiente/);
     expect(screen.getByRole("button", { name: /Confirmar Compra/ })).toBeDisabled();
   });
 
@@ -221,6 +226,7 @@ describe("OrderExecutionModal", () => {
     expect(
       await screen.findByText(/Tenencias insuficientes en cartera: posee 5 títulos de GGAL/),
     ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/Tenencias insuficientes en cartera/);
     expect(screen.getByRole("button", { name: /Confirmar Venta/ })).toBeDisabled();
   });
 
@@ -244,5 +250,31 @@ describe("OrderExecutionModal", () => {
     await user.click(submitBtn);
 
     expect(await screen.findByText("Mercado cerrado para esta especie")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Mercado cerrado para esta especie");
   });
+
+  it.each(["", "0", "-3", "2.5"])(
+    "cannot submit quantity '%s', not even with Enter",
+    async (value) => {
+      const user = userEvent.setup();
+      renderWithProviders(
+        <OrderExecutionModal
+          isOpen
+          onClose={vi.fn()}
+          initialTicker="GGAL"
+          initialPrice={1000}
+          initialPortfolioId={basePortfolio.id}
+        />,
+      );
+      const submitBtn = await screen.findByRole("button", { name: /Confirmar Compra/ });
+      const qtyInput = screen.getByLabelText("Cantidad (Nominal):");
+
+      await user.clear(qtyInput);
+      if (value) await user.type(qtyInput, value);
+      await user.type(qtyInput, "{Enter}");
+
+      expect(submitBtn).toBeDisabled();
+      expect(mockedCreateOrder).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -75,7 +75,10 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   );
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
   const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
-  const [quantity, setQuantity] = useState<number>(10);
+  const [quantityInput, setQuantityInput] = useState<string>("10");
+  const parsedQuantity = quantityInput.trim() === "" ? Number.NaN : Number(quantityInput);
+  const isValidQuantity = Number.isInteger(parsedQuantity) && parsedQuantity >= 1;
+  const quantity = isValidQuantity ? parsedQuantity : 0;
   const [customPrice, setCustomPrice] = useState<number | null>(
     initialPrice && initialPrice > 0 ? initialPrice : null,
   );
@@ -221,7 +224,8 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
     return h ? Math.floor(parseDecimalSafe(h.quantity)) : 0;
   }, [detailedPortfolio, activePortfolio, selectedTicker]);
 
-  const hasInsufficientHoldings = side === "SELL" && quantity > currentHoldingShares;
+  const hasInsufficientHoldings =
+    side === "SELL" && isValidQuantity && quantity > currentHoldingShares;
 
   // Cash liquidity check in BUY mode against true native currency balance
   const availableCash = useMemo(() => {
@@ -231,7 +235,8 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
       : parseDecimalSafe(activePortfolio.cash_balance_usd);
   }, [activePortfolio, currency]);
 
-  const hasInsufficientCash = side === "BUY" && breakdown.netTotal > availableCash;
+  const hasInsufficientCash =
+    side === "BUY" && isValidQuantity && breakdown.netTotal > availableCash;
 
   // Mutation
   const orderMutation = useMutation({
@@ -266,7 +271,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canTrade || !activePortfolio) return;
-    if (!Number.isInteger(quantity) || quantity <= 0) {
+    if (!isValidQuantity) {
       setSubmitError("La cantidad debe ser un entero estrictamente positivo.");
       return;
     }
@@ -601,11 +606,13 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
 
                 {/* Quantity + Quick Fill Buttons on SELL */}
                 <div className="space-y-1">
-                  <label
-                    htmlFor={`${modalId}-quantity`}
-                    className="text-[11px] font-medium text-slate-400 font-mono flex items-center justify-between"
-                  >
-                    <span>Cantidad (Nominal):</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor={`${modalId}-quantity`}
+                      className="text-[11px] font-medium text-slate-400 font-mono"
+                    >
+                      Cantidad (Nominal):
+                    </label>
                     {side === "SELL" && currentHoldingShares > 0 && (
                       <div className="flex items-center gap-1">
                         {[
@@ -618,7 +625,9 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                             key={btn.label}
                             type="button"
                             onClick={() =>
-                              setQuantity(Math.max(1, Math.floor(currentHoldingShares * btn.pct)))
+                              setQuantityInput(
+                                String(Math.max(1, Math.floor(currentHoldingShares * btn.pct))),
+                              )
                             }
                             className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-sky-500/20 text-[9px] text-sky-400 border border-slate-700 transition-colors"
                           >
@@ -627,14 +636,14 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                         ))}
                       </div>
                     )}
-                  </label>
+                  </div>
                   <input
                     id={`${modalId}-quantity`}
                     type="number"
                     min="1"
                     step="1"
-                    value={quantity}
-                    onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value) || 1))}
+                    value={quantityInput}
+                    onChange={(e) => setQuantityInput(e.target.value)}
                     disabled={!canTrade || orderMutation.isPending}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:ring-1 focus:ring-sky-500"
                   />
@@ -763,7 +772,10 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
               )}
 
               {hasInsufficientHoldings && (
-                <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/50 flex items-center gap-2 text-xs text-rose-300">
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/50 flex items-center gap-2 text-xs text-rose-300"
+                >
                   <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
                   <span>
                     Tenencias insuficientes en cartera: posee {currentHoldingShares} títulos de{" "}
@@ -773,7 +785,10 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
               )}
 
               {hasInsufficientCash && (
-                <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/50 flex items-center gap-2 text-xs text-rose-300">
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/50 flex items-center gap-2 text-xs text-rose-300"
+                >
                   <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
                   <span>
                     Saldo de caja en {currency} insuficiente: dispone de{" "}
@@ -784,7 +799,10 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
               )}
 
               {submitError && (
-                <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-800/60 text-xs text-rose-300 flex items-center gap-2">
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-950/50 border border-rose-800/60 text-xs text-rose-300 flex items-center gap-2"
+                >
                   <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
                   <span>{submitError}</span>
                 </div>
@@ -805,6 +823,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   disabled={
                     !canTrade ||
                     orderMutation.isPending ||
+                    !isValidQuantity ||
                     !hasValidPrice ||
                     hasInsufficientHoldings ||
                     hasInsufficientCash
@@ -812,6 +831,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   className={`px-5 py-2.5 rounded-xl text-xs font-semibold shadow-lg transition-all flex items-center gap-2 ${
                     !canTrade ||
                     orderMutation.isPending ||
+                    !isValidQuantity ||
                     !hasValidPrice ||
                     hasInsufficientHoldings ||
                     hasInsufficientCash

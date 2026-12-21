@@ -46,6 +46,7 @@ describe("AuthModal", () => {
     await user.click(screen.getByRole("button", { name: "Acceder a la Plataforma" }));
 
     expect(await screen.findByText("Credenciales inválidas")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Credenciales inválidas");
     expect(screen.getByText(/Formato no válido/)).toBeInTheDocument();
   });
 

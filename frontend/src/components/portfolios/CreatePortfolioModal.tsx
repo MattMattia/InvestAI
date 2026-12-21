@@ -114,6 +114,7 @@ export const CreatePortfolioModal: React.FC<CreatePortfolioModalProps> = ({ isOp
           <button
             type="button"
             onClick={onClose}
+            aria-label="Cerrar modal"
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
           >
             <X className="h-5 w-5" />
@@ -122,7 +123,10 @@ export const CreatePortfolioModal: React.FC<CreatePortfolioModalProps> = ({ isOp
 
         {/* Global Error Banner */}
         {errorMessage && (
-          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5">
+          <div
+            role="alert"
+            className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5"
+          >
             <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
             <div className="flex-1 space-y-1">
               <span className="font-semibold block">{errorMessage}</span>
