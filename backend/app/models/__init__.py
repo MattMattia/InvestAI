@@ -3,6 +3,12 @@
 from app.infrastructure.db.models.market_data import MarketBarModel
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
+from app.models.organization import (
+    MembershipStatus,
+    OrganizationModel,
+    OrgMembershipModel,
+    OrgRole,
+)
 from app.models.portfolio import PortfolioModel
 from app.models.rebalance_order import RebalanceOrderModel
 from app.models.risk_audit import RiskAuditSnapshotModel
@@ -14,6 +20,10 @@ AuditLogModel = RiskAuditSnapshotModel
 
 __all__ = [
     "UserModel",
+    "OrganizationModel",
+    "OrgMembershipModel",
+    "OrgRole",
+    "MembershipStatus",
     "AssetModel",
     "PortfolioModel",
     "HoldingModel",

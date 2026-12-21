@@ -67,9 +67,15 @@ class Base(DeclarativeBase):
 
 ALEMBIC_INI_PATH: Path = Path(__file__).resolve().parents[2] / "alembic.ini"
 BASELINE_REVISION: str = "001_initial_schema"
-# Columns added by revisions after BASELINE_REVISION so unversioned 001 databases can still be adopted.
+# Tables and columns added by revisions after BASELINE_REVISION so unversioned 001 databases can
+# still be adopted. Each new revision adding tables or columns must extend these sets.
+LEGACY_POST_BASELINE_TABLES: frozenset[str] = frozenset({"organizations", "org_memberships"})
 LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
-    {("rebalance_orders", "currency")}
+    {
+        ("rebalance_orders", "currency"),
+        ("portfolios", "organization_id"),
+        ("risk_audit_snapshots", "organization_id"),
+    }
 )
 
 # PostgreSQL advisory lock keys (L-04, D2). They must differ: stamp/upgrade open their own
@@ -127,6 +133,8 @@ def _legacy_schema_drift(sync_conn: Connection) -> list[str] | None:
     for diff in compare_metadata(MigrationContext.configure(sync_conn), Base.metadata):
         if isinstance(diff, tuple) and diff[0] in structural_ops:
             if diff[0] in ("add_table", "remove_table"):
+                if diff[0] == "add_table" and diff[1].name in LEGACY_POST_BASELINE_TABLES:
+                    continue
                 drift.append(f"{diff[0]} {diff[1].name}")
             else:
                 if (

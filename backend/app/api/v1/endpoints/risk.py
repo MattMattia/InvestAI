@@ -94,6 +94,7 @@ async def evaluate_portfolio_risk(
 
     snapshot = RiskAuditSnapshotModel(
         portfolio_id=portfolio_model.id,
+        organization_id=portfolio_model.organization_id,
         compliance_status=report.compliance_status.value,
         total_rules_evaluated=report.total_rules_evaluated,
         critical_alerts_count=report.critical_alerts_count,

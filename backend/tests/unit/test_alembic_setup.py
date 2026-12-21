@@ -235,6 +235,9 @@ class TestAlembicSetup(unittest.TestCase):
         # 1. SQLite dialect -> render_as_batch=True
         mock_sqlite_conn = MagicMock()
         mock_sqlite_conn.dialect.name = "sqlite"
+        mock_sqlite_conn.in_transaction.return_value = False
+        mock_sqlite_conn.execute.return_value.scalar.return_value = 0
+        mock_sqlite_conn.execute.return_value.fetchall.return_value = []
         del mock_sqlite_conn.run_sync  # synchronous connection
 
         cfg_sqlite = Config()
@@ -282,6 +285,40 @@ class TestAlembicSetup(unittest.TestCase):
             self.assertIs(kwargs["connection"], mock_pg_conn)
             self.assertFalse(kwargs["render_as_batch"])
             mock_run_mig.assert_called_once()
+
+    def test_sqlite_pragma_restore_failure_does_not_hide_migration_error(self) -> None:
+        """The migration error reaches the caller even if restoring PRAGMA foreign_keys fails."""
+        conn = MagicMock()
+        conn.dialect.name = "sqlite"
+        conn.in_transaction.return_value = False
+        migration_failed = False
+
+        def _execute(statement: Any, *_args: Any) -> MagicMock:
+            if migration_failed:
+                raise OSError("connection lost")
+            result = MagicMock()
+            result.scalar.return_value = 0
+            result.fetchall.return_value = []
+            return result
+
+        def _fail_migration() -> None:
+            nonlocal migration_failed
+            migration_failed = True
+            raise ValueError("original migration error")
+
+        conn.execute.side_effect = _execute
+        with (
+            patch.object(context, "configure"),
+            patch.object(context, "begin_transaction") as mock_begin_tx,
+            patch.object(context, "run_migrations", side_effect=_fail_migration),
+        ):
+            mock_begin_tx.return_value.__enter__ = MagicMock()
+            mock_begin_tx.return_value.__exit__ = MagicMock(return_value=None)
+            with (
+                self.assertLogs("alembic.env", level="ERROR"),
+                self.assertRaisesRegex(ValueError, "original migration error"),
+            ):
+                alembic_env.do_run_migrations(conn)
 
     def test_run_migrations_online_async_engine_works_inside_running_event_loop_and_disposes_on_error(
         self,

@@ -53,6 +53,7 @@ from app.models.user import UserModel
 from app.schemas.envelope import APIErrorResponse, APIResponse
 from app.schemas.ingestion import IngestionReportSummary
 from app.services.portfolio_reconciliation_service import PortfolioReconciliationService
+from app.services.portfolio_service import retail_portfolio_scope
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -253,7 +254,8 @@ async def upload_broker_report(
 
     # Early Anti-IDOR / BOLA check prior to CPU/memory-intensive parsing
     stmt = select(PortfolioModel.id, PortfolioModel.user_id).where(
-        PortfolioModel.id == effective_portfolio_id
+        PortfolioModel.id == effective_portfolio_id,
+        retail_portfolio_scope(),
     )
     portfolio_row = (await db.execute(stmt)).first()
     if portfolio_row is None or str(portfolio_row.user_id) != str(current_user.id):

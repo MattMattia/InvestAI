@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
 
-HEAD_REVISION = "002_monetary_numeric_20_8"
+HEAD_REVISION = "003_b2b_organizations"
 
 
 @pytest.fixture
@@ -76,9 +76,33 @@ async def test_legacy_create_all_database_in_sync_is_stamped(sqlite_target: Path
     await init_db()
 
     assert _version(sqlite_target) == [HEAD_REVISION]
+    assert {"organizations", "org_memberships"} <= _tables(sqlite_target)
     with sqlite3.connect(sqlite_target) as conn:
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(rebalance_orders)").fetchall()}
-    assert "currency" in cols
+        order_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(rebalance_orders)").fetchall()
+        }
+        portfolio_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(portfolios)").fetchall()
+        }
+        snapshot_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(risk_audit_snapshots)").fetchall()
+        }
+    assert "currency" in order_cols
+    assert "organization_id" in portfolio_cols
+    assert "organization_id" in snapshot_cols
+
+
+async def test_legacy_unversioned_database_with_preexisting_org_table_fails_visibly(
+    sqlite_target: Path,
+):
+    cfg = database.build_alembic_config()
+    alembic_command.upgrade(cfg, HEAD_REVISION)
+    with sqlite3.connect(sqlite_target) as conn:
+        conn.execute("DROP TABLE alembic_version")
+        conn.commit()
+
+    with pytest.raises(Exception, match="already exists"):
+        await init_db()
 
 
 async def test_legacy_database_with_drift_fails_fast_without_mutation(sqlite_target: Path):

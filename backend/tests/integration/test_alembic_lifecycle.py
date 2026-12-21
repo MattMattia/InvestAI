@@ -53,6 +53,8 @@ from sqlalchemy.pool import NullPool
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 _DOMAIN_TABLES = {
     "users",
+    "organizations",
+    "org_memberships",
     "assets",
     "portfolios",
     "market_bars",
@@ -642,7 +644,6 @@ def test_postgres_002_preflight_backfill_and_reversibility() -> None:
 
         asyncio.run(_query(_fix_cash))
         command.upgrade(cfg, "002_monetary_numeric_20_8")
-        command.check(cfg)  # Zero-Drift check on PostgreSQL 16
 
         async def _verify_002(conn: asyncpg.Connection) -> dict[str, Any]:
             col_info = await conn.fetchrow(

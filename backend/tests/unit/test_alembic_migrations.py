@@ -36,7 +36,11 @@ class TestAlembicMigrations(unittest.TestCase):
         cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
         script_dir = ScriptDirectory.from_config(cfg)
         head_rev = script_dir.get_current_head()
-        self.assertEqual(head_rev, "002_monetary_numeric_20_8")
+        self.assertEqual(head_rev, "003_b2b_organizations")
+
+        rev_003 = script_dir.get_revision("003_b2b_organizations")
+        self.assertIsNotNone(rev_003)
+        self.assertEqual(rev_003.down_revision, "002_monetary_numeric_20_8")
 
         rev_002 = script_dir.get_revision("002_monetary_numeric_20_8")
         self.assertIsNotNone(rev_002)
@@ -164,6 +168,8 @@ class TestAlembicMigrations(unittest.TestCase):
                     expected_tables = {
                         "alembic_version",
                         "users",
+                        "organizations",
+                        "org_memberships",
                         "assets",
                         "portfolios",
                         "market_bars",
@@ -228,6 +234,8 @@ class TestAlembicMigrations(unittest.TestCase):
                     inspector = sa.inspect(conn)
                     domain_tables = [
                         "users",
+                        "organizations",
+                        "org_memberships",
                         "assets",
                         "portfolios",
                         "market_bars",
@@ -288,6 +296,8 @@ class TestAlembicMigrations(unittest.TestCase):
 
             domain_tables = {
                 "users",
+                "organizations",
+                "org_memberships",
                 "assets",
                 "portfolios",
                 "market_bars",
@@ -342,6 +352,8 @@ class TestAlembicMigrations(unittest.TestCase):
 
         domain_tables = [
             "users",
+            "organizations",
+            "org_memberships",
             "assets",
             "portfolios",
             "market_bars",
@@ -363,3 +375,4 @@ class TestAlembicMigrations(unittest.TestCase):
         # Alembic version metadata
         self.assertIn("001_initial_schema", sql_script)
         self.assertIn("002_monetary_numeric_20_8", sql_script)
+        self.assertIn("003_b2b_organizations", sql_script)

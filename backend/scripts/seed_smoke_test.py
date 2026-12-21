@@ -21,6 +21,7 @@ from app.core.security import get_password_hash
 from app.domain.services.market_data_provider import infer_instrument_metadata
 from app.models import AssetModel, HoldingModel, PortfolioModel, UserModel
 from app.schemas.user import UserRole
+from app.services.portfolio_service import retail_portfolio_scope
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("investai.seed")
@@ -397,6 +398,7 @@ async def seed_demo_data() -> None:
         stmt = select(PortfolioModel).where(
             PortfolioModel.user_id == user_id_str,
             PortfolioModel.name == DEMO_PORTFOLIO_NAME,
+            retail_portfolio_scope(),
         )
         result = await session.execute(stmt)
         portfolio = result.scalar_one_or_none()

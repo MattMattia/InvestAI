@@ -7,7 +7,9 @@ declarative naming convention governance, and event-loop-safe execution.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from logging.config import fileConfig
 from typing import Any
@@ -17,8 +19,10 @@ from alembic import context
 from alembic.config import Config
 from app.core.config import settings
 from app.core.database import MIGRATION_LOCK_KEY, Base, acquire_bounded_xact_lock
-from sqlalchemy import Connection, pool
+from sqlalchemy import Connection, column, literal_column, pool, select, table, text
 from sqlalchemy.ext.asyncio import async_engine_from_config
+
+logger = logging.getLogger("alembic.env")
 
 PLACEHOLDER_DB_URL: str = "driver://user:pass@localhost/dbname"
 
@@ -79,27 +83,141 @@ def resolve_alembic_database_url(alembic_cfg: Config | None = None) -> str:
     return normalized
 
 
+def _sqlite_foreign_key_violations(connection: Connection) -> Counter[str]:
+    """
+    Count foreign key violations under an identity that survives a migration.
+
+    PRAGMA foreign_key_check reports implicit rowids and constraint positions, and both change
+    when batch_alter_table rebuilds a table. Each violation is therefore described by its primary
+    key and its foreign key columns, so runs before and after the migration are comparable.
+    """
+    rows = connection.execute(text("PRAGMA foreign_key_check")).fetchall()
+    quote = connection.dialect.identifier_preparer.quote_identifier
+    pk_columns: dict[str, list[str]] = {}
+    fk_columns: dict[tuple[str, int], list[str]] = {}
+    for table_name in {row[0] for row in rows}:
+        info = connection.execute(text(f"PRAGMA table_info({quote(table_name)})")).fetchall()
+        pk_columns[table_name] = [c[1] for c in sorted(info, key=lambda c: c[5]) if c[5]]
+        fks = connection.execute(text(f"PRAGMA foreign_key_list({quote(table_name)})")).fetchall()
+        for fk in sorted(fks, key=lambda fk: (fk[0], fk[1])):
+            fk_columns.setdefault((table_name, fk[0]), []).append(fk[3])
+
+    violations: Counter[str] = Counter()
+    for table_name, rowid, parent, fk_id in rows:
+        columns = pk_columns[table_name]
+        key: tuple[Any, ...] | None = None
+        if rowid is not None and columns:  # rowid is NULL in WITHOUT ROWID tables
+            pk_query = (
+                select(*(column(name) for name in columns))
+                .select_from(table(table_name))
+                .where(literal_column("rowid") == rowid)
+            )
+            key = tuple(connection.execute(pk_query).one())
+        fk_label = ", ".join(fk_columns[table_name, fk_id])
+        violations[f"{table_name}{key} ({fk_label}) -> {parent}"] += 1
+    return violations
+
+
+def _summarize_violations(violations: Counter[str], limit: int = 20) -> str:
+    listed = sorted(violations.elements())
+    suffix = f" and {len(listed) - limit} more" if len(listed) > limit else ""
+    return "; ".join(listed[:limit]) + suffix
+
+
+def _restore_sqlite_foreign_keys(connection: Connection, enabled: bool) -> None:
+    """Restore PRAGMA foreign_keys outside any transaction, where SQLite would ignore it."""
+    if connection.in_transaction():
+        connection.rollback()
+    connection.execute(text(f"PRAGMA foreign_keys={'ON' if enabled else 'OFF'}"))
+    connection.commit()
+
+
 def do_run_migrations(connection: Connection) -> None:
     """
     Configure migration context and execute pending revision steps inside a transaction.
     Enables render_as_batch=True for SQLite dialects to support table alterations.
     """
     is_sqlite = connection.dialect.name == "sqlite"
-    context.configure(
-        connection=connection,
-        target_metadata=target_metadata,
-        compare_type=True,
-        compare_server_default=True,
-        render_as_batch=is_sqlite,
-    )
+    if not is_sqlite:
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+            compare_server_default=True,
+            render_as_batch=False,
+        )
 
-    with context.begin_transaction():
-        if connection.dialect.name == "postgresql":
-            # Serializes every online run (CLI, migrator, init_db); released on commit (L-04, I4).
-            acquire_bounded_xact_lock(
-                connection, MIGRATION_LOCK_KEY, settings.MIGRATION_LOCK_TIMEOUT_SECONDS
+        with context.begin_transaction():
+            if connection.dialect.name == "postgresql":
+                # Serializes every online run (CLI, migrator, init_db); released on commit (L-04, I4).
+                acquire_bounded_xact_lock(
+                    connection, MIGRATION_LOCK_KEY, settings.MIGRATION_LOCK_TIMEOUT_SECONDS
+                )
+            context.run_migrations()
+        return
+
+    # SQLite batch_alter_table drops and recreates tables; with PRAGMA foreign_keys=ON,
+    # DROP TABLE triggers ON DELETE CASCADE and silently deletes child rows (L-36, spec 02 §4).
+    if connection.in_transaction():
+        raise RuntimeError(
+            "SQLite migrations require a connection with no open transaction so "
+            "PRAGMA foreign_keys can be disabled safely."
+        )
+
+    original_fk = connection.execute(text("PRAGMA foreign_keys")).scalar()
+    connection.commit()
+
+    try:
+        connection.execute(text("PRAGMA foreign_keys=OFF"))
+        connection.commit()
+
+        current_fk = connection.execute(text("PRAGMA foreign_keys")).scalar()
+        connection.commit()
+        if current_fk != 0:
+            raise RuntimeError(
+                f"Failed to disable SQLite PRAGMA foreign_keys before migration "
+                f"(expected 0, got {current_fk!r})."
             )
-        context.run_migrations()
+
+        # The app never enables foreign_keys on SQLite, so orphans may predate this run. They are
+        # reported but do not block it; only violations introduced by the migrations fail.
+        preexisting = _sqlite_foreign_key_violations(connection)
+        connection.commit()
+        if preexisting:
+            logger.warning(
+                "SQLite database already holds %d foreign key violation(s) not caused by this run: %s",
+                preexisting.total(),
+                _summarize_violations(preexisting),
+            )
+
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+            compare_server_default=True,
+            render_as_batch=True,
+        )
+
+        with context.begin_transaction():
+            context.run_migrations()
+
+        introduced = _sqlite_foreign_key_violations(connection) - preexisting
+        connection.commit()
+        if introduced:
+            raise RuntimeError(
+                f"SQLite PRAGMA foreign_key_check failed: this migration run introduced "
+                f"{introduced.total()} violation(s): {_summarize_violations(introduced)}. "
+                "The schema changes are already committed; restore a copy of the database file "
+                "taken before the migration."
+            )
+    except BaseException:
+        try:
+            _restore_sqlite_foreign_keys(connection, bool(original_fk))
+        except Exception:
+            # Logged, not raised: the original migration error must reach the caller.
+            logger.exception("Could not restore SQLite PRAGMA foreign_keys after a failed run")
+        raise
+    _restore_sqlite_foreign_keys(connection, bool(original_fk))
 
 
 def run_migrations_offline(alembic_cfg: Config | None = None) -> None:

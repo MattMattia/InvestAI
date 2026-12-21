@@ -2,7 +2,7 @@ import uuid
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -19,6 +19,11 @@ from app.schemas.user import UserRole
 _TWO_DP = Decimal("0.01")
 _HUNDRED = Decimal("100")
 _ZERO = Decimal("0")
+
+
+def retail_portfolio_scope() -> ColumnElement[bool]:
+    """Bridge guard restricting retail endpoints to personal portfolios (L-36, T-6.1.2)."""
+    return PortfolioModel.organization_id.is_(None)
 
 
 async def get_user_portfolio_or_404(
@@ -45,7 +50,7 @@ async def get_user_portfolio_or_404(
 
     stmt = (
         select(PortfolioModel)
-        .where(PortfolioModel.id == str(portfolio_id))
+        .where(PortfolioModel.id == str(portfolio_id), retail_portfolio_scope())
         .options(selectinload(PortfolioModel.holdings).selectinload(HoldingModel.asset))
     )
     result = await db.execute(stmt)

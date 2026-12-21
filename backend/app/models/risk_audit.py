@@ -2,7 +2,16 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -14,6 +23,20 @@ if TYPE_CHECKING:
 
 class RiskAuditSnapshotModel(Base):
     __tablename__ = "risk_audit_snapshots"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "portfolio_id"],
+            ["portfolios.organization_id", "portfolios.id"],
+            ondelete="CASCADE",
+            name="fk_risk_audit_snapshots_org_portfolio",
+        ),
+        Index(
+            "ix_risk_audit_snapshots_org_portfolio_created",
+            "organization_id",
+            "portfolio_id",
+            "created_at",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36),
@@ -25,6 +48,11 @@ class RiskAuditSnapshotModel(Base):
         ForeignKey("portfolios.id", ondelete="CASCADE"),
         index=True,
         nullable=False,
+    )
+    organization_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=True,
     )
     compliance_status: Mapped[str] = mapped_column(
         String(50),
@@ -61,4 +89,5 @@ class RiskAuditSnapshotModel(Base):
     portfolio: Mapped["PortfolioModel"] = relationship(
         "PortfolioModel",
         back_populates="risk_snapshots",
+        foreign_keys=[portfolio_id],
     )

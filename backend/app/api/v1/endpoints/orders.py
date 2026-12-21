@@ -52,6 +52,7 @@ from app.schemas.user import UserRole
 from app.services.portfolio_service import (
     ensure_asset,
     get_user_portfolio_or_404,
+    retail_portfolio_scope,
 )
 
 router = APIRouter()
@@ -230,8 +231,10 @@ async def list_orders(
             .order_by(RebalanceOrderModel.created_at.desc())
         )
     else:
-        stmt = select(RebalanceOrderModel).join(
-            PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id
+        stmt = (
+            select(RebalanceOrderModel)
+            .join(PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
+            .where(retail_portfolio_scope())
         )
         if not _is_admin_user(current_user):
             stmt = stmt.where(PortfolioModel.user_id == str(current_user.id))
@@ -315,7 +318,8 @@ async def get_order(
     """
     stmt = (
         select(RebalanceOrderModel)
-        .where(RebalanceOrderModel.id == str(order_id))
+        .join(PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
+        .where(RebalanceOrderModel.id == str(order_id), retail_portfolio_scope())
         .options(selectinload(RebalanceOrderModel.portfolio))
     )
     result = await db.execute(stmt)
@@ -351,7 +355,8 @@ async def transition_order_state(
     """
     stmt = (
         select(RebalanceOrderModel)
-        .where(RebalanceOrderModel.id == str(order_id))
+        .join(PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
+        .where(RebalanceOrderModel.id == str(order_id), retail_portfolio_scope())
         .options(selectinload(RebalanceOrderModel.portfolio))
     )
     result = await db.execute(stmt)
@@ -428,7 +433,8 @@ async def execute_order(
     """
     stmt = (
         select(RebalanceOrderModel)
-        .where(RebalanceOrderModel.id == str(order_id))
+        .join(PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
+        .where(RebalanceOrderModel.id == str(order_id), retail_portfolio_scope())
         .options(selectinload(RebalanceOrderModel.portfolio))
     )
     result = await db.execute(stmt)
@@ -479,7 +485,8 @@ async def cancel_order(
     """
     stmt = (
         select(RebalanceOrderModel)
-        .where(RebalanceOrderModel.id == str(order_id))
+        .join(PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
+        .where(RebalanceOrderModel.id == str(order_id), retail_portfolio_scope())
         .options(selectinload(RebalanceOrderModel.portfolio))
     )
     result = await db.execute(stmt)

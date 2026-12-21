@@ -3,7 +3,14 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -18,6 +25,17 @@ if TYPE_CHECKING:
 
 class PortfolioModel(Base):
     __tablename__ = "portfolios"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "id", name="uq_portfolios_org_id"),
+        ForeignKeyConstraint(
+            ["organization_id", "user_id"],
+            ["org_memberships.organization_id", "org_memberships.user_id"],
+            ondelete="RESTRICT",
+            name="fk_portfolios_org_user_membership",
+        ),
+        Index("ix_portfolios_org_user", "organization_id", "user_id"),
+        Index("ix_portfolios_org_updated_at", "organization_id", "updated_at"),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36),
@@ -29,6 +47,11 @@ class PortfolioModel(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
         nullable=False,
+    )
+    organization_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=True,
     )
     name: Mapped[str] = mapped_column(
         String(255),
@@ -73,6 +96,7 @@ class PortfolioModel(Base):
     risk_snapshots: Mapped[list["RiskAuditSnapshotModel"]] = relationship(
         "RiskAuditSnapshotModel",
         back_populates="portfolio",
+        foreign_keys="RiskAuditSnapshotModel.portfolio_id",
         cascade="all, delete-orphan",
     )
     rebalance_orders: Mapped[list["RebalanceOrderModel"]] = relationship(

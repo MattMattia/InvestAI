@@ -26,6 +26,7 @@ from app.services.portfolio_service import (
     build_portfolio_response,
     ensure_asset,
     get_user_portfolio_or_404,
+    retail_portfolio_scope,
 )
 
 router = APIRouter()
@@ -49,8 +50,10 @@ async def list_portfolios(
         if isinstance(current_user.role, UserRole)
         else str(current_user.role)
     )
-    stmt = select(PortfolioModel).options(
-        selectinload(PortfolioModel.holdings).selectinload(HoldingModel.asset)
+    stmt = (
+        select(PortfolioModel)
+        .where(retail_portfolio_scope())
+        .options(selectinload(PortfolioModel.holdings).selectinload(HoldingModel.asset))
     )
     if role_val != UserRole.ADMIN.value:
         stmt = stmt.where(PortfolioModel.user_id == str(current_user.id))

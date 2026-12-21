@@ -29,6 +29,7 @@ from app.domain.services.portfolio_reconciliation import (
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
+from app.services.portfolio_service import retail_portfolio_scope
 
 
 def _index_holdings_by_ticker(holdings: Sequence[HoldingModel]) -> dict[str, HoldingModel]:
@@ -92,7 +93,7 @@ class PortfolioReconciliationService:
         """Load the portfolio with holdings and assets, enforcing anti-IDOR ownership."""
         stmt = (
             select(PortfolioModel)
-            .where(PortfolioModel.id == str(portfolio_id))
+            .where(PortfolioModel.id == str(portfolio_id), retail_portfolio_scope())
             .options(selectinload(PortfolioModel.holdings).selectinload(HoldingModel.asset))
         )
         result = await db.execute(stmt)
