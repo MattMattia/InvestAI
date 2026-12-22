@@ -25,6 +25,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
+from app.domain.services.session_manager import (
+    MarketCalendarId,
+    MultiCalendarSessionManager,
+)
 from app.domain.services.tolerance_band_rebalancer import (
     AssetTargetBandSpec,
     RebalancePositionInput,
@@ -320,64 +324,35 @@ class BYMACalendarService:
     """
     Argentine financial market calendar tracking BYMA trading days, weekends,
     canonical national holidays, and Buenos Aires market timezone.
+
+    Delegates trading-day checks to MultiCalendarSessionManager while preserving
+    support for caller-supplied custom_holidays.
     """
 
-    _FIXED_HOLIDAYS: frozenset[tuple[int, int]] = frozenset(
-        {
-            (1, 1),  # Año Nuevo
-            (3, 24),  # Día Nacional de la Memoria por la Verdad y la Justicia
-            (4, 2),  # Día del Veterano y de los Caídos en la Guerra de Malvinas
-            (5, 1),  # Día del Trabajador
-            (5, 25),  # Día de la Revolución de Mayo
-            (6, 17),  # Paso a la Inmortalidad del Gral. Don Martín Miguel de Güemes
-            (6, 20),  # Paso a la Inmortalidad del Gral. Manuel Belgrano / Día de la Bandera
-            (7, 9),  # Día de la Independencia
-            (8, 17),  # Paso a la Inmortalidad del Gral. José de San Martín
-            (10, 12),  # Día del Respeto a la Diversidad Cultural
-            (11, 20),  # Día de la Soberanía Nacional
-            (12, 8),  # Inmaculada Concepción de María
-            (12, 25),  # Navidad
-        }
-    )
-
-    _KNOWN_VARIABLE_HOLIDAYS: frozenset[date] = frozenset(
-        {
-            # 2024
-            date(2024, 2, 12),
-            date(2024, 2, 13),
-            date(2024, 3, 29),
-            # 2025
-            date(2025, 3, 3),
-            date(2025, 3, 4),
-            date(2025, 4, 18),
-            # 2026
-            date(2026, 2, 16),
-            date(2026, 2, 17),
-            date(2026, 4, 3),
-            # 2027
-            date(2027, 2, 8),
-            date(2027, 2, 9),
-            date(2027, 3, 26),
-        }
-    )
-
-    def __init__(self, custom_holidays: set[date] | None = None) -> None:
+    def __init__(
+        self,
+        custom_holidays: set[date] | None = None,
+        session_manager: MultiCalendarSessionManager | None = None,
+    ) -> None:
         self._custom_holidays: set[date] = set(custom_holidays or set())
+        if session_manager is not None:
+            self._session_manager = session_manager
+        else:
+            overrides = (
+                {MarketCalendarId.BYMA_EQUITY: frozenset(self._custom_holidays)}
+                if self._custom_holidays
+                else None
+            )
+            self._session_manager = MultiCalendarSessionManager(holiday_overrides=overrides)
 
     def is_trading_day(self, target_date: date) -> bool:
         """
         Return True if target_date is a valid BYMA trading session; False if it
         falls on a weekend (Saturday/Sunday) or an observed Argentine national holiday.
         """
-        if target_date.weekday() in (5, 6):
-            return False
-        if (target_date.month, target_date.day) in self._FIXED_HOLIDAYS:
-            return False
-        if target_date in self._KNOWN_VARIABLE_HOLIDAYS:
-            return False
         if target_date in self._custom_holidays:
             return False
-        return True
+        return self._session_manager.is_trading_day(MarketCalendarId.BYMA_EQUITY, target_date)
 
     def get_market_tz(self) -> timezone | ZoneInfo:
         """

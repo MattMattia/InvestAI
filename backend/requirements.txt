@@ -41,6 +41,7 @@ opentelemetry-instrumentation-fastapi==0.67b2
 opentelemetry-instrumentation-sqlalchemy==0.67b2
 opentelemetry-instrumentation-redis==0.67b2
 python-dateutil==2.9.0.post0
+tzdata==2026.6
 
 # Task queue (L-04)
 redis==8.2.0

@@ -7,6 +7,10 @@ from app.domain.models.calendar import (
     SynchronizedPriceQuote,
 )
 from app.domain.services.fx_service import FXService
+from app.domain.services.session_manager import (
+    MarketCalendarId,
+    MultiCalendarSessionManager,
+)
 
 
 class MarketCalendarService:
@@ -14,159 +18,17 @@ class MarketCalendarService:
     Service for financial market calendar verification and cross-exchange price synchronization.
     Supports BYMA (Argentina) and NYSE/NASDAQ (US), applying deterministic forward-fill
     and stale-state tagging during cross-market holiday divergences.
+
+    Trading-day lookups delegate to MultiCalendarSessionManager as the single source of truth.
     """
 
-    def __init__(self, fx_service: FXService | None = None) -> None:
+    def __init__(
+        self,
+        fx_service: FXService | None = None,
+        session_manager: MultiCalendarSessionManager | None = None,
+    ) -> None:
         self.fx_service = fx_service or FXService()
-        self._byma_holidays = self._initialize_byma_holidays()
-        self._nyse_holidays = self._initialize_nyse_holidays()
-
-    @staticmethod
-    def _initialize_byma_holidays() -> set[date]:
-        """
-        Populates key historical and upcoming Argentine market holidays (BYMA).
-        Includes national holidays, bank holidays, and floating holidays (2024-2027).
-        """
-        holidays: set[date] = set()
-
-        # Fixed holidays across years (2024 to 2027)
-        for year in range(2024, 2028):
-            holidays.add(date(year, 1, 1))  # Año Nuevo
-            holidays.add(date(year, 3, 24))  # Día de la Memoria
-            holidays.add(date(year, 4, 2))  # Veterano y Caídos en Malvinas
-            holidays.add(date(year, 5, 1))  # Día del Trabajador
-            holidays.add(date(year, 5, 25))  # Revolución de Mayo
-            holidays.add(date(year, 6, 20))  # Paso a la Inmortalidad de Belgrano
-            holidays.add(date(year, 7, 9))  # Día de la Independencia
-            holidays.add(date(year, 12, 8))  # Inmaculada Concepción
-            holidays.add(date(year, 12, 25))  # Navidad
-            holidays.add(date(year, 12, 31))  # Feriado Bancario / Fin de Año
-
-        # Floating / Carnival / Easter / Bridge holidays
-        # 2024
-        holidays.update(
-            {
-                date(2024, 2, 12),
-                date(2024, 2, 13),  # Carnaval
-                date(2024, 3, 28),
-                date(2024, 3, 29),  # Jueves y Viernes Santo
-                date(2024, 4, 1),  # Feriado Puente
-                date(2024, 6, 17),  # Güemes
-                date(2024, 6, 21),  # Feriado Puente
-                date(2024, 10, 11),  # Feriado Puente
-                date(2024, 11, 18),  # Soberanía Nacional
-            }
-        )
-
-        # 2025
-        holidays.update(
-            {
-                date(2025, 3, 3),
-                date(2025, 3, 4),  # Carnaval
-                date(2025, 4, 17),
-                date(2025, 4, 18),  # Jueves y Viernes Santo
-                date(2025, 5, 2),  # Feriado Puente
-                date(2025, 6, 16),  # Güemes
-                date(2025, 8, 18),  # San Martín
-                date(2025, 10, 13),  # Diversidad Cultural
-                date(2025, 11, 24),  # Soberanía Nacional
-            }
-        )
-
-        # 2026
-        holidays.update(
-            {
-                date(2026, 2, 16),
-                date(2026, 2, 17),  # Carnaval
-                date(2026, 4, 2),
-                date(2026, 4, 3),  # Jueves y Viernes Santo
-                date(2026, 6, 15),  # Güemes
-                date(2026, 8, 17),  # San Martín
-                date(2026, 10, 12),  # Diversidad Cultural
-                date(2026, 11, 23),  # Soberanía Nacional
-            }
-        )
-
-        # 2027
-        holidays.update(
-            {
-                date(2027, 2, 8),
-                date(2027, 2, 9),  # Carnaval
-                date(2027, 3, 25),
-                date(2027, 3, 26),  # Jueves y Viernes Santo
-                date(2027, 6, 21),  # Güemes
-                date(2027, 8, 16),  # San Martín
-                date(2027, 10, 11),  # Diversidad Cultural
-                date(2027, 11, 22),  # Soberanía Nacional
-            }
-        )
-
-        return holidays
-
-    @staticmethod
-    def _initialize_nyse_holidays() -> set[date]:
-        """
-        Populates key historical and upcoming US market holidays (NYSE & NASDAQ).
-        Includes MLK Day, Washington's Birthday, Good Friday, Memorial Day, Juneteenth,
-        Independence Day, Labor Day, Thanksgiving, and Christmas.
-        """
-        holidays: set[date] = set()
-
-        for year in range(2024, 2028):
-            holidays.add(date(year, 1, 1))  # New Year's Day
-            holidays.add(date(year, 6, 19))  # Juneteenth
-            holidays.add(date(year, 7, 4))  # Independence Day
-            holidays.add(date(year, 12, 25))  # Christmas Day
-
-        # 2024
-        holidays.update(
-            {
-                date(2024, 1, 15),  # Martin Luther King Jr. Day
-                date(2024, 2, 19),  # Washington's Birthday (Presidents' Day)
-                date(2024, 3, 29),  # Good Friday
-                date(2024, 5, 27),  # Memorial Day
-                date(2024, 9, 2),  # Labor Day
-                date(2024, 11, 28),  # Thanksgiving Day
-            }
-        )
-
-        # 2025
-        holidays.update(
-            {
-                date(2025, 1, 20),  # MLK Day
-                date(2025, 2, 17),  # Presidents' Day
-                date(2025, 4, 18),  # Good Friday
-                date(2025, 5, 26),  # Memorial Day
-                date(2025, 9, 1),  # Labor Day
-                date(2025, 11, 27),  # Thanksgiving Day
-            }
-        )
-
-        # 2026
-        holidays.update(
-            {
-                date(2026, 1, 19),  # MLK Day
-                date(2026, 2, 16),  # Presidents' Day
-                date(2026, 4, 3),  # Good Friday
-                date(2026, 5, 25),  # Memorial Day
-                date(2026, 9, 7),  # Labor Day
-                date(2026, 11, 26),  # Thanksgiving Day
-            }
-        )
-
-        # 2027
-        holidays.update(
-            {
-                date(2027, 1, 18),  # MLK Day
-                date(2027, 2, 15),  # Presidents' Day
-                date(2027, 3, 26),  # Good Friday
-                date(2027, 5, 31),  # Memorial Day
-                date(2027, 9, 6),  # Labor Day
-                date(2027, 11, 25),  # Thanksgiving Day
-            }
-        )
-
-        return holidays
+        self._session_manager = session_manager or MultiCalendarSessionManager()
 
     def is_market_open(
         self,
@@ -178,17 +40,12 @@ class MarketCalendarService:
         Returns False for weekends and recognized market holidays.
         """
         d = dt.date() if isinstance(dt, datetime) else dt
-        # 0 = Monday, 6 = Sunday
-        if d.weekday() >= 5:
-            return False
-
         ex_str = exchange.value if isinstance(exchange, MarketExchange) else str(exchange).upper()
         if ex_str == "BYMA":
-            return d not in self._byma_holidays
-        elif ex_str in {"NYSE", "NASDAQ"}:
-            return d not in self._nyse_holidays
-        else:
-            raise ValueError(f"Exchange no soportado: {exchange}")
+            return self._session_manager.is_trading_day(MarketCalendarId.BYMA_EQUITY, d)
+        if ex_str in {"NYSE", "NASDAQ"}:
+            return self._session_manager.is_trading_day(MarketCalendarId.US_EQUITIES_23X5, d)
+        raise ValueError(f"Exchange no soportado: {exchange}")
 
     def get_last_trading_day(
         self,
