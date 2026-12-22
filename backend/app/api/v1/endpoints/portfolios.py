@@ -163,7 +163,7 @@ async def update_portfolio(
     Updates portfolio metadata, investor profile or cash balances.
     Enforces RBAC (TRADER or ADMIN) and tenant ownership isolation.
     """
-    portfolio = await get_user_portfolio_or_404(id, current_user, db)
+    portfolio = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
     if payload.name is not None:
         portfolio.name = payload.name
     if payload.investor_profile is not None:
@@ -188,7 +188,7 @@ async def delete_portfolio(
     Deletes an investment portfolio and all associated holdings and audit snapshots.
     Enforces RBAC (TRADER or ADMIN) and tenant ownership isolation.
     """
-    portfolio = await get_user_portfolio_or_404(id, current_user, db)
+    portfolio = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
     await db.delete(portfolio)
     return {
         "status": "deleted",

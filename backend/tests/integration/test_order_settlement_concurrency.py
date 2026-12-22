@@ -1,0 +1,434 @@
+"""
+Concurrent writers of portfolio cash and holdings on PostgreSQL.
+
+Each request gets its own committed session on ``test_engine``, because the harness
+``session_factory`` runs every session of a test on one connection (ADR-0007). The interleaving is deterministic: the first request runs and
+keeps its transaction open, the second one starts, and the first commits only once PostgreSQL
+reports the second as blocked (``pg_blocking_pids``) or the second has already finished.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from app.api.v1.endpoints.holdings import add_or_update_holding, delete_holding
+from app.api.v1.endpoints.imports import upload_portfolio_file
+from app.api.v1.endpoints.orders import (
+    OrderTransitionRequest,
+    cancel_order,
+    execute_order,
+    transition_order_state,
+)
+from app.api.v1.endpoints.portfolios import delete_portfolio, update_portfolio
+from app.domain.models.order import OrderState
+from app.domain.services.ingestion.data_cleaning_pipeline import CleanHoldingRecord
+from app.domain.services.order_settlement import settle_order
+from app.domain.services.portfolio_reconciliation import ReconciliationMode
+from app.models.asset import AssetModel
+from app.models.holding import HoldingModel
+from app.models.portfolio import PortfolioModel
+from app.models.rebalance_order import RebalanceOrderModel
+from app.models.user import UserModel
+from app.schemas.portfolio import HoldingCreate, PortfolioUpdate
+from app.schemas.user import UserRole
+from app.services.portfolio_reconciliation_service import PortfolioReconciliationService
+from app.services.portfolio_service import get_user_portfolio_or_404
+from fastapi import HTTPException, UploadFile
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+)
+
+pytestmark = [pytest.mark.integration, pytest.mark.postgres_only]
+
+PRICE = Decimal("100")
+INITIAL_CASH = Decimal("100000")
+TIMEOUT_SECONDS = 15
+
+Operation = Callable[[AsyncSession], Awaitable[Any]]
+
+
+def _cash_after_buys(*quantities: int) -> Decimal:
+    cash = INITIAL_CASH
+    for quantity in quantities:
+        cash = settle_order(
+            side="BUY",
+            quantity=quantity,
+            price=PRICE,
+            cash=cash,
+            held_quantity=Decimal("0"),
+            held_average_price=Decimal("0"),
+        ).new_cash
+    return cash
+
+
+@dataclass(frozen=True)
+class Account:
+    """One committed trader, asset and portfolio, plus the engine that reaches them."""
+
+    engine: AsyncEngine
+    sessions: async_sessionmaker[AsyncSession]
+    user: UserModel
+    portfolio_id: str
+    ticker: str
+
+    async def add_order(self, quantity: int, status: str = "PENDING", side: str = "BUY") -> str:
+        order = RebalanceOrderModel(
+            id=str(uuid.uuid4()),
+            portfolio_id=self.portfolio_id,
+            ticker=self.ticker,
+            side=side,
+            currency="ARS",
+            current_weight=Decimal("0"),
+            target_weight=Decimal("0"),
+            delta_amount=PRICE * quantity,
+            estimated_shares=quantity,
+            price_used=PRICE,
+            status=status,
+            justification="Concurrency test",
+        )
+        async with self.sessions.begin() as session:
+            session.add(order)
+        return order.id
+
+    async def add_holding(self, quantity: int) -> int:
+        holding = HoldingModel(
+            portfolio_id=self.portfolio_id,
+            asset_ticker=self.ticker,
+            quantity=Decimal(quantity),
+            average_buy_price=PRICE,
+            current_price=PRICE,
+        )
+        async with self.sessions.begin() as session:
+            session.add(holding)
+        return holding.id
+
+    async def cash(self) -> Decimal:
+        async with self.sessions() as session:
+            return (
+                await session.execute(
+                    select(PortfolioModel.cash_balance_ars).where(
+                        PortfolioModel.id == self.portfolio_id
+                    )
+                )
+            ).scalar_one()
+
+    async def quantities(self) -> list[Decimal]:
+        async with self.sessions() as session:
+            rows = await session.execute(
+                select(HoldingModel.quantity).where(HoldingModel.portfolio_id == self.portfolio_id)
+            )
+            return list(rows.scalars())
+
+    async def order_status(self, order_id: str) -> str:
+        async with self.sessions() as session:
+            return (
+                await session.execute(
+                    select(RebalanceOrderModel.status).where(RebalanceOrderModel.id == order_id)
+                )
+            ).scalar_one()
+
+    def execute(self, order_id: str) -> Operation:
+        return lambda db: execute_order(order_id, self.user, db)
+
+    def fill(self, order_id: str) -> Operation:
+        payload = OrderTransitionRequest(new_state=OrderState.FILLED)
+        return lambda db: transition_order_state(order_id, payload, self.user, db)
+
+    def cancel(self, order_id: str) -> Operation:
+        return lambda db: cancel_order(order_id, self.user, db)
+
+
+@pytest.fixture
+async def account(test_engine: AsyncEngine) -> AsyncGenerator[Account, None]:
+    # Same session options as app.core.database.AsyncSessionLocal.
+    sessions = async_sessionmaker(test_engine, autoflush=False, expire_on_commit=False)
+    suffix = uuid.uuid4().hex[:8]
+    ticker = f"LK{suffix.upper()}"
+    user = UserModel(
+        id=uuid.uuid4(),
+        email=f"lock_{suffix}@investai.com",
+        hashed_password="unused",
+        full_name="Lock Owner",
+        role=UserRole.TRADER,
+        is_active=True,
+    )
+    portfolio = PortfolioModel(
+        id=str(uuid.uuid4()),
+        user_id=str(user.id),
+        name="Lock Portfolio",
+        cash_balance_ars=INITIAL_CASH,
+    )
+    asset = AssetModel(ticker=ticker, name=ticker, asset_type="STOCK", currency="ARS")
+    try:
+        async with sessions.begin() as session:
+            session.add_all([user, asset])
+            await session.flush()
+            session.add(portfolio)
+        yield Account(test_engine, sessions, user, portfolio.id, ticker)
+    finally:
+        async with sessions.begin() as session:
+            await session.execute(delete(PortfolioModel).where(PortfolioModel.id == portfolio.id))
+            await session.execute(delete(AssetModel).where(AssetModel.ticker == ticker))
+            await session.execute(delete(UserModel).where(UserModel.id == user.id))
+
+
+async def _run_request(session: AsyncSession, operation: Operation) -> Any:
+    """Same commit and rollback contract as ``get_db_session``."""
+    try:
+        result = await operation(session)
+        await session.commit()
+        return result
+    except Exception:
+        await session.rollback()
+        raise
+
+
+async def _wait_blocked_or_done(engine: AsyncEngine, pid: int, task: asyncio.Task[Any]) -> None:
+    query = text("SELECT cardinality(pg_blocking_pids(:pid)) > 0")
+    async with asyncio.timeout(TIMEOUT_SECONDS), engine.connect() as observer:
+        while not task.done():
+            if (await observer.execute(query, {"pid": pid})).scalar_one():
+                return
+
+
+async def _backend_pid(session: AsyncSession) -> int:
+    return (await session.execute(select(func.pg_backend_pid()))).scalar_one()
+
+
+async def _overlap(account: Account, first: Operation, second: Operation) -> Any:
+    """Run ``second`` while ``first`` is uncommitted; return the result or HTTP error of second."""
+    async with account.sessions() as session_a, account.sessions() as session_b:
+        await first(session_a)
+        pid = await _backend_pid(session_b)
+        task = asyncio.create_task(_run_request(session_b, second))
+        try:
+            await _wait_blocked_or_done(account.engine, pid, task)
+            await session_a.commit()
+            async with asyncio.timeout(TIMEOUT_SECONDS):
+                return (await asyncio.gather(task, return_exceptions=True))[0]
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+def _assert_http_error(outcome: Any, status_code: int) -> None:
+    assert isinstance(outcome, HTTPException), outcome
+    assert outcome.status_code == status_code
+
+
+class TestOrderSettlement:
+    @pytest.mark.parametrize("held", [0, 10])
+    async def test_two_orders_on_one_portfolio_keep_both_updates(
+        self, account: Account, held: int
+    ) -> None:
+        if held:
+            await account.add_holding(held)
+        first, second = await account.add_order(3), await account.add_order(5)
+
+        outcome = await _overlap(account, account.execute(first), account.execute(second))
+
+        assert outcome.status == "EXECUTED"
+        assert await account.cash() == _cash_after_buys(3, 5)
+        assert await account.quantities() == [Decimal(held + 8)]
+
+    async def test_same_order_executed_twice_settles_once(self, account: Account) -> None:
+        order_id = await account.add_order(3)
+
+        outcome = await _overlap(account, account.execute(order_id), account.execute(order_id))
+
+        assert outcome.status == "EXECUTED"
+        assert await account.cash() == _cash_after_buys(3)
+        assert await account.quantities() == [Decimal("3")]
+
+    async def test_order_read_before_commit_and_holdings_after_settles_once(
+        self, account: Account
+    ) -> None:
+        """
+        A queued table lock on holdings parks the second request between its order read and its
+        holdings read, so it sees the order as pending and the position already settled.
+        """
+        await account.add_holding(10)
+        order_id = await account.add_order(3)
+        lock_holdings = text("LOCK TABLE holdings IN ACCESS EXCLUSIVE MODE")
+
+        async with (
+            account.sessions() as session_a,
+            account.sessions() as session_b,
+            account.sessions() as gate,
+        ):
+            await account.execute(order_id)(session_a)
+            gate_pid, pid_b = await _backend_pid(gate), await _backend_pid(session_b)
+            gate_task = asyncio.create_task(gate.execute(lock_holdings))
+            await _wait_blocked_or_done(account.engine, gate_pid, gate_task)
+            task = asyncio.create_task(_run_request(session_b, account.execute(order_id)))
+            await _wait_blocked_or_done(account.engine, pid_b, task)
+
+            await session_a.commit()
+            async with asyncio.timeout(TIMEOUT_SECONDS):
+                await gate_task
+                await gate.rollback()
+                await task
+
+        assert await account.cash() == _cash_after_buys(3)
+        assert await account.quantities() == [Decimal("13")]
+
+    async def test_same_order_filled_twice_settles_once(self, account: Account) -> None:
+        order_id = await account.add_order(3, status=OrderState.SUBMITTED.value)
+
+        outcome = await _overlap(account, account.fill(order_id), account.fill(order_id))
+
+        _assert_http_error(outcome, 409)
+        assert await account.cash() == _cash_after_buys(3)
+        assert await account.quantities() == [Decimal("3")]
+
+    async def test_cancel_cannot_overwrite_a_settled_order(self, account: Account) -> None:
+        order_id = await account.add_order(3)
+
+        outcome = await _overlap(account, account.execute(order_id), account.cancel(order_id))
+
+        _assert_http_error(outcome, 400)
+        assert await account.order_status(order_id) == "EXECUTED"
+        assert await account.cash() == _cash_after_buys(3)
+
+    async def test_execute_cannot_settle_a_cancelled_order(self, account: Account) -> None:
+        order_id = await account.add_order(3)
+
+        outcome = await _overlap(account, account.cancel(order_id), account.execute(order_id))
+
+        _assert_http_error(outcome, 400)
+        assert await account.order_status(order_id) == "CANCELLED"
+        assert await account.cash() == INITIAL_CASH
+        assert await account.quantities() == []
+
+
+class TestOtherWriters:
+    async def test_cash_edit_is_visible_to_a_concurrent_settlement(self, account: Account) -> None:
+        order_id = await account.add_order(3)
+        payload = PortfolioUpdate(cash_balance_ars=INITIAL_CASH + 500)
+
+        await _overlap(
+            account,
+            lambda db: update_portfolio(account.portfolio_id, payload, account.user, db),
+            account.execute(order_id),
+        )
+
+        assert await account.cash() == _cash_after_buys(3) + 500
+
+    async def test_cash_edit_after_a_settlement_is_not_dropped(self, account: Account) -> None:
+        """A stale read makes the ORM see no change and skip the UPDATE."""
+        order_id = await account.add_order(3)
+        payload = PortfolioUpdate(cash_balance_ars=INITIAL_CASH)
+
+        outcome = await _overlap(
+            account,
+            account.execute(order_id),
+            lambda db: update_portfolio(account.portfolio_id, payload, account.user, db),
+        )
+
+        assert outcome.cash_balance_ars == INITIAL_CASH
+        assert await account.cash() == INITIAL_CASH
+
+    async def test_holding_edit_does_not_duplicate_a_settled_position(
+        self, account: Account
+    ) -> None:
+        order_id = await account.add_order(3)
+        payload = HoldingCreate(ticker=account.ticker, quantity=Decimal("7"))
+
+        await _overlap(
+            account,
+            account.execute(order_id),
+            lambda db: add_or_update_holding(account.portfolio_id, payload, account.user, db),
+        )
+
+        assert await account.quantities() == [Decimal("7")]
+
+    async def test_holding_delete_does_not_erase_a_concurrent_buy(self, account: Account) -> None:
+        holding_id = await account.add_holding(10)
+        order_id = await account.add_order(3)
+
+        await _overlap(
+            account,
+            lambda db: delete_holding(account.portfolio_id, holding_id, account.user, db),
+            account.execute(order_id),
+        )
+
+        assert await account.cash() == _cash_after_buys(3)
+        assert await account.quantities() == [Decimal("3")]
+
+    async def test_file_import_does_not_duplicate_a_settled_position(
+        self, account: Account
+    ) -> None:
+        order_id = await account.add_order(3)
+        content = f"ticker,quantity,average_buy_price,current_price\n{account.ticker},7,100,100\n"
+        upload = UploadFile(io.BytesIO(content.encode()), filename="holdings.csv")
+
+        outcome = await _overlap(
+            account,
+            account.execute(order_id),
+            lambda db: upload_portfolio_file(account.portfolio_id, account.user, db, upload),
+        )
+
+        assert outcome.valid_records_count == 1
+        assert await account.quantities() == [Decimal("7")]
+
+    async def test_reconciliation_does_not_duplicate_a_settled_position(
+        self, account: Account
+    ) -> None:
+        order_id = await account.add_order(3)
+        record = CleanHoldingRecord(row_number=1, ticker=account.ticker, quantity=Decimal("7"))
+
+        await _overlap(
+            account,
+            account.execute(order_id),
+            lambda db: PortfolioReconciliationService().reconcile_portfolio(
+                db,
+                account.portfolio_id,
+                [record],
+                mode=ReconciliationMode.MERGE,
+                user_id=account.user.id,
+            ),
+        )
+
+        assert await account.quantities() == [Decimal("7")]
+
+    async def test_execute_waits_for_a_portfolio_delete(self, account: Account) -> None:
+        order_id = await account.add_order(3)
+
+        outcome = await _overlap(
+            account,
+            lambda db: delete_portfolio(account.portfolio_id, account.user, db),
+            account.execute(order_id),
+        )
+
+        _assert_http_error(outcome, 404)
+
+
+async def test_locked_load_refreshes_state_already_in_the_session(account: Account) -> None:
+    await account.add_holding(10)
+    async with account.sessions() as session:
+        await get_user_portfolio_or_404(account.portfolio_id, account.user, session)
+        await _execute_committed(account, quantity=3)
+
+        locked = await get_user_portfolio_or_404(
+            account.portfolio_id, account.user, session, for_update=True
+        )
+
+        assert locked.cash_balance_ars == _cash_after_buys(3)
+        assert [h.quantity for h in locked.holdings] == [Decimal("13")]
+
+
+async def _execute_committed(account: Account, quantity: int) -> None:
+    order_id = await account.add_order(quantity)
+    async with account.sessions() as session:
+        await _run_request(session, account.execute(order_id))

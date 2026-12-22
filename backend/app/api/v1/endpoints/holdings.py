@@ -30,7 +30,7 @@ async def add_or_update_holding(
     Adds a new holding or updates an existing position within the specified portfolio.
     Enforces RBAC (TRADER or ADMIN) and anti-IDOR/BOLA tenant isolation.
     """
-    portfolio = await get_user_portfolio_or_404(id, current_user, db)
+    portfolio = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
 
     asset = await ensure_asset(
         db=db,
@@ -113,7 +113,7 @@ async def delete_holding(
     Removes a holding from the portfolio.
     Enforces RBAC (TRADER or ADMIN) and anti-IDOR/BOLA tenant isolation.
     """
-    portfolio = await get_user_portfolio_or_404(id, current_user, db)
+    portfolio = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
 
     stmt = select(HoldingModel).where(
         HoldingModel.id == holding_id,

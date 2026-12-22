@@ -70,9 +70,8 @@ _REVIEWED_ACCESSES: Counter[Access] = Counter(
         Access(_ORDERS, "list_orders", "RebalanceOrderModel", False),
         Access(_ORDERS, "list_orders", _ORDER_JOIN, True),
         Access(_ORDERS, "get_order", _ORDER_JOIN, True),
-        Access(_ORDERS, "transition_order_state", _ORDER_JOIN, True),
-        Access(_ORDERS, "execute_order", _ORDER_JOIN, True),
-        Access(_ORDERS, "cancel_order", _ORDER_JOIN, True),
+        Access(_ORDERS, "_lock_order_or_404", _ORDER_JOIN, True),
+        Access(_ORDERS, "_lock_order_or_404", "RebalanceOrderModel", False),
         Access("app/api/v1/endpoints/portfolios.py", "list_portfolios", "PortfolioModel", True),
         Access(
             "app/api/v1/endpoints/risk.py",

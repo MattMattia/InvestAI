@@ -2,7 +2,7 @@ import uuid
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import HTTPException, status
-from sqlalchemy import ColumnElement, select
+from sqlalchemy import ColumnElement, Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -26,11 +26,24 @@ def retail_portfolio_scope() -> ColumnElement[bool]:
     return PortfolioModel.organization_id.is_(None)
 
 
+def lock_portfolio_row(
+    stmt: Select[tuple[PortfolioModel]],
+) -> Select[tuple[PortfolioModel]]:
+    """
+    Lock the selected portfolio until the transaction ends and refresh its loaded state.
+
+    ``FOR NO KEY UPDATE`` excludes other writers and deletes, but lets concurrent inserts that
+    only reference the portfolio (new orders, risk snapshots) proceed.
+    """
+    return stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
+
+
 async def get_user_portfolio_or_404(
     portfolio_id: str,
     user_or_id: UserModel | uuid.UUID | str,
     db: AsyncSession,
     is_admin: bool = False,
+    for_update: bool = False,
 ) -> PortfolioModel:
     """
     Fetches a portfolio with eager-loaded holdings and assets, enforcing strict
@@ -38,6 +51,11 @@ async def get_user_portfolio_or_404(
     Allows cross-tenant visibility exclusively for UserRole.ADMIN.
     Raises HTTP 404 ("Portfolio not found") if missing or owned by another tenant
     to prevent resource enumeration.
+
+    Every writer of cash or holdings passes ``for_update=True`` before reading what it will
+    overwrite: the portfolio row is the lock that serializes them, always taken before any
+    order row. Attributes already loaded in the session are refreshed, so call it before
+    changing them. SQLite ignores the lock clause.
     """
     if isinstance(user_or_id, UserModel):
         uid_str = str(user_or_id.id)
@@ -53,6 +71,11 @@ async def get_user_portfolio_or_404(
         .where(PortfolioModel.id == str(portfolio_id), retail_portfolio_scope())
         .options(selectinload(PortfolioModel.holdings).selectinload(HoldingModel.asset))
     )
+    if for_update:
+        if not is_admin:
+            # Never lock a row that belongs to another tenant.
+            stmt = stmt.where(PortfolioModel.user_id == uid_str)
+        stmt = lock_portfolio_row(stmt)
     result = await db.execute(stmt)
     portfolio = result.scalar_one_or_none()
 

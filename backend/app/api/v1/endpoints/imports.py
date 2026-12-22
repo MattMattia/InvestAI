@@ -29,7 +29,7 @@ async def upload_portfolio_file(
     Enforces RBAC (TRADER or ADMIN) and anti-IDOR/BOLA tenant isolation.
     """
     try:
-        portfolio = await get_user_portfolio_or_404(id, current_user, db)
+        await get_user_portfolio_or_404(id, current_user, db)
 
         filename = file.filename or "holdings.csv"
         ext = filename.split(".")[-1].lower() if "." in filename else "csv"
@@ -54,7 +54,8 @@ async def upload_portfolio_file(
     parser = UniversalHoldingParser()
     report = parser.parse(content=content, file_format=file_format)
 
-    # Persist successfully parsed positions
+    # Persist successfully parsed positions; the lock is taken only after parsing
+    portfolio = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
     for domain_h in report.holdings:
         asset = await ensure_asset(
             db=db,

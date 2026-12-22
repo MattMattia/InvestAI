@@ -29,7 +29,7 @@ from app.domain.services.portfolio_reconciliation import (
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
-from app.services.portfolio_service import retail_portfolio_scope
+from app.services.portfolio_service import lock_portfolio_row, retail_portfolio_scope
 
 
 def _index_holdings_by_ticker(holdings: Sequence[HoldingModel]) -> dict[str, HoldingModel]:
@@ -90,13 +90,13 @@ class PortfolioReconciliationService:
     async def _load_owned_portfolio(
         self, db: AsyncSession, portfolio_id: str, user_id: str | UUID | None
     ) -> PortfolioModel:
-        """Load the portfolio with holdings and assets, enforcing anti-IDOR ownership."""
+        """Lock and load the portfolio with its holdings, enforcing anti-IDOR ownership."""
         stmt = (
             select(PortfolioModel)
             .where(PortfolioModel.id == str(portfolio_id), retail_portfolio_scope())
             .options(selectinload(PortfolioModel.holdings).selectinload(HoldingModel.asset))
         )
-        result = await db.execute(stmt)
+        result = await db.execute(lock_portfolio_row(stmt))
         portfolio = result.scalar_one_or_none()
 
         if portfolio is None or (user_id is not None and str(portfolio.user_id) != str(user_id)):

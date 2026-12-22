@@ -120,17 +120,63 @@ def _is_admin_user(user: UserModel) -> bool:
     return role_val == UserRole.ADMIN.value
 
 
+async def _lock_order_or_404(
+    order_id: str,
+    current_user: UserModel,
+    db: AsyncSession,
+) -> tuple[RebalanceOrderModel, PortfolioModel]:
+    """
+    Lock an order for mutation and return it with its portfolio, both read under the lock.
+
+    The lock order is fixed, portfolio row first and order row second, so writers of the same
+    portfolio cannot deadlock. Callers must check the order status after this returns.
+    """
+    owner = (
+        await db.execute(
+            select(PortfolioModel.id, PortfolioModel.user_id)
+            .join(RebalanceOrderModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
+            .where(RebalanceOrderModel.id == str(order_id), retail_portfolio_scope())
+        )
+    ).one_or_none()
+    if owner is None or (
+        not _is_admin_user(current_user) and str(owner.user_id) != str(current_user.id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+
+    portfolio = await get_user_portfolio_or_404(owner.id, current_user, db, for_update=True)
+    order_model = (
+        await db.execute(
+            select(RebalanceOrderModel)
+            .where(
+                RebalanceOrderModel.id == str(order_id),
+                RebalanceOrderModel.portfolio_id == portfolio.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if order_model is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+    return order_model, portfolio
+
+
 async def _settle_order_on_portfolio(
     order_model: RebalanceOrderModel,
-    current_user: UserModel,
+    portfolio: PortfolioModel,
     db: AsyncSession,
 ) -> None:
     """
     Aplica el impacto contable de una orden ejecutada (BUY o SELL) sobre la caja
     (ARS o USD) y las posiciones (HoldingModel) del portafolio propietario,
     incluyendo aranceles BYMA/CNV (Broker 0.50% + IVA 21% + Derechos 0.10%) en Decimal exacto.
+    La cartera y la orden deben venir bloqueadas por `_lock_order_or_404`.
     """
-    portfolio = await get_user_portfolio_or_404(order_model.portfolio_id, current_user, db)
     ticker = (order_model.ticker or "").strip().upper()
     shares = int(order_model.estimated_shares)
     price = coerce_finite_decimal(order_model.price_used, "price_used")
@@ -353,28 +399,7 @@ async def transition_order_state(
     Ejecuta una transición de estado gobernada por la FSM de órdenes.
     Exige rol TRADER o ADMIN y valida propiedad de la cartera asociada.
     """
-    stmt = (
-        select(RebalanceOrderModel)
-        .join(PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
-        .where(RebalanceOrderModel.id == str(order_id), retail_portfolio_scope())
-        .options(selectinload(RebalanceOrderModel.portfolio))
-    )
-    result = await db.execute(stmt)
-    order_model = result.scalar_one_or_none()
-
-    if order_model is None or order_model.portfolio is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Order not found",
-        )
-
-    if not _is_admin_user(current_user) and str(order_model.portfolio.user_id) != str(
-        current_user.id
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Order not found",
-        )
+    order_model, portfolio = await _lock_order_or_404(order_id, current_user, db)
 
     previous_status = str(order_model.status).upper()
     if previous_status in {"EXECUTED", OrderState.FILLED.value}:
@@ -408,7 +433,7 @@ async def transition_order_state(
         )
 
     if payload.new_state == OrderState.FILLED:
-        await _settle_order_on_portfolio(order_model, current_user, db)
+        await _settle_order_on_portfolio(order_model, portfolio, db)
 
     order_model.status = payload.new_state.value
     if payload.reason and payload.new_state in {OrderState.CANCELLED, OrderState.REJECTED}:
@@ -431,28 +456,7 @@ async def execute_order(
     avanza su ciclo de vida FSM hasta EXECUTED e impacta contablemente los saldos de caja
     (ARS/USD) y las tenencias (HoldingModel) del portafolio.
     """
-    stmt = (
-        select(RebalanceOrderModel)
-        .join(PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
-        .where(RebalanceOrderModel.id == str(order_id), retail_portfolio_scope())
-        .options(selectinload(RebalanceOrderModel.portfolio))
-    )
-    result = await db.execute(stmt)
-    order_model = result.scalar_one_or_none()
-
-    if order_model is None or order_model.portfolio is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Order not found",
-        )
-
-    if not _is_admin_user(current_user) and str(order_model.portfolio.user_id) != str(
-        current_user.id
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Order not found",
-        )
+    order_model, portfolio = await _lock_order_or_404(order_id, current_user, db)
 
     current_status = str(order_model.status).upper()
     if current_status in {"EXECUTED", OrderState.FILLED.value}:
@@ -464,7 +468,7 @@ async def execute_order(
             detail=f"No se puede ejecutar una orden en estado terminal '{current_status}'.",
         )
 
-    await _settle_order_on_portfolio(order_model, current_user, db)
+    await _settle_order_on_portfolio(order_model, portfolio, db)
     order_model.status = "EXECUTED"
 
     await db.flush()
@@ -483,28 +487,7 @@ async def cancel_order(
     Cancela una orden en estado PENDING, CREATED, VALIDATED o ROUTED,
     transicionando su estado FSM a CANCELLED sin afectar saldos de caja.
     """
-    stmt = (
-        select(RebalanceOrderModel)
-        .join(PortfolioModel, RebalanceOrderModel.portfolio_id == PortfolioModel.id)
-        .where(RebalanceOrderModel.id == str(order_id), retail_portfolio_scope())
-        .options(selectinload(RebalanceOrderModel.portfolio))
-    )
-    result = await db.execute(stmt)
-    order_model = result.scalar_one_or_none()
-
-    if order_model is None or order_model.portfolio is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Order not found",
-        )
-
-    if not _is_admin_user(current_user) and str(order_model.portfolio.user_id) != str(
-        current_user.id
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Order not found",
-        )
+    order_model, _ = await _lock_order_or_404(order_id, current_user, db)
 
     current_status = str(order_model.status).upper()
     if current_status in {"EXECUTED", OrderState.FILLED.value}:
