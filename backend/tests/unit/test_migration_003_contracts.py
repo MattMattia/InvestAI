@@ -21,6 +21,7 @@ _TARGET_MODELS = frozenset(
         "RiskAuditSnapshotModel",
         "OrderModel",
         "AuditLogModel",
+        "CashMovementModel",
     }
 )
 _QUERY_FUNCS = frozenset(
@@ -40,9 +41,11 @@ _QUERY_FUNCS = frozenset(
     }
 )
 # Lazy relationships that reach tenant rows without naming a model.
-_TENANT_RELATIONSHIPS = frozenset({"portfolios", "rebalance_orders", "risk_snapshots"})
+_TENANT_RELATIONSHIPS = frozenset(
+    {"portfolios", "rebalance_orders", "risk_snapshots", "cash_movements"}
+)
 _TENANT_SQL = re.compile(
-    r"\b(?:from|join|update|into)\s+\"?(?:portfolios|holdings|rebalance_orders|risk_audit_snapshots)\b",
+    r"\b(?:from|join|update|into)\s+\"?(?:portfolios|holdings|rebalance_orders|risk_audit_snapshots|cash_movements)\b",
     re.IGNORECASE,
 )
 
@@ -73,6 +76,12 @@ _REVIEWED_ACCESSES: Counter[Access] = Counter(
         Access(_ORDERS, "_lock_order_or_404", _ORDER_JOIN, True),
         Access(_ORDERS, "_lock_order_or_404", "RebalanceOrderModel", False),
         Access("app/api/v1/endpoints/portfolios.py", "list_portfolios", "PortfolioModel", True),
+        Access(
+            "app/api/v1/endpoints/portfolios.py",
+            "create_cash_movement",
+            "CashMovementModel",
+            False,
+        ),
         Access(
             "app/api/v1/endpoints/risk.py",
             "list_portfolio_risk_snapshots",

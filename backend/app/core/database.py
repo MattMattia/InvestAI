@@ -69,7 +69,9 @@ ALEMBIC_INI_PATH: Path = Path(__file__).resolve().parents[2] / "alembic.ini"
 BASELINE_REVISION: str = "001_initial_schema"
 # Tables and columns added by revisions after BASELINE_REVISION so unversioned 001 databases can
 # still be adopted. Each new revision adding tables or columns must extend these sets.
-LEGACY_POST_BASELINE_TABLES: frozenset[str] = frozenset({"organizations", "org_memberships"})
+LEGACY_POST_BASELINE_TABLES: frozenset[str] = frozenset(
+    {"organizations", "org_memberships", "cash_movements"}
+)
 LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
     {
         ("rebalance_orders", "currency"),

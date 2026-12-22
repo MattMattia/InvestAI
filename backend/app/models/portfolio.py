@@ -17,6 +17,7 @@ from app.core.database import Base
 from app.core.db_types import ExactNumeric
 
 if TYPE_CHECKING:
+    from app.models.cash_movement import CashMovementModel
     from app.models.holding import HoldingModel
     from app.models.rebalance_order import RebalanceOrderModel
     from app.models.risk_audit import RiskAuditSnapshotModel
@@ -97,6 +98,11 @@ class PortfolioModel(Base):
         "RiskAuditSnapshotModel",
         back_populates="portfolio",
         foreign_keys="RiskAuditSnapshotModel.portfolio_id",
+        cascade="all, delete-orphan",
+    )
+    cash_movements: Mapped[list["CashMovementModel"]] = relationship(
+        "CashMovementModel",
+        back_populates="portfolio",
         cascade="all, delete-orphan",
     )
     rebalance_orders: Mapped[list["RebalanceOrderModel"]] = relationship(

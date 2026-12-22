@@ -1,11 +1,15 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.domain.models.fx import Currency
+from app.domain.services.cash_movement import CashDirection
 from app.schemas.decimal_types import (
     NonNegativeMoney,
     OptionalNonNegativeMoney,
+    PositiveMoney,
     PositiveQuantity,
 )
 
@@ -103,6 +107,16 @@ class PortfolioUpdate(BaseModel):
         if v_upper not in {"CONSERVATIVE", "MODERATE", "AGGRESSIVE"}:
             raise ValueError("El perfil del inversor debe ser CONSERVATIVE, MODERATE o AGGRESSIVE.")
         return v_upper
+
+
+class CashMovementCreate(BaseModel):
+    """Deposit or withdrawal applied to the current balance of one currency."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    currency: Literal[Currency.ARS, Currency.USD] = Field(..., description="Moneda de la caja")
+    direction: CashDirection = Field(..., description="DEPOSIT o WITHDRAW")
+    amount: PositiveMoney = Field(..., description="Monto del movimiento (> 0)")
 
 
 class PortfolioListItemResponse(BaseModel):

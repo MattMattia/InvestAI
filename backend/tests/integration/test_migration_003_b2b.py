@@ -29,6 +29,7 @@ _BACKEND_DIR = Path(__file__).resolve().parents[2]
 REV_001 = "001_initial_schema"
 REV_002 = "002_monetary_numeric_20_8"
 REV_003 = "003_b2b_organizations"
+HEAD_REVISION = "004_cash_movements"
 
 
 def _sqlite_alembic_cfg(db_path: Path) -> Config:
@@ -868,7 +869,10 @@ def test_migration_003_sqlite_roundtrip_and_fk_on_from_001(tmp_path: Path) -> No
             assert conn.execute(sa.text("PRAGMA foreign_keys")).scalar_one() == 1
             conn.commit()
 
+            # alembic check compares the models with the latest revision only.
+            command.upgrade(cfg_inj, "head")
             command.check(cfg_inj)
+            assert _snapshot_values(conn) == before
             assert conn.execute(sa.text("PRAGMA foreign_keys")).scalar_one() == 1
             conn.commit()
 
@@ -1136,8 +1140,9 @@ def test_migration_003_postgresql_roundtrip_constraints_and_downgrade_guard() ->
                 before = _snapshot_values(conn)
                 assert before["counts"] == (2, 2, 1, 1)
 
-            command.upgrade(cfg, REV_003)
+            command.upgrade(cfg, "head")
             command.check(cfg)
+            command.downgrade(cfg, REV_003)
 
             with engine.connect() as conn:
                 assert _snapshot_values(conn) == before
@@ -1146,8 +1151,9 @@ def test_migration_003_postgresql_roundtrip_constraints_and_downgrade_guard() ->
             with engine.connect() as conn:
                 assert _snapshot_values(conn) == before
 
-            command.upgrade(cfg, REV_003)
+            command.upgrade(cfg, "head")
             command.check(cfg)
+            command.downgrade(cfg, REV_003)
 
             with engine.connect() as conn:
                 assert _snapshot_values(conn) == before
@@ -1168,7 +1174,7 @@ def test_migration_003_postgresql_roundtrip_constraints_and_downgrade_guard() ->
 def test_migration_003_postgresql_legacy_001_adoption(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unversioned legacy 001 PostgreSQL database is adopted cleanly to 003 without drift error."""
+    """Unversioned legacy 001 PostgreSQL database is adopted cleanly to head without drift error."""
     from app.core import database
     from app.core.config import settings
     from sqlalchemy.ext.asyncio import create_async_engine
@@ -1195,7 +1201,7 @@ def test_migration_003_postgresql_legacy_001_adoption(
                 conn = await asyncpg.connect(target_dsn)
                 try:
                     ver = await conn.fetchval("SELECT version_num FROM alembic_version")
-                    assert ver == REV_003
+                    assert ver == HEAD_REVISION
                 finally:
                     await conn.close()
             finally:

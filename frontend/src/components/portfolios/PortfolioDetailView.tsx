@@ -23,13 +23,14 @@ import {
   X,
 } from "lucide-react";
 import type React from "react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { OrderExecutionModal } from "@/components/orders/OrderExecutionModal";
 import { RecentOrdersTable } from "@/components/orders/RecentOrdersTable";
 import { useAuth } from "@/hooks/useAuth";
 import { usePortfolio } from "@/hooks/usePortfolios";
 import { extractErrorMessage } from "@/lib/apiClient";
-import { formatMoney, parseDecimalSafe } from "@/lib/formatters";
+import { formatMoney } from "@/lib/formatters";
+import { createIdempotencyKey } from "@/lib/idempotency";
 import { navigateToPortfoliosList, useHashRoute } from "@/lib/navigation";
 import { orderKeys, portfolioKeys } from "@/lib/queryKeys";
 import { orderService } from "@/services/orderService";
@@ -59,6 +60,7 @@ export const PortfolioDetailView: React.FC<PortfolioDetailViewProps> = ({ portfo
   const [cashAction, setCashAction] = useState<"DEPOSIT" | "WITHDRAW">("DEPOSIT");
   const [cashCurrency, setCashCurrency] = useState<"ARS" | "USD">("ARS");
   const [cashAmount, setCashAmount] = useState<number>(1000000);
+  const pendingMovement = useRef<{ signature: string; key: string } | null>(null);
   const [editName, setEditName] = useState<string>("");
   const [editProfile, setEditProfile] = useState<InvestorProfile>("MODERATE");
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
@@ -87,44 +89,42 @@ export const PortfolioDetailView: React.FC<PortfolioDetailViewProps> = ({ portfo
       setEditName(portfolio.name);
       setEditProfile((portfolio.investor_profile || "MODERATE").toUpperCase() as InvestorProfile);
       setConfirmDelete(false);
-      setManagementError(null);
-      setManagementSuccess(null);
     }
   }, [portfolio, managementMode]);
+
+  // Messages are cleared here and not when the portfolio refreshes, which would hide the
+  // confirmation of the movement that caused the refresh.
+  const openManagement = (mode: "cash" | "settings") => {
+    setManagementMode(mode);
+    setManagementError(null);
+    setManagementSuccess(null);
+  };
 
   const handleApplyCashMovement = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!portfolio || !canManage || isSavingManagement) return;
-    if (cashAmount <= 0) {
+    const amount = cashAmount.toFixed(2);
+    if (Number(amount) <= 0) {
       setManagementError("El monto debe ser estrictamente positivo.");
       return;
     }
 
-    const currentArs = parseDecimalSafe(portfolio.cash_balance_ars);
-    const currentUsd = parseDecimalSafe(portfolio.cash_balance_usd);
-    const delta = cashAction === "DEPOSIT" ? cashAmount : -cashAmount;
-
-    const nextArs = cashCurrency === "ARS" ? Math.max(0, currentArs + delta) : currentArs;
-    const nextUsd = cashCurrency === "USD" ? Math.max(0, currentUsd + delta) : currentUsd;
-
-    if (cashAction === "WITHDRAW") {
-      if (cashCurrency === "ARS" && cashAmount > currentArs) {
-        setManagementError("Fondos insuficientes en Caja ARS para ese retiro.");
-        return;
-      }
-      if (cashCurrency === "USD" && cashAmount > currentUsd) {
-        setManagementError("Fondos insuficientes en Caja USD para ese retiro.");
-        return;
-      }
+    // An unconfirmed movement keeps its key, so submitting it again cannot apply it twice.
+    const signature = [portfolio.id, cashCurrency, cashAction, amount].join("|");
+    if (pendingMovement.current?.signature !== signature) {
+      pendingMovement.current = { signature, key: createIdempotencyKey() };
     }
 
     setIsSavingManagement(true);
     setManagementError(null);
+    setManagementSuccess(null);
     try {
-      await portfolioService.updatePortfolio(portfolio.id, {
-        cash_balance_ars: Number(nextArs.toFixed(2)),
-        cash_balance_usd: Number(nextUsd.toFixed(2)),
-      });
+      await portfolioService.applyCashMovement(
+        portfolio.id,
+        { currency: cashCurrency, direction: cashAction, amount },
+        pendingMovement.current.key,
+      );
+      pendingMovement.current = null;
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: portfolioKeys.lists() }),
         queryClient.invalidateQueries({
@@ -258,8 +258,8 @@ export const PortfolioDetailView: React.FC<PortfolioDetailViewProps> = ({ portfo
       <PortfolioKPIHeader
         portfolio={portfolio}
         onNewOrder={() => setIsOrderModalOpen(true)}
-        onManageCash={() => setManagementMode("cash")}
-        onEditPortfolio={() => setManagementMode("settings")}
+        onManageCash={() => openManagement("cash")}
+        onEditPortfolio={() => openManagement("settings")}
       />
 
       {/* Detail Navigation Tabs */}
@@ -371,11 +371,7 @@ export const PortfolioDetailView: React.FC<PortfolioDetailViewProps> = ({ portfo
             <div className="grid grid-cols-2 border-b border-slate-800 bg-slate-950/30 text-xs font-mono">
               <button
                 type="button"
-                onClick={() => {
-                  setManagementMode("cash");
-                  setManagementError(null);
-                  setManagementSuccess(null);
-                }}
+                onClick={() => openManagement("cash")}
                 className={`py-2.5 font-semibold border-b-2 transition-colors ${
                   managementMode === "cash"
                     ? "border-emerald-500 text-emerald-400 bg-emerald-500/5"
@@ -386,11 +382,7 @@ export const PortfolioDetailView: React.FC<PortfolioDetailViewProps> = ({ portfo
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setManagementMode("settings");
-                  setManagementError(null);
-                  setManagementSuccess(null);
-                }}
+                onClick={() => openManagement("settings")}
                 className={`py-2.5 font-semibold border-b-2 transition-colors ${
                   managementMode === "settings"
                     ? "border-sky-500 text-sky-400 bg-sky-500/5"

@@ -26,8 +26,14 @@ from app.api.v1.endpoints.orders import (
     execute_order,
     transition_order_state,
 )
-from app.api.v1.endpoints.portfolios import delete_portfolio, update_portfolio
+from app.api.v1.endpoints.portfolios import (
+    create_cash_movement,
+    delete_portfolio,
+    update_portfolio,
+)
+from app.domain.models.fx import Currency
 from app.domain.models.order import OrderState
+from app.domain.services.cash_movement import CashDirection
 from app.domain.services.ingestion.data_cleaning_pipeline import CleanHoldingRecord
 from app.domain.services.order_settlement import settle_order
 from app.domain.services.portfolio_reconciliation import ReconciliationMode
@@ -36,7 +42,7 @@ from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
 from app.models.rebalance_order import RebalanceOrderModel
 from app.models.user import UserModel
-from app.schemas.portfolio import HoldingCreate, PortfolioUpdate
+from app.schemas.portfolio import CashMovementCreate, HoldingCreate, PortfolioUpdate
 from app.schemas.user import UserRole
 from app.services.portfolio_reconciliation_service import PortfolioReconciliationService
 from app.services.portfolio_service import get_user_portfolio_or_404
@@ -146,6 +152,10 @@ class Account:
 
     def cancel(self, order_id: str) -> Operation:
         return lambda db: cancel_order(order_id, self.user, db)
+
+    def move_cash(self, direction: CashDirection, amount: Decimal, key: str) -> Operation:
+        payload = CashMovementCreate(currency=Currency.ARS, direction=direction, amount=amount)
+        return lambda db: create_cash_movement(self.portfolio_id, payload, self.user, db, key)
 
 
 @pytest.fixture
@@ -310,6 +320,42 @@ class TestOrderSettlement:
         assert await account.order_status(order_id) == "CANCELLED"
         assert await account.cash() == INITIAL_CASH
         assert await account.quantities() == []
+
+
+class TestCashMovements:
+    @pytest.mark.parametrize("deposit_first", [True, False])
+    async def test_deposit_and_concurrent_settlement_both_survive(
+        self, account: Account, deposit_first: bool
+    ) -> None:
+        settlement = account.execute(await account.add_order(3))
+        deposit = account.move_cash(CashDirection.DEPOSIT, Decimal("500"), "deposit-key")
+        operations = (deposit, settlement) if deposit_first else (settlement, deposit)
+
+        outcome = await _overlap(account, *operations)
+
+        assert not isinstance(outcome, BaseException), outcome
+        assert await account.cash() == _cash_after_buys(3) + 500
+        assert await account.quantities() == [Decimal("3")]
+
+    async def test_withdrawal_sees_cash_spent_by_a_concurrent_settlement(
+        self, account: Account
+    ) -> None:
+        settlement = account.execute(await account.add_order(3))
+        withdrawal = account.move_cash(CashDirection.WITHDRAW, INITIAL_CASH, "withdraw-key")
+
+        outcome = await _overlap(account, settlement, withdrawal)
+
+        _assert_http_error(outcome, 409)
+        assert await account.cash() == _cash_after_buys(3)
+
+    async def test_double_submit_applies_once(self, account: Account) -> None:
+        deposit = account.move_cash(CashDirection.DEPOSIT, Decimal("500"), "same-key")
+
+        outcome = await _overlap(account, deposit, deposit)
+
+        assert not isinstance(outcome, BaseException), outcome
+        assert outcome.cash_balance_ars == INITIAL_CASH + 500
+        assert await account.cash() == INITIAL_CASH + 500
 
 
 class TestOtherWriters:

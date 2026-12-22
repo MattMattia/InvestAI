@@ -36,7 +36,11 @@ class TestAlembicMigrations(unittest.TestCase):
         cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
         script_dir = ScriptDirectory.from_config(cfg)
         head_rev = script_dir.get_current_head()
-        self.assertEqual(head_rev, "003_b2b_organizations")
+        self.assertEqual(head_rev, "004_cash_movements")
+
+        rev_004 = script_dir.get_revision("004_cash_movements")
+        self.assertIsNotNone(rev_004)
+        self.assertEqual(rev_004.down_revision, "003_b2b_organizations")
 
         rev_003 = script_dir.get_revision("003_b2b_organizations")
         self.assertIsNotNone(rev_003)

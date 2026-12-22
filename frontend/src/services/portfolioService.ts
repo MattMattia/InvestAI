@@ -8,6 +8,7 @@ import { parseDecimalSafe } from "@/lib/formatters";
 import type {
   APIResponse,
   AssetFundamentalQuantMetrics,
+  CashMovementInput,
   OrderSide,
   OrderStatus,
   Portfolio,
@@ -272,6 +273,23 @@ export const portfolioService = {
       return (resData as APIResponse<Portfolio>).data;
     }
     return resData as Portfolio;
+  },
+
+  /**
+   * Deposits or withdraws cash. The server applies the amount to its current balance.
+   * Send the same idempotencyKey when retrying a movement so it is applied only once.
+   */
+  async applyCashMovement(
+    portfolioId: string,
+    movement: CashMovementInput,
+    idempotencyKey: string,
+  ): Promise<Portfolio> {
+    const response = await apiClient.post<Portfolio>(
+      `/portfolios/${encodeURIComponent(portfolioId)}/cash-movements`,
+      movement,
+      { headers: { "Idempotency-Key": idempotencyKey } },
+    );
+    return response.data;
   },
 
   /**

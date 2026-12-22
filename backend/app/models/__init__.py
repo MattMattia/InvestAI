@@ -2,6 +2,7 @@
 
 from app.infrastructure.db.models.market_data import MarketBarModel
 from app.models.asset import AssetModel
+from app.models.cash_movement import CashMovementModel
 from app.models.holding import HoldingModel
 from app.models.organization import (
     MembershipStatus,
@@ -27,6 +28,7 @@ __all__ = [
     "AssetModel",
     "PortfolioModel",
     "HoldingModel",
+    "CashMovementModel",
     "RiskAuditSnapshotModel",
     "AuditLogModel",
     "RebalanceOrderModel",

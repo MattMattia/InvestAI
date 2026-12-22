@@ -61,6 +61,7 @@ _DOMAIN_TABLES = {
     "holdings",
     "rebalance_orders",
     "risk_audit_snapshots",
+    "cash_movements",
 }
 
 

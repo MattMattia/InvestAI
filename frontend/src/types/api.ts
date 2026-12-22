@@ -103,6 +103,13 @@ export interface Portfolio {
   updated_at?: string;
 }
 
+export interface CashMovementInput {
+  currency: "ARS" | "USD";
+  direction: "DEPOSIT" | "WITHDRAW";
+  /** Decimal string, greater than zero. */
+  amount: string;
+}
+
 export interface PortfolioCreateInput {
   name: string;
   investor_profile?: InvestorProfile | string;

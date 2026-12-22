@@ -1,7 +1,7 @@
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -11,11 +11,16 @@ from app.api.deps import (
     get_db_session,
     require_trader_or_admin,
 )
+from app.domain.models.fx import Currency
+from app.domain.services.cash_movement import CashLimitExceededError, apply_cash_movement
 from app.domain.services.decimal_utils import coerce_finite_decimal
+from app.domain.services.order_settlement import InsufficientCashError
+from app.models.cash_movement import CashMovementModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
 from app.models.user import UserModel
 from app.schemas.portfolio import (
+    CashMovementCreate,
     PortfolioCreate,
     PortfolioListItemResponse,
     PortfolioResponse,
@@ -175,6 +180,71 @@ async def update_portfolio(
 
     await db.flush()
     portfolio = await get_user_portfolio_or_404(id, current_user, db)
+    return build_portfolio_response(portfolio)
+
+
+@router.post("/{id}/cash-movements", response_model=PortfolioResponse)
+async def create_cash_movement(
+    id: str,
+    payload: CashMovementCreate,
+    current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    idempotency_key: Annotated[
+        str, Header(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    ],
+) -> PortfolioResponse:
+    """
+    Applies a deposit or withdrawal to the current balance of one currency.
+    Enforces RBAC (TRADER or ADMIN) and tenant ownership isolation.
+
+    Returns 409 when a withdrawal exceeds the cash. Repeating a request with the same
+    Idempotency-Key returns the current portfolio without moving cash again; reusing the key
+    for a different movement returns 422.
+    """
+    portfolio = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
+    # Read under the portfolio lock, so a concurrent duplicate sees the movement it repeats.
+    previous = (
+        await db.execute(
+            select(CashMovementModel).where(
+                CashMovementModel.portfolio_id == portfolio.id,
+                CashMovementModel.idempotency_key == idempotency_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if previous is not None:
+        if (previous.currency, previous.direction, previous.amount) != (
+            payload.currency.value,
+            payload.direction.value,
+            payload.amount,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="La Idempotency-Key ya se usó para otro movimiento de caja.",
+            )
+        return build_portfolio_response(portfolio)
+
+    cash_field = "cash_balance_usd" if payload.currency is Currency.USD else "cash_balance_ars"
+    current_cash = coerce_finite_decimal(getattr(portfolio, cash_field), cash_field)
+    try:
+        new_cash = apply_cash_movement(payload.direction, payload.amount, current_cash)
+    except InsufficientCashError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except CashLimitExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+
+    setattr(portfolio, cash_field, new_cash)
+    db.add(
+        CashMovementModel(
+            portfolio_id=portfolio.id,
+            idempotency_key=idempotency_key,
+            currency=payload.currency.value,
+            direction=payload.direction.value,
+            amount=payload.amount,
+        )
+    )
+    await db.flush()
     return build_portfolio_response(portfolio)
 
 

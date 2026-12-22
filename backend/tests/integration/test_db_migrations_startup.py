@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
 
-HEAD_REVISION = "003_b2b_organizations"
+HEAD_REVISION = "004_cash_movements"
 
 
 @pytest.fixture
@@ -76,7 +76,7 @@ async def test_legacy_create_all_database_in_sync_is_stamped(sqlite_target: Path
     await init_db()
 
     assert _version(sqlite_target) == [HEAD_REVISION]
-    assert {"organizations", "org_memberships"} <= _tables(sqlite_target)
+    assert {"organizations", "org_memberships", "cash_movements"} <= _tables(sqlite_target)
     with sqlite3.connect(sqlite_target) as conn:
         order_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(rebalance_orders)").fetchall()

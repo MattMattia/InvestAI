@@ -114,6 +114,11 @@ OptionalNonNegativeMoney = Annotated[
     BeforeValidator(lambda v: _parse_optional_decimal(v, allow_negative=False, allow_zero=True)),
 ]
 
+PositiveMoney = Annotated[
+    Decimal,
+    BeforeValidator(lambda v: _parse_decimal(v, allow_negative=False, allow_zero=False)),
+]
+
 PositivePrice = Annotated[
     Decimal,
     BeforeValidator(lambda v: _parse_decimal(v, allow_negative=False, allow_zero=False)),
