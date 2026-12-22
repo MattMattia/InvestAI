@@ -313,6 +313,10 @@ class MultiCalendarSessionManager:
     # State evaluation & transitions
     # ------------------------------------------------------------------
 
+    def now(self) -> datetime:
+        """Current instant from the injected clock, as aware UTC."""
+        return self._resolve_instant(None)
+
     def _resolve_instant(self, at: datetime | None) -> datetime:
         raw = self._clock() if at is None else at
         return _require_aware(raw, "at").astimezone(UTC)

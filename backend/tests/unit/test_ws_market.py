@@ -120,6 +120,7 @@ def provider_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Provider, "_LIVE_STATE", {})
     monkeypatch.setattr(Provider, "_SESSION_OPEN", {})
     monkeypatch.setattr(Provider, "_REAL_PRICES", {})
+    monkeypatch.setattr(Provider, "_SYNC_MARKS", {})
     monkeypatch.setattr(Provider, "_LAST_EXTERNAL_SYNC", 0.0)
     monkeypatch.setattr(Provider, "_FX_STATE", (1668.8, 1581.1))
     monkeypatch.setattr(Provider, "_FX_LAST_UPDATE_AT", None)

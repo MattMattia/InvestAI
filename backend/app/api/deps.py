@@ -21,7 +21,9 @@ from app.core.security import (
     InvalidTokenError,
     decode_token,
 )
+from app.domain.services.market_data_provider import BYMA_CURATED_UNIVERSE_MAP
 from app.domain.services.market_history_service import MarketHistoryService
+from app.domain.services.session_manager import MultiCalendarSessionManager
 from app.infrastructure.market_data.http_connector import HttpMarketConnector
 from app.infrastructure.market_data.quote_cache import InMemoryQuoteCache
 from app.models.user import UserModel
@@ -31,6 +33,7 @@ from app.schemas.user import UserRole
 
 # Instancia global en memoria con TTL de 30 segundos para cotizaciones en tiempo real
 global_quote_cache = InMemoryQuoteCache(ttl_seconds=30.0)
+market_session_manager = MultiCalendarSessionManager(catalog=BYMA_CURATED_UNIVERSE_MAP)
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
@@ -286,6 +289,7 @@ def get_market_service(
         connector=connector,
         session=db,
         cache=global_quote_cache,
+        session_manager=market_session_manager,
     )
 
 

@@ -17,7 +17,7 @@ from app.infrastructure.market_data import ssrf_guard
 pytestmark = pytest.mark.unit
 
 ART = timezone(timedelta(hours=-3))
-SESSION_DAY = datetime(2026, 11, 10, tzinfo=ART)  # Tuesday
+SESSION_DAY = datetime(2026, 11, 17, tzinfo=ART)  # Tuesday
 NVDA_STALE_SEED = 14290.0
 NVDA_REAL_PRICE = 12180.0
 NVDA_REAL_OPEN = 12270.0
@@ -32,6 +32,7 @@ def _freeze_time(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> None:
             return moment.astimezone(tz) if tz is not None else moment.replace(tzinfo=None)
 
     monkeypatch.setattr(mdp, "datetime", FrozenDateTime)
+    monkeypatch.setattr(Provider, "_CLOCK", staticmethod(lambda: moment.astimezone(UTC)))
 
 
 class FakeResponse:
@@ -134,11 +135,15 @@ def feed(monkeypatch: pytest.MonkeyPatch) -> FakeYahoo:
     monkeypatch.setattr(Provider, "_BARS_CACHE", {})
     monkeypatch.setattr(Provider, "_SESSION_OPEN", {})
     monkeypatch.setattr(Provider, "_REAL_PRICES", {})
+    monkeypatch.setattr(Provider, "_SYNC_MARKS", {})
     monkeypatch.setattr(Provider, "_LAST_EXTERNAL_SYNC", 0.0)
+    monkeypatch.setattr(
+        Provider,
+        "_CLOCK",
+        staticmethod(lambda: SESSION_DAY.replace(hour=12, minute=0).astimezone(UTC)),
+    )
     # The class-level semaphore binds to the first event loop that contends on it.
     monkeypatch.setattr(Provider, "_semaphore", asyncio.Semaphore(8))
-    monkeypatch.setattr(Provider, "_MARKET_OPEN_HM", (10, 30))
-    monkeypatch.setattr(Provider, "_MARKET_CLOSE_HM", (18, 0))
     monkeypatch.setitem(mdp.BYMA_CURATED_UNIVERSE_MAP["NVDA"], "target_price", NVDA_STALE_SEED)
     return fake
 
@@ -164,29 +169,6 @@ def test_market_schedule_follows_official_byma_window(
     assert status["is_market_open"] is expected_open
     assert status["market_open_time"] == "10:30"
     assert status["market_close_time"] == "18:00"
-
-
-def test_yahoo_trading_period_can_widen_but_never_shrink_the_window(feed: FakeYahoo):
-    def period(start_hm: tuple[int, int], end_hm: tuple[int, int]) -> dict[str, Any]:
-        return {
-            "currentTradingPeriod": {
-                "regular": {
-                    "start": int(
-                        SESSION_DAY.replace(hour=start_hm[0], minute=start_hm[1]).timestamp()
-                    ),
-                    "end": int(SESSION_DAY.replace(hour=end_hm[0], minute=end_hm[1]).timestamp()),
-                }
-            }
-        }
-
-    Provider._widen_schedule_from_yahoo(period((11, 0), (17, 0)))
-    assert (Provider._MARKET_OPEN_HM, Provider._MARKET_CLOSE_HM) == ((10, 30), (18, 0))
-
-    Provider._widen_schedule_from_yahoo(period((10, 0), (18, 30)))
-    assert (Provider._MARKET_OPEN_HM, Provider._MARKET_CLOSE_HM) == ((10, 0), (18, 30))
-
-    Provider._widen_schedule_from_yahoo(period((3, 0), (23, 0)))
-    assert (Provider._MARKET_OPEN_HM, Provider._MARKET_CLOSE_HM) == ((10, 0), (18, 30))
 
 
 async def test_live_quotes_payload_exposes_market_schedule(
@@ -238,16 +220,18 @@ async def test_google_fallback_measures_change_against_live_previous_close(feed:
     assert mdp.BYMA_CURATED_UNIVERSE_MAP["NVDA"]["target_price"] == 12200.0
 
 
-async def test_micro_tick_stays_within_tight_band_of_real_price(feed: FakeYahoo):
+async def test_last_price_equals_real_price_with_no_micro_ticks(feed: FakeYahoo):
     feed.routes["NVDA.BA"] = FakeResponse(
         200, _daily_quote_payload(NVDA_REAL_PRICE, NVDA_REAL_OPEN, previous_close=12400.0)
     )
     await Provider.fetch_live_quotes_batch(force_refresh=True)
+    initial = (await Provider.fetch_live_quotes_batch(["NVDA"]))["NVDA"]
+    vol_before = initial["volume_shares"]
 
-    tolerance = NVDA_REAL_PRICE * 0.0008 + 0.01  # ±0.08% plus cent rounding
     for _ in range(300):
         batch = await Provider.fetch_live_quotes_batch(["NVDA"])
-        assert abs(batch["NVDA"]["last_price"] - NVDA_REAL_PRICE) <= tolerance
+        assert batch["NVDA"]["last_price"] == NVDA_REAL_PRICE
+        assert batch["NVDA"]["volume_shares"] == vol_before
 
 
 async def test_intraday_bars_are_real_and_add_after_hours_only_when_closed(
@@ -268,10 +252,11 @@ async def test_intraday_bars_are_real_and_add_after_hours_only_when_closed(
     after_hours = [b for b in bars if not b["is_market_open"]]
     # Real candles, then the session is extended to the official close at the last traded price
     assert [b["close"] for b in session] == [*closes, NVDA_REAL_PRICE]
-    assert session[-1]["timestamp"].startswith("2026-11-10T18:00:00")
+    assert session[-1]["timestamp"].startswith("2026-11-17T18:00:00")
     assert bars[0]["open"] == NVDA_REAL_OPEN
-    assert bars[0]["timestamp"].startswith("2026-11-10T10:30:00")
+    assert bars[0]["timestamp"].startswith("2026-11-17T10:30:00")
     assert len(after_hours) == 4
+    assert all(b["open"] == NVDA_REAL_PRICE and b["close"] == NVDA_REAL_PRICE for b in after_hours)
     assert bars[: len(session)] == session  # after-hours points only at the tail
     assert bars[-1]["close"] == Provider._LIVE_STATE["NVDA"]["last_price"]
     assert Provider._LIVE_STATE["NVDA"]["open_price"] == NVDA_REAL_OPEN
@@ -294,7 +279,7 @@ async def test_intraday_bars_have_no_future_points_while_market_is_open(
     # Three real candles (last one at 10:40) plus the live point at "now"; real candles intact
     assert [b["close"] for b in bars[:3]] == [12260.0, 12240.0, 12215.0]
     assert len(bars) == 4
-    assert bars[-1]["timestamp"].startswith("2026-11-10T10:47:00")
+    assert bars[-1]["timestamp"].startswith("2026-11-17T10:47:00")
     assert all(b["is_market_open"] for b in bars)
     assert all(datetime.fromisoformat(b["timestamp"]) <= now for b in bars)
     assert bars[-1]["close"] == Provider._LIVE_STATE["NVDA"]["last_price"]
@@ -305,11 +290,22 @@ async def test_intraday_falls_back_to_last_real_series_then_synthetic_session(
 ):
     _freeze_time(monkeypatch, SESSION_DAY.replace(hour=12, minute=0))
 
-    # No provider reachable and nothing cached: deterministic session, never past "now".
+    # No real price and no real bars: never fabricate a 1D session from a seed.
+    assert await Provider.fetch_live_historical_bars("NVDA", "1D") == []
+
+    # With a real price but no real 1D bars: linear deterministic session (no future points).
+    feed.routes["NVDA.BA?range=5d&interval=1d"] = FakeResponse(
+        200, _daily_quote_payload(NVDA_REAL_PRICE, NVDA_REAL_OPEN, previous_close=12400.0)
+    )
+    await Provider.fetch_live_quotes_batch(force_refresh=True)
     synthetic = await Provider.fetch_live_historical_bars("NVDA", "1D")
-    assert synthetic[0]["timestamp"].startswith("2026-11-10T10:30:00")
-    assert synthetic[-1]["timestamp"].startswith("2026-11-10T12:00:00")
+    assert synthetic[0]["timestamp"].startswith("2026-11-17T10:30:00")
+    assert synthetic[-1]["timestamp"].startswith("2026-11-17T12:00:00")
     assert all(b["is_market_open"] for b in synthetic)
+    assert synthetic[-1]["close"] == NVDA_REAL_PRICE
+    # Linear ramp (monotonic non-increasing from 12270.0 to 12180.0, no sinusoidal oscillation).
+    closes_syn = [b["close"] for b in synthetic]
+    assert all(a >= b for a, b in zip(closes_syn, closes_syn[1:], strict=False))
 
     # Once a real series was seen, a later outage keeps serving it.
     closes = [12260.0, 12240.0, 12215.0]

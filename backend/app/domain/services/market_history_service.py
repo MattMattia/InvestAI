@@ -11,6 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.services.market_connector import BaseMarketConnector
+from app.domain.services.session_manager import MultiCalendarSessionManager
+from app.domain.services.session_ttl import bounded_storage_ttl, quote_cache_ttl_for_state
 from app.infrastructure.db.models.market_data import MarketBarModel
 from app.infrastructure.market_data.quote_cache import InMemoryQuoteCache
 from app.schemas.market_data import MarketBarDTO, MarketQuoteDTO, Timeframe
@@ -27,6 +29,7 @@ class MarketHistoryService:
         connector: BaseMarketConnector,
         session: AsyncSession,
         cache: InMemoryQuoteCache | None = None,
+        session_manager: MultiCalendarSessionManager | None = None,
     ):
         """
         Inicializa el servicio de historial de mercado.
@@ -36,10 +39,12 @@ class MarketHistoryService:
         connector: Conector hacia el proveedor de mercado (ej. HttpMarketConnector).
         session: Sesión de base de datos asíncrona de SQLAlchemy.
         cache: Instancia opcional de InMemoryQuoteCache para cotizaciones en vivo.
+        session_manager: Optional MultiCalendarSessionManager for session-aware cache TTL.
         """
         self.connector = connector
         self.session = session
         self.cache = cache
+        self.session_manager = session_manager
 
     async def get_or_fetch_bars(
         self,
@@ -181,6 +186,15 @@ class MarketHistoryService:
 
         quote = await self.connector.get_quote(norm_ticker)
         if self.cache is not None:
-            await self.cache.set(norm_ticker, quote)
+            if self.session_manager is None:
+                await self.cache.set(norm_ticker, quote)
+            else:
+                now = self.session_manager.now()
+                cal = self.session_manager.resolve_calendar(norm_ticker).calendar
+                session_info = self.session_manager.get_session(cal, at=now)
+                ttl = bounded_storage_ttl(
+                    quote_cache_ttl_for_state(session_info.state), session_info, now
+                )
+                await self.cache.set(norm_ticker, quote, ttl_seconds=ttl)
 
         return quote

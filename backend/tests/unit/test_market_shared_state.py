@@ -103,6 +103,7 @@ def follower(
     monkeypatch.setattr(Provider, "_BARS_CACHE", {})
     monkeypatch.setattr(Provider, "_SESSION_OPEN", {})
     monkeypatch.setattr(Provider, "_REAL_PRICES", {})
+    monkeypatch.setattr(Provider, "_SYNC_MARKS", {})
     monkeypatch.setattr(Provider, "_LAST_EXTERNAL_SYNC", 0.0)
     monkeypatch.setattr(Provider, "_FX_STATE", (1668.8, 1581.1))
     monkeypatch.setattr(Provider, "_FX_LAST_UPDATE_AT", None)
@@ -143,7 +144,8 @@ class TestQuotesPath:
         assert quote["base_price"] == 7000.0
         assert quote["previous_close"] == 6900.0
         assert quote["open_price"] == 6950.0
-        assert abs(quote["last_price"] - 7000.0) <= 7000.0 * 0.0008 + 0.01
+        assert quote["last_price"] == 7000.0
+        assert quote["volume_shares"] == 0
         assert (batch["ccl_rate"], batch["mep_rate"]) == (1700.5, 1650.25)
         assert Provider.real_price_snapshot()["GGAL"]["price"] == 7000.0
         assert batch["data_freshness"] == DataFreshness.LIVE.value
@@ -188,8 +190,7 @@ class TestQuotesPath:
 
         assert batch["GGAL"]["base_price"] == 7100.0
         assert Provider.real_price_snapshot()["GGAL"]["price"] == 7100.0
-        # The simulated price stays inside the micro-tick band around the new real price.
-        assert abs(batch["GGAL"]["last_price"] - 7100.0) <= 7100.0 * 0.0008 + 0.01
+        assert batch["GGAL"]["last_price"] == 7100.0
 
     async def test_request_path_rereads_the_store_only_after_five_seconds(
         self, follower: RedisMarketStateStore, monkeypatch: pytest.MonkeyPatch
@@ -271,8 +272,8 @@ class TestLeaderFetch:
         forbidden_http: ForbiddenHttp,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        recent = datetime.now(UTC) - timedelta(seconds=10)
-        await _publish(follower, _snapshot(generated_at=recent))
+        # Follower clock is NOW + 10 s; marks at NOW are inside the 45 s / 300 s TTLs.
+        await _publish(follower, _snapshot(generated_at=NOW))
 
         async def no_series(*_args: Any, **_kwargs: Any) -> int:
             return 0
