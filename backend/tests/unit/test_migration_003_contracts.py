@@ -89,6 +89,10 @@ _REVIEWED_ACCESSES: Counter[Access] = Counter(
             False,
         ),
         Access("app/services/market_price_sync.py", "persist_in_session", "HoldingModel", False),
+        # Reads only tickers, to avoid changing an asset that other users hold
+        Access(
+            "app/services/portfolio_service.py", "tickers_held_elsewhere", "HoldingModel", False
+        ),
         Access(
             "app/services/portfolio_reconciliation_service.py",
             "_load_owned_portfolio",

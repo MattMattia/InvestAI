@@ -15,12 +15,15 @@ import math
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import httpx
 import numpy as np
 
+from app.domain.models.asset import AssetType, classify_byma_instrument
 from app.domain.ports.market_state_store import (
     BarsEntry,
     MarketSnapshot,
@@ -33,12 +36,14 @@ from app.domain.services.data_freshness import (
     FreshnessStatus,
     freshness_status,
 )
+from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.domain.services.market_connector import classify_connector_outcome
 from app.domain.services.session_manager import (
     ART_TZ,
     ET_TZ,
     MarketCalendarId,
     MultiCalendarSessionManager,
+    SessionInfo,
     SessionState,
 )
 from app.domain.services.session_ttl import (
@@ -54,6 +59,42 @@ logger = logging.getLogger("investai.market_data")
 # data_freshness) se lee con PublicMarket10YProvider.freshness_status() (L-03, T-1.1.8).
 RealPricesSink = Callable[[dict[str, dict[str, Any]]], Awaitable[object]]
 ConnectorAttemptSink = Callable[[str, str, float], None]
+
+_EXECUTION_PRICE_SCALE = Decimal("0.00000001")
+_MAX_FUTURE_MARKET_TIME_SECONDS = 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionQuote:
+    """Single-read server-side execution quote and session state for order validation/settlement."""
+
+    ticker: str
+    price: Decimal | None
+    freshness: DataFreshness
+    observed_at: datetime | None
+    market_time: datetime | None
+    age_seconds: float | None
+    stale_after_seconds: float
+    market_open: bool
+    price_in_session: bool
+    source: str | None
+    currency: str | None
+    calendar: MarketCalendarId
+
+    @property
+    def has_real_price(self) -> bool:
+        return self.price is not None and self.price > Decimal("0")
+
+    @property
+    def is_fresh(self) -> bool:
+        return self.has_real_price and self.freshness in (
+            DataFreshness.LIVE,
+            DataFreshness.DELAYED,
+        )
+
+    @property
+    def is_executable(self) -> bool:
+        return self.is_fresh and self.market_open and self.price_in_session
 
 
 def _observe_attempt(
@@ -737,7 +778,7 @@ CALIBRATED_10Y_METRICS_CATALOG: dict[str, dict[str, Any]] = {
         "asset_type": "BOND",
         "currency": "ARS",
         "sector": "SOVEREIGN_BOND",
-        "reference_price": 838.70,
+        "reference_price": 83870.00,
         "yahoo_symbol": "AL30.BA",
         "history_start_date": "2020-09-04",
         "history_years_available": 5.8,
@@ -779,7 +820,7 @@ CALIBRATED_10Y_METRICS_CATALOG: dict[str, dict[str, Any]] = {
         "asset_type": "BOND",
         "currency": "ARS",
         "sector": "SOVEREIGN_BOND",
-        "reference_price": 864.20,
+        "reference_price": 85400.00,
         "yahoo_symbol": "GD30.BA",
         "history_start_date": "2020-09-04",
         "history_years_available": 5.8,
@@ -821,7 +862,7 @@ CALIBRATED_10Y_METRICS_CATALOG: dict[str, dict[str, Any]] = {
         "asset_type": "BOND",
         "currency": "ARS",
         "sector": "SOVEREIGN_BOND",
-        "reference_price": 768.00,
+        "reference_price": 67440.00,
         "yahoo_symbol": "AE38.BA",
         "history_start_date": "2020-09-04",
         "history_years_available": 5.8,
@@ -842,7 +883,7 @@ CALIBRATED_10Y_METRICS_CATALOG: dict[str, dict[str, Any]] = {
         "asset_type": "BOND",
         "currency": "ARS",
         "sector": "SOVEREIGN_BOND",
-        "reference_price": 782.50,
+        "reference_price": 78250.00,
         "yahoo_symbol": "GD35.BA",
         "history_start_date": "2020-09-04",
         "history_years_available": 5.8,
@@ -1009,7 +1050,7 @@ def infer_instrument_metadata(
             "asset_type": inferred_type,
             "currency": inferred_currency,
             "sector": inferred_sector,
-            "reference_price": 750.0 if inferred_currency == "ARS" else 68.5,
+            "reference_price": 75000.0 if inferred_currency == "ARS" else 68.5,
             "yahoo_symbol": f"{canonical_ticker}.BA",
             "history_start_date": "2020-09-04",
             "history_years_available": 5.8,
@@ -1413,7 +1454,7 @@ BYMA_CURATED_UNIVERSE_CATALOG: list[dict[str, Any]] = [
         "asset_type": "BOND",
         "currency": "ARS",
         "yahoo_symbol": "AL30.BA",
-        "target_price": 838.70,
+        "target_price": 83870.00,
         "volume_shares": 6500000,
     },
     {
@@ -1431,7 +1472,7 @@ BYMA_CURATED_UNIVERSE_CATALOG: list[dict[str, Any]] = [
         "asset_type": "BOND",
         "currency": "ARS",
         "yahoo_symbol": "GD30.BA",
-        "target_price": 854.00,
+        "target_price": 85400.00,
         "volume_shares": 3800000,
     },
     {
@@ -1449,7 +1490,7 @@ BYMA_CURATED_UNIVERSE_CATALOG: list[dict[str, Any]] = [
         "asset_type": "BOND",
         "currency": "ARS",
         "yahoo_symbol": "AE38.BA",
-        "target_price": 674.40,
+        "target_price": 67440.00,
         "volume_shares": 1920000,
     },
     {
@@ -1699,6 +1740,97 @@ class PublicMarket10YProvider:
             "current_art_time": now_art.strftime("%H:%M:%S ART"),
         }
 
+    @staticmethod
+    def _parse_yahoo_market_time(raw_ts: Any, observed_at: datetime) -> datetime | None:
+        """
+        Parse Yahoo Finance ``meta.regularMarketTime`` (positive Unix seconds).
+        Returns None when missing, non-positive/non-integer, or >60s ahead of observed_at.
+        """
+        if isinstance(raw_ts, bool) or not isinstance(raw_ts, int) or raw_ts <= 0:
+            return None
+        try:
+            market_dt = datetime.fromtimestamp(raw_ts, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+        if (
+            market_dt - observed_at.astimezone(UTC)
+        ).total_seconds() > _MAX_FUTURE_MARKET_TIME_SECONDS:
+            return None
+        return market_dt
+
+    @classmethod
+    def _yahoo_price_time(cls, meta: Mapping[str, Any], observed_at: datetime) -> datetime | None:
+        """
+        Time of the trade behind ``regularMarketPrice``, or None when it cannot be proven.
+
+        Yahoo treats the first BYMA half hour (10:30-11:00) as pre-market: it advances
+        ``regularMarketTime``, volume and day range while the price still repeats the previous
+        close. The time only dates the price from Yahoo's own regular session start onwards.
+        """
+        market_dt = cls._parse_yahoo_market_time(meta.get("regularMarketTime"), observed_at)
+        if market_dt is None:
+            return None
+        period = meta.get("currentTradingPeriod")
+        regular = period.get("regular") if isinstance(period, Mapping) else None
+        start = regular.get("start") if isinstance(regular, Mapping) else None
+        if isinstance(start, bool) or not isinstance(start, int) or start <= 0:
+            return None
+        if market_dt.timestamp() < start:
+            return None
+        price = meta.get("regularMarketPrice")
+        low, high = meta.get("regularMarketDayLow"), meta.get("regularMarketDayHigh")
+        if not price or (low and price < low) or (high and price > high):
+            return None
+        return market_dt
+
+    @staticmethod
+    def _parse_entry_market_time(entry: Mapping[str, Any] | None) -> datetime | None:
+        if entry is None:
+            return None
+        raw = entry.get("market_time")
+        if raw is None:
+            return None
+        if isinstance(raw, datetime):
+            if raw.tzinfo is None or raw.utcoffset() is None:
+                return None
+            return raw.astimezone(UTC)
+        if isinstance(raw, str):
+            try:
+                parsed = datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                return None
+            return parsed.astimezone(UTC)
+        return None
+
+    @classmethod
+    def _is_price_in_session(
+        cls,
+        entry: Mapping[str, Any] | None,
+        sess: SessionInfo,
+        now_utc: datetime,
+    ) -> bool:
+        """Check whether entry's market_time belongs to the current trading session (always True for 24x7)."""
+        if sess.session_open_local is None:
+            return True
+        market_dt = cls._parse_entry_market_time(entry)
+        if market_dt is None:
+            return False
+        tz = cls._calendar_tz(sess.calendar)
+        local_date = now_utc.astimezone(tz).date()
+        hour_str, minute_str = sess.session_open_local.split(":")
+        open_dt_utc = datetime(
+            local_date.year,
+            local_date.month,
+            local_date.day,
+            int(hour_str),
+            int(minute_str),
+            tzinfo=tz,
+            fold=0,
+        ).astimezone(UTC)
+        return market_dt >= open_dt_utc
+
     @classmethod
     def _ratchet_seed_price(
         cls,
@@ -1706,6 +1838,7 @@ class PublicMarket10YProvider:
         last_val: float,
         source: str,
         previous_close: float,
+        market_time: datetime | None = None,
     ) -> None:
         """
         Live State Ratchet: el último precio real descargado reemplaza en memoria a la
@@ -1714,6 +1847,16 @@ class PublicMarket10YProvider:
         """
         real_price = round(last_val, 2)
         observed_at = cls._CLOCK()
+        market_time_iso: str | None = None
+        if (
+            market_time is not None
+            and market_time.tzinfo is not None
+            and market_time.utcoffset() is not None
+            and (market_time.astimezone(UTC) - observed_at.astimezone(UTC)).total_seconds()
+            <= _MAX_FUTURE_MARKET_TIME_SECONDS
+        ):
+            market_time_iso = market_time.astimezone(UTC).isoformat()
+
         inst["target_price"] = real_price
         seed = BYMA_CURATED_UNIVERSE_MAP.get(inst["ticker"])
         if seed is not None:
@@ -1723,10 +1866,90 @@ class PublicMarket10YProvider:
             "previous_close": round(previous_close, 2),
             "source": source,
             "observed_at": observed_at.isoformat(),
+            "market_time": market_time_iso,
         }
         last = cls._LAST_REAL_UPDATE_AT
         if last is None or observed_at > last:
             cls._LAST_REAL_UPDATE_AT = observed_at
+
+    @staticmethod
+    def quote_currency(ticker: str) -> str | None:
+        """Currency in which the downloaded listing trades, or None outside the catalog."""
+        return BYMA_CURATED_UNIVERSE_MAP.get((ticker or "").strip().upper(), {}).get("currency")
+
+    @classmethod
+    def resolve_execution_quote(cls, ticker: str) -> ExecutionQuote:
+        """
+        Single in-memory read of real price, freshness, calendar session, and market_time
+        for order creation/execution. Never reads _LIVE_STATE seeds or client prices.
+        """
+        clean = (ticker or "").strip().upper()
+        now_utc = cls._CLOCK().astimezone(UTC)
+        mgr = cls._session_manager()
+
+        inst_meta = BYMA_CURATED_UNIVERSE_MAP.get(clean, {})
+        resolved_type = inst_meta.get("asset_type")
+        if resolved_type is None:
+            inferred = classify_byma_instrument(clean)
+            if inferred.asset_type != AssetType.UNKNOWN:
+                resolved_type = inferred.asset_type.value
+        cal = mgr.resolve_calendar(
+            ticker=clean,
+            asset_type=resolved_type,
+            market=inst_meta.get("market"),
+            yahoo_symbol=inst_meta.get("yahoo_symbol"),
+        ).calendar
+        sess = mgr.get_session(cal, at=now_utc)
+
+        entry = cls._REAL_PRICES.get(clean)
+        price_dec: Decimal | None = None
+        observed_at: datetime | None = None
+        market_time: datetime | None = None
+        source: str | None = None
+
+        if entry is not None:
+            raw_price = entry.get("price")
+            if raw_price is not None:
+                try:
+                    parsed_price = coerce_finite_decimal(str(raw_price), "price").quantize(
+                        _EXECUTION_PRICE_SCALE, rounding=ROUND_HALF_UP
+                    )
+                    if parsed_price > Decimal("0"):
+                        price_dec = parsed_price
+                except ValueError:
+                    price_dec = None
+
+            obs_raw = entry.get("observed_at")
+            if isinstance(obs_raw, str):
+                try:
+                    parsed_obs = datetime.fromisoformat(obs_raw)
+                    if parsed_obs.tzinfo is not None and parsed_obs.utcoffset() is not None:
+                        observed_at = parsed_obs.astimezone(UTC)
+                except ValueError:
+                    observed_at = None
+            market_time = cls._parse_entry_market_time(entry)
+            raw_source = entry.get("source")
+            source = str(raw_source) if isinstance(raw_source, str) else None
+
+        if price_dec is None:
+            fr_status = freshness_status(None, now_utc, cls.FRESHNESS_POLICY)
+        else:
+            fr_status = freshness_status(observed_at, now_utc, cls.FRESHNESS_POLICY)
+
+        return ExecutionQuote(
+            ticker=clean,
+            price=price_dec,
+            freshness=fr_status.data_freshness,
+            observed_at=observed_at,
+            market_time=market_time,
+            age_seconds=fr_status.age_seconds,
+            stale_after_seconds=cls.FRESHNESS_POLICY.stale_after_seconds,
+            market_open=sess.is_trading_active,
+            price_in_session=cls._is_price_in_session(entry, sess, now_utc),
+            source=source,
+            currency=cls.quote_currency(clean),
+            calendar=sess.calendar,
+        )
 
     @classmethod
     def real_price_snapshot(cls) -> dict[str, dict[str, Any]]:
@@ -1766,6 +1989,70 @@ class PublicMarket10YProvider:
             "data_freshness": status.data_freshness.value,
             "last_real_update_at": entry["observed_at"] if entry else None,
         }
+
+    @classmethod
+    def real_quotes_for_valuation(cls) -> dict[str, Any]:
+        """Return observed real quotes with exact Decimal prices and evaluated freshness."""
+        from decimal import Decimal
+
+        from app.domain.services.decimal_utils import coerce_finite_decimal
+        from app.domain.services.portfolio_valuation import RealQuote
+
+        now = cls._CLOCK()
+        quotes: dict[str, RealQuote] = {}
+        for ticker, entry in cls._REAL_PRICES.items():
+            raw_price = entry.get("price")
+            if raw_price is None:
+                continue
+            try:
+                price_dec = coerce_finite_decimal(str(raw_price), "price")
+            except ValueError:
+                continue
+            if price_dec <= Decimal("0"):
+                continue
+            obs_raw = entry.get("observed_at")
+            obs_dt = datetime.fromisoformat(obs_raw) if obs_raw else None
+            st = freshness_status(obs_dt, now, cls.FRESHNESS_POLICY)
+            quotes[ticker.strip().upper()] = RealQuote(
+                price=price_dec,
+                freshness=st.data_freshness.value,  # type: ignore[arg-type]
+                currency=cls.quote_currency(ticker),
+            )
+        return quotes
+
+    @classmethod
+    def fx_snapshot_for_valuation(cls, fx_ccl_override: Any = None) -> Any:
+        """
+        Return the real observed CCL FX snapshot for portfolio valuation.
+        Never falls back to static _FX_STATE seed when _FX_LAST_UPDATE_AT is None.
+        """
+        from decimal import Decimal
+
+        from app.domain.services.decimal_utils import coerce_finite_decimal
+        from app.domain.services.portfolio_valuation import FXSnapshot
+
+        if fx_ccl_override is not None:
+            ccl_dec = coerce_finite_decimal(fx_ccl_override, "fx_ccl")
+            return FXSnapshot(ccl=ccl_dec, freshness="LIVE")
+
+        if cls._FX_LAST_UPDATE_AT is None:
+            return FXSnapshot(ccl=None, freshness="STALE")
+
+        raw_ccl = cls._FX_STATE[0] if cls._FX_STATE else None
+        if raw_ccl is None:
+            return FXSnapshot(ccl=None, freshness="STALE")
+        try:
+            ccl_dec = coerce_finite_decimal(str(raw_ccl), "fx_ccl")
+        except ValueError:
+            return FXSnapshot(ccl=None, freshness="STALE")
+        if ccl_dec <= Decimal("0"):
+            return FXSnapshot(ccl=None, freshness="STALE")
+
+        fx_st = cls.fx_freshness_status()
+        return FXSnapshot(
+            ccl=ccl_dec,
+            freshness=fx_st.data_freshness.value,  # type: ignore[arg-type]
+        )
 
     # ------------------------------------------------------------------
     # Shared state between workers (L-05, T-1.2.5)
@@ -1985,6 +2272,11 @@ class PublicMarket10YProvider:
         if last is not None and cls._L1_MONOTONIC() - last < cls.SNAPSHOT_L1_MAX_AGE_SECONDS:
             return
         await cls.refresh_local_state()
+
+    @classmethod
+    async def sync_shared_state_if_stale(cls) -> None:
+        """Public wrapper refreshing L1 state from the shared store when older than L1 TTL."""
+        await cls._refresh_local_state_if_old()
 
     @staticmethod
     def _parse_fx_rates(payload: Any) -> tuple[float, float] | None:
@@ -2223,8 +2515,15 @@ class PublicMarket10YProvider:
                                         day_open = meta.get("regularMarketOpen") or (
                                             opens[-1] if opens else prev_val
                                         )
+                                        yahoo_market_time = cls._yahoo_price_time(
+                                            meta, cls._CLOCK()
+                                        )
                                         cls._ratchet_seed_price(
-                                            inst, last_val, "YAHOO_LIVE", prev_val
+                                            inst,
+                                            last_val,
+                                            "YAHOO_LIVE",
+                                            prev_val,
+                                            market_time=yahoo_market_time,
                                         )
                                         if meta.get("regularMarketOpen") or opens:
                                             cls._SESSION_OPEN[t] = round(float(day_open), 2)
@@ -2319,7 +2618,11 @@ class PublicMarket10YProvider:
                                             or last_val
                                         )
                                         cls._ratchet_seed_price(
-                                            inst, last_val, "GOOGLE_BCBA_LIVE", prev_val
+                                            inst,
+                                            last_val,
+                                            "GOOGLE_BCBA_LIVE",
+                                            prev_val,
+                                            market_time=None,
                                         )
                                         chg_nom = round(last_val - prev_val, 2)
                                         chg_pct = (
@@ -2499,6 +2802,13 @@ class PublicMarket10YProvider:
             sess = mgr.get_session(cal, at=now_utc)
             q["market_calendar"] = sess.calendar.value
             q["session_state"] = sess.state.value
+            q["price_unit"] = classify_byma_instrument(
+                q["ticker"], declared_type=q.get("asset_type") or inst_meta.get("asset_type")
+            ).price_unit
+            q["market_open"] = sess.is_trading_active
+            q["price_in_session"] = cls._is_price_in_session(
+                cls._REAL_PRICES.get(q["ticker"]), sess, now_utc
+            )
 
         result_dict = {q["ticker"]: q for q in quotes_list}
         result_dict["quotes"] = quotes_list

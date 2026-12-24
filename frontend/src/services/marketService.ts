@@ -58,11 +58,17 @@ function sanitizeQuote(raw: RawQuote): MarketQuote {
   const chgPct =
     Number(raw.change_pct) || (prevClose > 0 ? Number(((chgNom / prevClose) * 100).toFixed(2)) : 0);
   const freshness = parseDataFreshness(raw.data_freshness);
+  const priceUnit = raw.price_unit === 100 ? 100 : raw.price_unit === 1 ? 1 : undefined;
   return {
     ticker: String(raw.ticker || "").toUpperCase(),
     name: String(raw.name || raw.ticker || ""),
     asset_type: (raw.asset_type as MarketQuote["asset_type"]) || "STOCK",
     currency: raw.currency === "USD" ? "USD" : "ARS",
+    ...(priceUnit ? { price_unit: priceUnit } : {}),
+    ...(typeof raw.market_open === "boolean" ? { market_open: raw.market_open } : {}),
+    ...(typeof raw.price_in_session === "boolean"
+      ? { price_in_session: raw.price_in_session }
+      : {}),
     last_price: lastPrice,
     open_price: Number(raw.open_price) || lastPrice,
     high_price: Number(raw.high_price) || lastPrice,
@@ -282,7 +288,7 @@ const CURATED_INSTRUMENTS: CalibratedInstrumentSeed[] = [
     name: "Bono República Argentina Step Up 2030 (ARS)",
     asset_type: "BOND",
     currency: "ARS",
-    target_price: 838.7,
+    target_price: 83870.0,
     volume_shares: 6500000,
   },
   {
@@ -298,7 +304,7 @@ const CURATED_INSTRUMENTS: CalibratedInstrumentSeed[] = [
     name: "Bono Global República Argentina Step Up 2030 (ARS)",
     asset_type: "BOND",
     currency: "ARS",
-    target_price: 854.0,
+    target_price: 85400.0,
     volume_shares: 3800000,
   },
   {
@@ -314,7 +320,7 @@ const CURATED_INSTRUMENTS: CalibratedInstrumentSeed[] = [
     name: "Bono República Argentina 2038 (ARS)",
     asset_type: "BOND",
     currency: "ARS",
-    target_price: 674.4,
+    target_price: 67440.0,
     volume_shares: 1920000,
   },
   {

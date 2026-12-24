@@ -73,6 +73,7 @@ class IngestionUploadResponse(BaseModel):
     is_successful: bool
     has_partial_errors: bool
     errors: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class IngestionReportSummary(BaseSchema):

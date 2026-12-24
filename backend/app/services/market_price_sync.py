@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.database import MARKET_PRICE_SYNC_LOCK_KEY
 from app.domain.services.decimal_utils import coerce_finite_decimal
+from app.domain.services.market_data_provider import PublicMarket10YProvider
+from app.domain.services.order_settlement import resolve_settlement_currency
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 
@@ -98,19 +100,23 @@ class MarketPriceSync:
 
         written: set[str] = set()
         for ticker, (price, entry) in valid.items():
-            result = await session.execute(
-                update(HoldingModel)
-                .where(HoldingModel.asset_ticker == ticker)
-                .where(HoldingModel.current_price != price)
-                .values(current_price=price)
-            )
-            if result.rowcount:
-                written.add(ticker)
-
-            payload_price = float(price)
             asset = (
                 await session.execute(select(AssetModel).where(AssetModel.ticker == ticker))
             ).scalar_one_or_none()
+            quote_currency = PublicMarket10YProvider.quote_currency(ticker)
+            asset_currency = resolve_settlement_currency(ticker, asset.currency if asset else None)
+            # A peso quote must not overwrite the price of a position kept in dollars
+            if quote_currency in (None, asset_currency):
+                result = await session.execute(
+                    update(HoldingModel)
+                    .where(HoldingModel.asset_ticker == ticker)
+                    .where(HoldingModel.current_price != price)
+                    .values(current_price=price)
+                )
+                if result.rowcount:
+                    written.add(ticker)
+
+            payload_price = float(price)
             if (
                 asset is not None
                 and (asset.metrics_payload or {}).get("current_price") != payload_price

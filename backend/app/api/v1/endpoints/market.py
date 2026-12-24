@@ -30,6 +30,10 @@ from app.api.deps import (
 )
 from app.api.middleware.trace import get_current_request_id
 from app.core.metrics import default_metrics
+from app.domain.models.asset import (
+    classify_byma_instrument,
+    normalize_sector,
+)
 from app.domain.services.decimal_utils import coerce_finite_decimal
 from app.domain.services.fx_calculator import (
     FXCalculatorError,
@@ -580,13 +584,16 @@ async def _upsert_asset_metrics_in_db(
             except ValueError:
                 cedear_ratio_dec = None
 
+        classified = classify_byma_instrument(ticker, declared_type=meta.get("asset_type"))
+        norm_sector = normalize_sector(meta.get("sector"))
         asset = AssetModel(
             ticker=ticker,
             name=meta.get("name", ticker),
-            asset_type=meta.get("asset_type", "STOCK"),
+            asset_type=classified.asset_type.value,
             currency=meta.get("currency", "ARS"),
-            sector=meta.get("sector", "OTHER"),
+            sector=norm_sector.value,
             market="BYMA",
+            price_unit=classified.price_unit,
             cedear_ratio=cedear_ratio_dec,
             underlying_ticker=meta.get("underlying_ticker"),
         )

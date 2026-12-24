@@ -10,11 +10,13 @@ is set, otherwise SQLite in-memory; ADR-0007).
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
 import pytest
 from app.core.security import create_access_token, get_password_hash
+from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
@@ -28,6 +30,34 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 pytestmark = pytest.mark.integration
 
 SessionFactory = async_sessionmaker[AsyncSession]
+
+_OPEN_SESSION_UTC = datetime(2026, 12, 22, 17, 0, tzinfo=UTC)  # 14:00 ART (BYMA open)
+
+
+def _seed_market_quotes(
+    monkeypatch: pytest.MonkeyPatch,
+    prices: dict[str, float],
+    *,
+    fx_ccl: float | None = None,
+) -> None:
+    monkeypatch.setattr(PublicMarket10YProvider, "_CLOCK", staticmethod(lambda: _OPEN_SESSION_UTC))
+    monkeypatch.setattr(
+        PublicMarket10YProvider,
+        "_REAL_PRICES",
+        {
+            t.upper(): {
+                "price": px,
+                "previous_close": px,
+                "source": "YAHOO_LIVE",
+                "observed_at": _OPEN_SESSION_UTC.isoformat(),
+                "market_time": _OPEN_SESSION_UTC.isoformat(),
+            }
+            for t, px in prices.items()
+        },
+    )
+    if fx_ccl is not None:
+        monkeypatch.setattr(PublicMarket10YProvider, "_FX_STATE", (fx_ccl, fx_ccl - 50.0))
+        monkeypatch.setattr(PublicMarket10YProvider, "_FX_LAST_UPDATE_AT", _OPEN_SESSION_UTC)
 
 
 async def _seed_trader_and_portfolio(
@@ -80,9 +110,12 @@ async def _seed_trader_and_portfolio(
 
 
 async def test_buy_3_at_1234_57_exact_byma_settlement(
-    async_client: httpx.AsyncClient, session_factory: SessionFactory
+    async_client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Buy 3 @ 1234.57 ARS -> cash = 10000.00 - (3703.71 + 18.52 + 3.89 + 3.70) = 6270.18 exact."""
+    _seed_market_quotes(monkeypatch, {"GGAL": 1234.57})
     portfolio_id, headers = await _seed_trader_and_portfolio(
         session_factory,
         cash_ars=Decimal("10000.00"),
@@ -114,6 +147,7 @@ async def test_buy_3_at_1234_57_exact_byma_settlement(
     assert Decimal(body["cash_balance_ars"]) == Decimal("6270.18")
 
     # Also test HALF_UP on 1 @ 5.00 ARS: broker_fee = 0.025 -> 0.03 (not 0.02)
+    _seed_market_quotes(monkeypatch, {"GGAL": 5.00})
     create_hu = await async_client.post(
         "/api/v1/orders",
         headers=headers,
@@ -138,9 +172,12 @@ async def test_buy_3_at_1234_57_exact_byma_settlement(
 
 
 async def test_underfunded_buy_and_invalid_sells_return_409_without_mutation(
-    async_client: httpx.AsyncClient, session_factory: SessionFactory
+    async_client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Underfunded buy, unheld sell, and oversized sell return 409 and leave state untouched."""
+    _seed_market_quotes(monkeypatch, {"GGAL": 100.00, "YPFD": 500.00})
     portfolio_id, headers = await _seed_trader_and_portfolio(
         session_factory,
         cash_ars=Decimal("1000.00"),
@@ -248,9 +285,12 @@ async def test_fractional_order_quantity_returns_422(
 
 
 async def test_patch_on_executed_order_returns_409_no_double_settlement(
-    async_client: httpx.AsyncClient, session_factory: SessionFactory
+    async_client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PATCH on an EXECUTED order returns 409 and never settles a second time."""
+    _seed_market_quotes(monkeypatch, {"GGAL": 1000.00})
     portfolio_id, headers = await _seed_trader_and_portfolio(
         session_factory,
         cash_ars=Decimal("50000.00"),
@@ -300,9 +340,12 @@ async def test_patch_on_executed_order_returns_409_no_double_settlement(
 
 
 async def test_missing_price_returns_422_and_non_listed_usd_asset_debits_usd(
-    async_client: httpx.AsyncClient, session_factory: SessionFactory
+    async_client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Order without price returns 422; buy of USD asset outside USD_NATIVE_TICKERS debits USD."""
+    """LIMIT order without price returns 422; buy of USD asset outside USD_NATIVE_TICKERS debits USD."""
+    _seed_market_quotes(monkeypatch, {"ONUSD": 100.00})
     portfolio_id, headers = await _seed_trader_and_portfolio(
         session_factory,
         cash_ars=Decimal("100000.00"),
@@ -324,7 +367,7 @@ async def test_missing_price_returns_422_and_non_listed_usd_asset_debits_usd(
             "portfolio_id": portfolio_id,
             "ticker": "ONUSD",
             "side": "BUY",
-            "order_type": "MARKET",
+            "order_type": "LIMIT",
             "quantity": 10,
         },
     )
@@ -358,16 +401,25 @@ async def test_missing_price_returns_422_and_non_listed_usd_asset_debits_usd(
 
 
 async def test_rebalance_persists_currency_usd_and_zero_price_line_rules(
-    async_client: httpx.AsyncClient, session_factory: SessionFactory
+    async_client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Rebalance stores currency='USD' on USD assets; zero-price line fails /execute (422) but cancels."""
+    """Rebalance stores currency='USD' on executable USD assets, skips persisting non-real lines, and zero-share orders fail /execute (422) but cancel."""
+    _seed_market_quotes(monkeypatch, {"AL30D": 68.00}, fx_ccl=1200.0)
     portfolio_id, headers = await _seed_trader_and_portfolio(
         session_factory,
         cash_ars=Decimal("100000.00"),
         cash_usd=Decimal("5000.00"),
         assets=[
-            AssetModel(ticker="AL30D", name="Bonar 2030 USD", asset_type="BOND", currency="USD"),
-            AssetModel(ticker="NOPX", name="Sin Precio", asset_type="STOCK", currency="ARS"),
+            AssetModel(
+                ticker="AL30D",
+                name="Bonar 2030 USD",
+                asset_type="BOND_SOVEREIGN",
+                currency="USD",
+                price_unit=100,
+            ),
+            AssetModel(ticker="NOPX", name="Sin Precio", asset_type="EQUITY", currency="ARS"),
         ],
         holdings=[
             ("AL30D", Decimal("10"), Decimal("65.00"), Decimal("68.00")),
@@ -383,10 +435,15 @@ async def test_rebalance_persists_currency_usd_and_zero_price_line_rules(
                 {"ticker": "AL30D", "target_weight": 50.0, "tolerance_band": 1.0},
                 {"ticker": "NOPX", "target_weight": 50.0, "tolerance_band": 1.0},
             ],
-            "fx_ccl": 1200.0,
         },
     )
     assert reb_res.status_code == 200
+    resp_by_ticker = {o["ticker"]: o for o in reb_res.json()["orders"]}
+    assert resp_by_ticker["AL30D"]["is_executable"] is True
+    assert resp_by_ticker["AL30D"]["currency"] == "USD"
+    assert resp_by_ticker["NOPX"]["is_executable"] is False
+    assert resp_by_ticker["NOPX"]["estimated_shares"] == 0
+    assert Decimal(str(resp_by_ticker["NOPX"]["price_used"])) == Decimal("0")
 
     async with session_factory() as session:
         orders = (
@@ -403,19 +460,39 @@ async def test_rebalance_persists_currency_usd_and_zero_price_line_rules(
 
     by_ticker = {o.ticker: o for o in orders}
     assert "AL30D" in by_ticker
-    assert hasattr(by_ticker["AL30D"], "currency")
     assert by_ticker["AL30D"].currency == "USD"
+    assert by_ticker["AL30D"].order_type == "MARKET"
+    assert "NOPX" not in by_ticker
 
-    assert "NOPX" in by_ticker
-    nopx = by_ticker["NOPX"]
-    assert nopx.estimated_shares == 0
-    assert Decimal(str(nopx.price_used)) == Decimal("0")
+    # A zero-share order persisted in DB with a valid real quote still fails /execute with 422 and cancels cleanly
+    _seed_market_quotes(monkeypatch, {"AL30D": 68.00, "NOPX": 100.00}, fx_ccl=1200.0)
+    nopx_id = str(uuid.uuid4())
+    async with session_factory() as session:
+        session.add(
+            RebalanceOrderModel(
+                id=nopx_id,
+                portfolio_id=portfolio_id,
+                ticker="NOPX",
+                side="BUY",
+                currency="ARS",
+                order_type="MARKET",
+                limit_price=None,
+                current_weight=Decimal("0"),
+                target_weight=Decimal("50"),
+                delta_amount=Decimal("0"),
+                estimated_shares=0,
+                price_used=Decimal("0"),
+                status="PENDING",
+                justification="Zero-share order",
+            )
+        )
+        await session.commit()
 
-    exec_nopx = await async_client.post(f"/api/v1/orders/{nopx.id}/execute", headers=headers)
+    exec_nopx = await async_client.post(f"/api/v1/orders/{nopx_id}/execute", headers=headers)
     assert exec_nopx.status_code == 422
 
     cancel_nopx = await async_client.patch(
-        f"/api/v1/orders/{nopx.id}",
+        f"/api/v1/orders/{nopx_id}",
         headers=headers,
         json={"new_state": "CANCELLED", "reason": "Sin cotizacion"},
     )
@@ -530,9 +607,17 @@ async def test_postgres_numeric_20_8_preserves_18_significant_digits(
 
 
 async def test_rest_serialization_strings_for_accounting_and_numbers_for_analytics(
-    async_client: httpx.AsyncClient, session_factory: SessionFactory
+    async_client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Accounting fields serialize as JSON strings; asset_metrics stays numeric; risk report serializes."""
+    from datetime import UTC, datetime
+
+    from app.domain.services.market_data_provider import PublicMarket10YProvider
+
+    monkeypatch.setattr(PublicMarket10YProvider, "_FX_STATE", (1750.0, 1700.0))
+    monkeypatch.setattr(PublicMarket10YProvider, "_FX_LAST_UPDATE_AT", datetime.now(UTC))
     portfolio_id, headers = await _seed_trader_and_portfolio(
         session_factory,
         cash_ars=Decimal("250000.00"),

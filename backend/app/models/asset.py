@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, Float, Integer, String
+from sqlalchemy import JSON, CheckConstraint, DateTime, Float, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 class AssetModel(Base):
     __tablename__ = "assets"
+    __table_args__ = (CheckConstraint("price_unit IN (1, 100)", name="price_unit_valid"),)
 
     ticker: Mapped[str] = mapped_column(
         String(30),
@@ -44,6 +45,12 @@ class AssetModel(Base):
         String(50),
         default="BYMA",
         server_default="BYMA",
+        nullable=False,
+    )
+    price_unit: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        server_default="1",
         nullable=False,
     )
     cedear_ratio: Mapped[Decimal | None] = mapped_column(

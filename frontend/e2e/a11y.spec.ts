@@ -334,3 +334,71 @@ test("market monitor STALE banner wraps without horizontal clipping on mobile", 
   expect(layoutMetrics.noDocOverflow).toBe(true);
   await expectNoBlockingViolations(page, testInfo);
 });
+
+test("portfolio FX_UNAVAILABLE and PARTIAL_STALE banners pass a11y", async ({ page }, testInfo) => {
+  await page.route("**/api/v1/portfolios/p-1", (route) =>
+    route.fulfill({
+      json: {
+        id: "p-1",
+        user_id: "u-1",
+        name: "Cartera Mixta E2E",
+        investor_profile: "MODERATE",
+        cash_balance_ars: 100000,
+        cash_balance_usd: 200,
+        total_market_value_ars: null,
+        total_market_value_usd: null,
+        total_cost_ars: null,
+        unrealized_pnl_ars: null,
+        unrealized_pnl_pct: null,
+        subtotal_ars: "165000.00",
+        subtotal_usd: "884.50",
+        fx_ccl_used: null,
+        fx_data_freshness: "STALE",
+        stale_tickers: ["AL30D"],
+        warnings: [],
+        valuation_status: "FX_UNAVAILABLE",
+        holdings_count: 1,
+        holdings: [
+          {
+            id: 2,
+            portfolio_id: "p-1",
+            asset_ticker: "AL30D",
+            quantity: "1000",
+            average_buy_price: "65.00",
+            current_price: "68.45",
+            price_unit: 100,
+            price_freshness: "STALE",
+            price_is_real: false,
+            market_value_native: "684.50",
+            total_cost_native: "650.00",
+            unrealized_pnl_native: "34.50",
+            unrealized_pnl_pct: "5.31",
+            weight_pct: null,
+            scale_warning: null,
+            asset: {
+              ticker: "AL30D",
+              name: "Bono AL30D",
+              asset_type: "BOND_SOVEREIGN",
+              currency: "USD",
+              sector: "GOVERNMENT",
+              market: "BYMA",
+              price_unit: 100,
+            },
+          },
+        ],
+      },
+    }),
+  );
+
+  await signIn(page);
+  await page.goto("/#portfolios?id=p-1");
+
+  await expect(page.getByRole("alert")).toContainText(
+    "Sin tipo de cambio CCL real disponible: los saldos en ARS y USD se informan por separado.",
+  );
+  await expect(page.getByRole("status")).toContainText(
+    "Valuación parcial con precios de referencia (sin cotización real vigente: AL30D).",
+  );
+  await expect(page.getByLabel("Sin cotización real vigente")).toBeVisible();
+  await expectNoBlockingViolations(page, testInfo);
+});

@@ -8,23 +8,34 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
 from typing import Any
 
 from pydantic import Field
 
+from app.domain.models.asset import (
+    AssetType,
+    Currency,
+    InstrumentClassification,
+    classify_byma_instrument,
+    normalize_asset_type,
+    rescale_quote_price,
+)
 from app.domain.services.ingestion.base_parser import (
     RawHoldingRecord,
     _sanitize_formula_prefix,
+    normalize_header_name,
 )
 from app.domain.services.market_data_provider import (
     BROKER_DESCRIPTION_TO_TICKER_MAP,
     CALIBRATED_10Y_METRICS_CATALOG,
     KNOWN_BOND_PREFIXES,
     KNOWN_CEDEAR_TICKERS,
+    infer_instrument_metadata,
 )
+from app.domain.services.portfolio_valuation import normalize_imported_bond_prices
 from app.schemas.envelope import BaseSchema
 
 # ============================================================================
@@ -104,6 +115,39 @@ class CleaningErrorCode(str, Enum):
     UNSUPPORTED_CURRENCY = "UNSUPPORTED_CURRENCY"
 
 
+_TYPE_HINT_KEYS: tuple[str, ...] = ("Tipo", "tipo", "TipoActivo", "asset_type", "Clase")
+_DESCRIPTION_KEYS: tuple[str, ...] = ("Descripcion", "descripcion", "Especie", "Instrumento")
+
+
+def _first_raw_text(raw_fields: Mapping[str, Any] | None, keys: tuple[str, ...]) -> str:
+    return next((str(raw_fields[k]) for k in keys if raw_fields.get(k)), "") if raw_fields else ""
+
+
+def infer_broker_record_metadata(
+    ticker: str, currency: str, raw_fields: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Infer the instrument metadata of a broker row from its description and type columns."""
+    return infer_instrument_metadata(
+        _first_raw_text(raw_fields, _DESCRIPTION_KEYS) or ticker,
+        raw_type_hint=_first_raw_text(raw_fields, _TYPE_HINT_KEYS),
+        raw_currency_hint=currency,
+    )
+
+
+def classify_broker_record(
+    ticker: str, currency: str, raw_fields: Mapping[str, Any] | None = None
+) -> InstrumentClassification:
+    """
+    Classify a broker row. The cleaning pipeline (price scale) and the planner (asset creation)
+    both use this function, so a price is never stored under a different ``price_unit``.
+    """
+    declared = normalize_asset_type(_first_raw_text(raw_fields, _TYPE_HINT_KEYS))
+    if declared == AssetType.UNKNOWN:
+        meta = infer_broker_record_metadata(ticker, currency, raw_fields)
+        declared = normalize_asset_type(meta.get("asset_type"))
+    return classify_byma_instrument(ticker, declared_type=declared)
+
+
 class CleanHoldingRecord(BaseSchema):
     """
     Immutable, validated holding record ready for accounting checks and
@@ -115,6 +159,11 @@ class CleanHoldingRecord(BaseSchema):
     quantity: Decimal = Field(gt=0, lt=MAX_HOLDING_QUANTITY)
     avg_price: Decimal | None = Field(default=None, gt=0, lt=MAX_HOLDING_PRICE)
     currency: str = Field(default="ARS", pattern=r"^(ARS|USD)$")
+    # False when the file does not say the currency and ``currency`` is only the default
+    currency_declared: bool = Field(default=True)
+    scale_verified: bool = Field(default=True)
+    # Quote unit of avg_price; None means it is already in the unit of the stored asset
+    price_unit: int | None = Field(default=None)
     raw_fields: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -600,6 +649,65 @@ class DataCleaningPipeline:
                 )
                 continue
 
+            has_currency_text = bool(raw.raw_currency and str(raw.raw_currency).strip())
+            currency_declared = has_currency_text or inferred_default == "USD"
+
+            # 5. Fixed-income quote scale normalization (price_unit == 100)
+            classified = classify_broker_record(ticker, currency, raw.raw_fields)
+            if classified.currency == Currency.USD:
+                # Dollar species (e.g. AL30D) settle in USD whatever the file omits
+                currency = "USD"
+                currency_declared = True
+            # Without a price there is no evidence about the stored scale
+            scale_verified = classified.price_unit != 100
+            if classified.price_unit == 100 and avg_price is not None:
+                cur_px, buy_px, cur_tot, init_tot = self._extract_scale_pairs(
+                    raw.raw_fields, avg_price
+                )
+                try:
+                    scale_res = normalize_imported_bond_prices(
+                        ticker=ticker,
+                        price_unit=classified.price_unit,
+                        quantity=quantity,
+                        purchase_price=buy_px,
+                        current_price=cur_px,
+                        current_total=cur_tot,
+                        initial_total=init_tot,
+                    )
+                except ValueError as exc:
+                    invalid_records.append(
+                        InvalidHoldingRecord(
+                            row_number=raw.row_number,
+                            raw_ticker=raw.raw_ticker,
+                            raw_quantity=raw.raw_quantity,
+                            error_code=CleaningErrorCode.INVALID_PRICE,
+                            reason=str(exc),
+                        )
+                    )
+                    continue
+                scale_verified = scale_res.scale_verified
+                if scale_res.converted_from_1vn:
+                    scaled_avg = (avg_price * Decimal("100")).quantize(
+                        HOLDING_DECIMAL_QUANTIZE, rounding=ROUND_HALF_UP
+                    )
+                    if scaled_avg >= MAX_HOLDING_PRICE:
+                        invalid_records.append(
+                            InvalidHoldingRecord(
+                                row_number=raw.row_number,
+                                raw_ticker=raw.raw_ticker,
+                                raw_quantity=raw.raw_quantity,
+                                error_code=CleaningErrorCode.INVALID_PRICE,
+                                reason=(
+                                    f"Scaled price {scaled_avg} exceeds maximum limit "
+                                    f"(< {MAX_HOLDING_PRICE})"
+                                ),
+                            )
+                        )
+                        continue
+                    avg_price = scaled_avg
+                if scale_res.warning is not None:
+                    warnings.append(f"Row {raw.row_number} ({ticker}): {scale_res.warning}")
+
             valid_records.append(
                 CleanHoldingRecord(
                     row_number=raw.row_number,
@@ -607,6 +715,9 @@ class DataCleaningPipeline:
                     quantity=quantity,
                     avg_price=avg_price,
                     currency=currency,
+                    currency_declared=currency_declared,
+                    scale_verified=scale_verified,
+                    price_unit=classified.price_unit,
                     raw_fields=dict(raw.raw_fields),
                 )
             )
@@ -616,6 +727,132 @@ class DataCleaningPipeline:
             invalid_records=invalid_records,
             warnings=warnings,
         )
+
+    @classmethod
+    def align_to_stored_unit(
+        cls, record: CleanHoldingRecord, stored_unit: int
+    ) -> tuple[CleanHoldingRecord, str | None]:
+        """
+        Express the price of a record in the quote unit of the asset already stored.
+
+        A row classified per 1 nominal proves nothing about a stored bond: its scale is checked
+        against the row totals, as for any other bond. Returns the record and an optional warning.
+        """
+        if record.price_unit is None or record.price_unit == stored_unit:
+            return record, None
+        if stored_unit == 1:
+            price = record.avg_price
+            if price is not None:
+                price = rescale_quote_price(price, record.price_unit, stored_unit)
+            return record.model_copy(update={"avg_price": price, "price_unit": stored_unit}), None
+        if record.avg_price is None:
+            return (
+                record.model_copy(update={"price_unit": stored_unit, "scale_verified": False}),
+                None,
+            )
+
+        cur_px, buy_px, cur_tot, init_tot = cls._extract_scale_pairs(
+            record.raw_fields, record.avg_price
+        )
+        checked = normalize_imported_bond_prices(
+            ticker=record.ticker,
+            price_unit=stored_unit,
+            quantity=record.quantity,
+            purchase_price=buy_px,
+            current_price=cur_px,
+            current_total=cur_tot,
+            initial_total=init_tot,
+        )
+        price = record.avg_price
+        if checked.converted_from_1vn:
+            price = rescale_quote_price(price, 1, stored_unit)
+        aligned = record.model_copy(
+            update={
+                "avg_price": price,
+                "price_unit": stored_unit,
+                "scale_verified": checked.scale_verified,
+            }
+        )
+        return aligned, checked.warning
+
+    @classmethod
+    def _extract_scale_pairs(
+        cls,
+        raw_fields: dict[str, Any],
+        resolved_avg_price: Decimal,
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None, Decimal | None]:
+        """Extract (current_price, purchase_price, current_total, initial_total) without crossing."""
+        if not raw_fields:
+            return None, resolved_avg_price, None, None
+
+        cur_price_keys = {
+            "precio",
+            "price",
+            "precio actual",
+            "precioactual",
+            "cotizacion",
+            "ultimo precio",
+            "ult precio",
+            "market price",
+            "current price",
+        }
+        buy_price_keys = {
+            "precio compra",
+            "preciocompra",
+            "precio promedio",
+            "precio de compra",
+            "precio promedio de compra",
+            "precio promedio compra",
+            "ppc",
+            "costo promedio",
+            "costo unitario",
+            "avg price",
+            "average price",
+            "purchase price",
+        }
+        cur_total_keys = {
+            "valor actual",
+            "valoractual",
+            "importe",
+            "monto",
+            "valuacion",
+            "total",
+            "monto total",
+            "monto valorizado",
+            "saldo valorizado",
+            "valuacion actual",
+            "valuacion al cierre",
+            "importe total",
+            "valor mercado",
+        }
+        init_total_keys = {
+            "valor inicial",
+            "valorinicial",
+            "monto inicial",
+            "importe inicial",
+            "costo total",
+        }
+
+        def _find_pos(keys: set[str]) -> Decimal | None:
+            for k, v in raw_fields.items():
+                norm_k = normalize_header_name(k)
+                if norm_k not in keys:
+                    continue
+                if v is None or str(v).strip().lower() in _EMPTY_PRICE_PLACEHOLDERS:
+                    continue
+                try:
+                    val = cls.parse_decimal(v)
+                    if val > Decimal("0"):
+                        return val
+                except (ValueError, InvalidOperation):
+                    continue
+            return None
+
+        cur_px = _find_pos(cur_price_keys)
+        buy_px = _find_pos(buy_price_keys)
+        cur_tot = _find_pos(cur_total_keys)
+        init_tot = _find_pos(init_total_keys)
+        return cur_px, buy_px, cur_tot, init_tot
 
     @staticmethod
     def _infer_default_currency(raw_avg_price: Any, raw_quantity: Any) -> str:

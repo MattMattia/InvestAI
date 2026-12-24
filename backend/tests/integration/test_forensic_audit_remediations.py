@@ -9,6 +9,7 @@ Valida:
 """
 
 import uuid
+from decimal import Decimal
 
 import app.models  # noqa: F401
 import httpx
@@ -202,12 +203,24 @@ def test_balanz_real_header_detection_and_descriptive_ticker_cleaning() -> None:
     tickers = [DataCleaningPipeline.normalize_ticker(rec.raw_ticker) for rec in raw_records]
     assert tickers == ["GGAL", "NVDA", "AL30D"]
 
+    clean_res = DataCleaningPipeline().clean_records(raw_records)
+    al30d_clean = next(r for r in clean_res.valid_records if r.ticker == "AL30D")
+    assert al30d_clean.avg_price == Decimal("6845.00000000")
+    assert any("AL30D" in w for w in clean_res.warnings)
+
 
 @pytest.mark.asyncio
 async def test_rebalance_dry_run_idempotency(
     forensic_env: dict,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verifica que POST /portfolios/{id}/rebalance?dry_run=true no inserte órdenes duplicadas en DB."""
+    from datetime import UTC, datetime
+
+    from app.domain.services.market_data_provider import PublicMarket10YProvider
+
+    monkeypatch.setattr(PublicMarket10YProvider, "_FX_STATE", (1750.0, 1700.0))
+    monkeypatch.setattr(PublicMarket10YProvider, "_FX_LAST_UPDATE_AT", datetime.now(UTC))
     client: httpx.AsyncClient = forensic_env["client"]
     ctx = await _seed_trader_user(forensic_env["session_factory"], "rebal_dry")
     headers = ctx["headers"]
@@ -273,8 +286,28 @@ async def test_rebalance_dry_run_idempotency(
 @pytest.mark.asyncio
 async def test_order_execute_and_cancel_fsm_settlement_and_bola_isolation(
     forensic_env: dict,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verifica la liquidación contable de órdenes (POST /orders/{id}/execute), cancelación y defensa anti-IDOR."""
+    from datetime import UTC, datetime
+
+    from app.domain.services.market_data_provider import PublicMarket10YProvider
+
+    open_utc = datetime(2026, 12, 22, 17, 0, tzinfo=UTC)  # 14:00 ART (BYMA open)
+    monkeypatch.setattr(PublicMarket10YProvider, "_CLOCK", staticmethod(lambda: open_utc))
+    monkeypatch.setattr(
+        PublicMarket10YProvider,
+        "_REAL_PRICES",
+        {
+            "GGAL": {
+                "price": 5120.0,
+                "previous_close": 5000.0,
+                "source": "YAHOO_LIVE",
+                "observed_at": open_utc.isoformat(),
+                "market_time": open_utc.isoformat(),
+            }
+        },
+    )
     client: httpx.AsyncClient = forensic_env["client"]
     owner_ctx = await _seed_trader_user(forensic_env["session_factory"], "ord_owner")
     intruder_ctx = await _seed_trader_user(forensic_env["session_factory"], "ord_intruder")
@@ -406,22 +439,48 @@ async def test_portfolio_crud_treasury_and_delete(
     assert create_res.status_code == 201
     pid = create_res.json()["id"]
 
+    # PATCH and PUT reject absolute cash balances (OBS-G1-07)
+    for method in ("patch", "put"):
+        bad_cash = await getattr(client, method)(
+            f"/api/v1/portfolios/{pid}",
+            headers=headers,
+            json={
+                "name": "Cartera Institucional Editada",
+                "cash_balance_ars": 2500000.0,
+                "cash_balance_usd": 7500.0,
+            },
+        )
+        assert bad_cash.status_code == 422
+
     patch_res = await client.patch(
         f"/api/v1/portfolios/{pid}",
         headers=headers,
         json={
             "name": "Cartera Institucional Editada",
             "investor_profile": "AGGRESSIVE",
-            "cash_balance_ars": 2500000.0,
-            "cash_balance_usd": 7500.0,
         },
     )
     assert patch_res.status_code == 200
     patched = patch_res.json()
     assert patched["name"] == "Cartera Institucional Editada"
     assert patched["investor_profile"] == "AGGRESSIVE"
-    assert float(patched["cash_balance_ars"]) == 2500000.0
-    assert float(patched["cash_balance_usd"]) == 7500.0
+
+    # Mutate cash balances exclusively through /cash-movements (Idempotency-Key)
+    dep_ars = await client.post(
+        f"/api/v1/portfolios/{pid}/cash-movements",
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"currency": "ARS", "direction": "DEPOSIT", "amount": "2000000.00"},
+    )
+    assert dep_ars.status_code == 200
+    assert float(dep_ars.json()["cash_balance_ars"]) == 2500000.0
+
+    dep_usd = await client.post(
+        f"/api/v1/portfolios/{pid}/cash-movements",
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"currency": "USD", "direction": "DEPOSIT", "amount": "6500.00"},
+    )
+    assert dep_usd.status_code == 200
+    assert float(dep_usd.json()["cash_balance_usd"]) == 7500.0
 
     del_res = await client.delete(
         f"/api/v1/portfolios/{pid}",
@@ -531,17 +590,17 @@ async def test_rebalance_10y_multi_strategy_differentiates_target_weights(
     cons_res = await client.post(
         f"/api/v1/portfolios/{pid}/rebalance?dry_run=true",
         headers=headers,
-        json={"strategy": "CONSERVATIVE", "tolerance_band": 2.0},
+        json={"strategy": "CONSERVATIVE", "tolerance_band": 2.0, "fx_ccl": "1750.00"},
     )
     mod_res = await client.post(
         f"/api/v1/portfolios/{pid}/rebalance?dry_run=true",
         headers=headers,
-        json={"strategy": "MODERATE", "tolerance_band": 2.0},
+        json={"strategy": "MODERATE", "tolerance_band": 2.0, "fx_ccl": "1750.00"},
     )
     agg_res = await client.post(
         f"/api/v1/portfolios/{pid}/rebalance?dry_run=true",
         headers=headers,
-        json={"strategy": "AGGRESSIVE", "tolerance_band": 2.0},
+        json={"strategy": "AGGRESSIVE", "tolerance_band": 2.0, "fx_ccl": "1750.00"},
     )
 
     assert cons_res.status_code == 200
@@ -689,11 +748,13 @@ async def test_ingestion_upload_real_balanz_xlsx_and_csv_auto_classification(
     assert summary["valid_records_count"] == 3
     assert summary["invalid_records_count"] == 0
 
-    # Verificar que la cartera tiene NVDA (CEDEAR), AL30 (BOND) y GGAL (STOCK)
+    # Verificar que la cartera tiene NVDA (CEDEAR), AL30 (BOND_SOVEREIGN) y GGAL (EQUITY)
     port_after = await client.get(f"/api/v1/portfolios/{pid}", headers=headers)
     assert port_after.status_code == 200
     holdings_by_ticker = {h["asset_ticker"]: h for h in port_after.json()["holdings"]}
     assert set(holdings_by_ticker.keys()) == {"NVDA", "AL30", "GGAL"}
     assert holdings_by_ticker["NVDA"]["asset"]["asset_type"] == "CEDEAR"
-    assert holdings_by_ticker["AL30"]["asset"]["asset_type"] == "BOND"
-    assert holdings_by_ticker["GGAL"]["asset"]["asset_type"] == "STOCK"
+    assert holdings_by_ticker["AL30"]["asset"]["asset_type"] == "BOND_SOVEREIGN"
+    assert holdings_by_ticker["AL30"]["asset"]["price_unit"] == 100
+    assert Decimal(str(holdings_by_ticker["AL30"]["average_buy_price"])) == Decimal("79000")
+    assert holdings_by_ticker["GGAL"]["asset"]["asset_type"] == "EQUITY"

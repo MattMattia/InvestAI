@@ -460,3 +460,71 @@ async def test_sync_cycle_does_not_hang_on_a_stalled_sink(
     )
 
     assert cancelled.is_set()
+
+
+def _yahoo_session_payload(
+    price: float,
+    market_time: datetime,
+    day_range: tuple[float, float] = (5015.0, 5150.0),
+    regular_start: datetime | None = SESSION_DAY.replace(hour=11),
+) -> dict[str, Any]:
+    payload = _daily_quote_payload(price, 5000.0, previous_close=5120.0)
+    meta = payload["chart"]["result"][0]["meta"]
+    meta["regularMarketTime"] = int(market_time.timestamp())
+    meta["regularMarketDayLow"], meta["regularMarketDayHigh"] = day_range
+    if regular_start is not None:
+        meta["currentTradingPeriod"] = {"regular": {"start": int(regular_start.timestamp())}}
+    return payload
+
+
+# Yahoo treats 10:30-11:00 as pre-market: it advances regularMarketTime, volume and day range
+# while regularMarketPrice still repeats the previous close (observed on 2026-12-24).
+@pytest.mark.parametrize(
+    ("payload", "expected_in_session"),
+    [
+        pytest.param(
+            _yahoo_session_payload(5100.0, SESSION_DAY.replace(hour=10, minute=46)),
+            False,
+            id="pre-market-time-with-previous-close",
+        ),
+        pytest.param(
+            _yahoo_session_payload(
+                5100.0, SESSION_DAY.replace(hour=11, minute=5), (5015.0, 5045.0)
+            ),
+            False,
+            id="price-outside-the-day-range",
+        ),
+        pytest.param(
+            _yahoo_session_payload(
+                5100.0, SESSION_DAY.replace(hour=11, minute=5), regular_start=None
+            ),
+            False,
+            id="unknown-regular-session-start",
+        ),
+        pytest.param(
+            _yahoo_session_payload(5100.0, SESSION_DAY.replace(hour=11, minute=5)),
+            True,
+            id="regular-session-trade",
+        ),
+    ],
+)
+async def test_yahoo_price_only_counts_as_in_session_after_its_regular_open(
+    monkeypatch: pytest.MonkeyPatch,
+    feed: FakeYahoo,
+    payload: dict[str, Any],
+    expected_in_session: bool,
+):
+    monkeypatch.setattr(
+        Provider,
+        "_CLOCK",
+        staticmethod(lambda: SESSION_DAY.replace(hour=11, minute=6).astimezone(UTC)),
+    )
+    feed.routes["PAMP.BA"] = FakeResponse(200, payload)
+
+    await Provider.fetch_live_quotes_batch(force_refresh=True)
+
+    quote = Provider.resolve_execution_quote("PAMP")
+    assert float(quote.price) == 5100.0
+    assert quote.market_open is True
+    assert quote.price_in_session is expected_in_session
+    assert quote.is_executable is expected_in_session

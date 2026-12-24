@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 
 class RebalanceOrderModel(Base):
     __tablename__ = "rebalance_orders"
+    __table_args__ = (
+        CheckConstraint("order_type IN ('MARKET', 'LIMIT')", name="order_type_valid"),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36),
@@ -40,6 +43,16 @@ class RebalanceOrderModel(Base):
         default="ARS",
         server_default="ARS",
         nullable=False,
+    )
+    order_type: Mapped[str] = mapped_column(
+        String(10),
+        default="MARKET",
+        server_default="MARKET",
+        nullable=False,
+    )
+    limit_price: Mapped[Decimal | None] = mapped_column(
+        ExactNumeric(),
+        nullable=True,
     )
     current_weight: Mapped[Decimal] = mapped_column(
         ExactNumeric(),

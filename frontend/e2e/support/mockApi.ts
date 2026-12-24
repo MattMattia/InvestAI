@@ -16,7 +16,19 @@ const PORTFOLIO = {
   investor_profile: "MODERATE",
   cash_balance_ars: 100000,
   cash_balance_usd: 500,
-  total_market_value_ars: 250000,
+  total_market_value_ars: 1400000,
+  total_market_value_usd: 875,
+  total_cost_ars: 1250000,
+  unrealized_pnl_ars: 50000,
+  unrealized_pnl_pct: "4.00",
+  subtotal_ars: 600000,
+  subtotal_usd: 500,
+  fx_ccl_used: "1600.00",
+  fx_data_freshness: "LIVE",
+  stale_tickers: [],
+  warnings: [],
+  valuation_status: "OK",
+  holdings_count: 1,
   holdings: [],
 };
 
@@ -30,18 +42,27 @@ const PORTFOLIO_DETAIL = {
       quantity: "100",
       average_buy_price: "4500",
       current_price: "5000",
+      price_unit: 1,
+      price_freshness: "LIVE",
+      price_is_real: true,
+      market_value_native: "500000",
+      total_cost_native: "450000",
+      unrealized_pnl_native: "50000",
       total_cost: "450000",
       market_value: "500000",
       unrealized_pnl: "50000",
       unrealized_pnl_pct: "11.11",
-      weight_pct: "66.67",
+      market_value_usd: "312.50",
+      weight_pct: "35.71",
+      scale_warning: null,
       asset: {
         ticker: "GGAL",
         name: "Grupo Financiero Galicia",
-        asset_type: "STOCK",
+        asset_type: "EQUITY",
         currency: "ARS",
-        sector: "FINANCIALS",
+        sector: "FINANCIAL_SERVICES",
         market: "BYMA",
+        price_unit: 1,
       },
     },
   ],
@@ -53,6 +74,9 @@ function quote(ticker: string, name: string, dataFreshness = "LIVE") {
     name,
     asset_type: "STOCK",
     currency: "ARS",
+    price_unit: 1,
+    market_open: true,
+    price_in_session: true,
     last_price: 5000,
     change_pct: 1.5,
     change_nominal: 75,
@@ -77,6 +101,9 @@ const METRICS = [
 ].join("\n");
 
 export async function mockApi(page: Page): Promise<void> {
+  await page.routeWebSocket("**/ws/market**", (ws) => {
+    ws.close({ code: 1000, reason: "mocked" });
+  });
   // Later routes take precedence over this catch-all.
   await page.route("**/api/v1/**", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/v1/auth/me", (route) => route.fulfill({ json: USER }));

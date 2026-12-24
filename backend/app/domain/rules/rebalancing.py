@@ -1,8 +1,13 @@
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 
+from app.domain.models.asset import classify_byma_instrument, gross_amount
+from app.domain.models.fx import Currency
 from app.domain.models.portfolio import InvestorProfile, Portfolio
+from app.domain.services.order_settlement import compute_order_fees, resolve_settlement_currency
+from app.domain.services.portfolio_valuation import RealQuote
 
 _MONEY_SCALE = Decimal("0.01")
 _EXACT_SCALE = Decimal("0.00000001")
@@ -61,10 +66,14 @@ class RebalanceOrder:
     current_weight: Decimal  # Current portfolio weight %
     target_weight: Decimal  # Desired target weight %
     delta_weight: Decimal  # Difference: target_weight - current_weight
-    delta_amount: Decimal  # Nominal cash amount to adjust in base currency
+    delta_amount: Decimal  # Nominal cash amount to adjust in native settlement currency
     estimated_shares: int  # Truncated integer shares to trade
-    price_used: Decimal  # Price per share used for computation (0 if unavailable)
+    price_used: Decimal  # Price per price_unit used for computation (0 if unavailable)
     justification: str  # Deterministic audit rationale
+    currency: str = "ARS"
+    price_unit: int = 1
+    is_executable: bool = True
+    price_freshness: str = "LIVE"
 
 
 @dataclass(frozen=True)
@@ -134,11 +143,31 @@ class ToleranceBandRebalancer:
         prices: dict[str, Decimal | float] | None = None,
         fx_ccl: Decimal | float = Decimal("1"),
         include_hold: bool = False,
+        real_quotes: Mapping[str, RealQuote] | None = None,
+        scale_warning_tickers: Collection[str] | None = None,
+        asset_metadata: Mapping[str, tuple[str, int]] | None = None,
+        current_weights_override: Mapping[str, Decimal | None] | None = None,
     ) -> RebalancePlan:
         fx = _to_dec(fx_ccl)
-        prices_map: dict[str, Decimal] = {k: _to_dec(v) for k, v in (prices or {}).items()}
+        prices_map: dict[str, Decimal] = {
+            k.strip().upper(): _to_dec(v) for k, v in (prices or {}).items()
+        }
+        scale_warn_set: frozenset[str] = frozenset(
+            t.strip().upper() for t in (scale_warning_tickers or ())
+        )
+        meta_map: dict[str, tuple[str, int]] = {
+            k.strip().upper(): v for k, v in (asset_metadata or {}).items()
+        }
+
         total_port_val = portfolio.total_value_ars(fx_ccl=fx)
-        current_weights = portfolio.get_holding_weights(fx_ccl=fx)
+        base_weights = portfolio.get_holding_weights(fx_ccl=fx)
+        if current_weights_override is not None:
+            current_weights: dict[str, Decimal] = {
+                k.strip().upper(): (v if v is not None else Decimal("0.00"))
+                for k, v in current_weights_override.items()
+            }
+        else:
+            current_weights = base_weights
 
         profile = getattr(portfolio, "investor_profile", InvestorProfile.MODERATE)
         if isinstance(profile, str):
@@ -148,14 +177,18 @@ class ToleranceBandRebalancer:
                 profile = InvestorProfile.MODERATE
 
         default_band = cls.PROFILE_DEFAULT_BANDS.get(profile, Decimal("5.0"))
-        holdings_by_ticker = {h.asset.ticker: h for h in portfolio.holdings}
+        holdings_by_ticker = {h.asset.ticker.strip().upper(): h for h in portfolio.holdings}
 
         orders: list[RebalanceOrder] = []
         total_buy_val = Decimal("0")
         total_sell_val = Decimal("0")
+        net_sells_ars = Decimal("0")
+        net_buys_ars = Decimal("0")
+        net_sells_usd = Decimal("0")
+        net_buys_usd = Decimal("0")
 
         for target in targets:
-            ticker = target.ticker
+            ticker = target.ticker.strip().upper()
             w_target = target.target_weight
             band = target.tolerance_band if target.tolerance_band is not None else default_band
             if Decimal("0") < band <= Decimal("0.20"):
@@ -166,22 +199,94 @@ class ToleranceBandRebalancer:
             abs_drift = abs(w_current - w_target)
 
             holding = holdings_by_ticker.get(ticker)
-            raw_price = prices_map.get(ticker)
-            if raw_price is None and holding is not None:
-                raw_price = holding.current_price
+            if holding is not None:
+                price_unit = holding.asset.price_unit
+                asset_curr = (
+                    holding.currency.value
+                    if isinstance(holding.currency, Currency)
+                    else str(holding.currency)
+                )
+            elif ticker in meta_map:
+                asset_curr, price_unit = meta_map[ticker]
+            else:
+                classified = classify_byma_instrument(ticker)
+                price_unit = classified.price_unit
+                asset_curr = classified.currency.value
+
+            settlement_curr = resolve_settlement_currency(ticker, asset_curr)
+            is_usd = settlement_curr == "USD"
+
+            rq = real_quotes.get(ticker) if real_quotes is not None else None
+            if rq is not None and rq.currency not in (None, settlement_curr):
+                rq = None
+            used_custom_price = ticker in prices_map
+            if used_custom_price:
+                raw_price: Decimal | None = prices_map[ticker]
+                price_freshness = rq.freshness if rq is not None else "STALE"
+            elif real_quotes is not None:
+                if (
+                    rq is not None
+                    and rq.freshness in ("LIVE", "DELAYED")
+                    and rq.price > Decimal("0")
+                ):
+                    raw_price = rq.price
+                    price_freshness = rq.freshness
+                else:
+                    raw_price = None
+                    price_freshness = "STALE"
+            else:
+                raw_price = holding.current_price if holding is not None else None
+                price_freshness = (
+                    "LIVE" if (raw_price is not None and raw_price > Decimal("0")) else "STALE"
+                )
+
             if raw_price is None or raw_price <= Decimal("0"):
                 price = Decimal("0")
             else:
                 price = raw_price.quantize(_EXACT_SCALE, rounding=ROUND_HALF_UP)
 
             if abs_drift > band:
-                delta_amt = _q2(((w_target - w_current) / _HUNDRED) * total_port_val)
-                shares = int(abs(delta_amt) / price) if price > Decimal("0") else 0
-                actual_trade_val = Decimal(shares) * price
+                delta_ars = ((w_target - w_current) / _HUNDRED) * total_port_val
+                delta_native = (
+                    abs(delta_ars) / fx if (is_usd and fx > Decimal("0")) else abs(delta_ars)
+                )
+                price_per_vn = price / Decimal(price_unit) if price > Decimal("0") else Decimal("0")
+                shares = int(delta_native / price_per_vn) if price_per_vn > Decimal("0") else 0
+                if w_current > w_target and holding is not None:
+                    # Weights are rounded to 0.01 %: never sell more than the position holds
+                    shares = min(shares, int(holding.quantity))
+                actual_trade_native = (
+                    _q2(gross_amount(shares, price, price_unit))
+                    if (shares > 0 and price > Decimal("0"))
+                    else Decimal("0.00")
+                )
+                actual_trade_val = actual_trade_native * fx if is_usd else actual_trade_native
+
+                has_valid_real = (
+                    rq is not None
+                    and rq.freshness in ("LIVE", "DELAYED")
+                    and rq.price > Decimal("0")
+                    if real_quotes is not None
+                    else price > Decimal("0")
+                )
+                is_executable = (
+                    (not used_custom_price)
+                    and has_valid_real
+                    and (ticker not in scale_warn_set)
+                    and (shares >= 1)
+                )
 
                 if w_current > w_target:
                     side = OrderSide.SELL
+                    line_delta_amount = -actual_trade_native
                     total_sell_val += actual_trade_val
+                    if actual_trade_native > Decimal("0"):
+                        _, _, _, fees = compute_order_fees(actual_trade_native)
+                        net_proceeds = actual_trade_native - fees
+                        if is_usd:
+                            net_sells_usd += net_proceeds
+                        else:
+                            net_sells_ars += net_proceeds
                     justification = (
                         f"Activo '{ticker}' sobreponderado ({w_current:.2f}% vs objetivo {w_target:.2f}%). "
                         f"Desvío de {abs_drift:.2f}% supera la banda de tolerancia (±{band:.2f}%). "
@@ -189,7 +294,15 @@ class ToleranceBandRebalancer:
                     )
                 else:
                     side = OrderSide.BUY
+                    line_delta_amount = actual_trade_native
                     total_buy_val += actual_trade_val
+                    if actual_trade_native > Decimal("0"):
+                        _, _, _, fees = compute_order_fees(actual_trade_native)
+                        total_cost = actual_trade_native + fees
+                        if is_usd:
+                            net_buys_usd += total_cost
+                        else:
+                            net_buys_ars += total_cost
                     justification = (
                         f"Activo '{ticker}' subponderado ({w_current:.2f}% vs objetivo {w_target:.2f}%). "
                         f"Desvío de {abs_drift:.2f}% supera la banda de tolerancia (±{band:.2f}%). "
@@ -203,10 +316,14 @@ class ToleranceBandRebalancer:
                         current_weight=w_current,
                         target_weight=w_target,
                         delta_weight=delta_w,
-                        delta_amount=delta_amt,
+                        delta_amount=line_delta_amount,
                         estimated_shares=shares,
                         price_used=price,
                         justification=justification,
+                        currency=settlement_curr,
+                        price_unit=price_unit,
+                        is_executable=is_executable,
+                        price_freshness=price_freshness,
                     )
                 )
             elif include_hold:
@@ -224,20 +341,33 @@ class ToleranceBandRebalancer:
                             f"Activo '{ticker}' dentro de la banda de tolerancia "
                             f"(Desvío {abs_drift:.2f}% <= ±{band:.2f}%). Mantener posición sin operar."
                         ),
+                        currency=settlement_curr,
+                        price_unit=price_unit,
+                        is_executable=False,
+                        price_freshness=price_freshness,
                     )
                 )
 
         available_cash = portfolio.cash_balance_ars + (portfolio.cash_balance_usd * fx)
-        total_liquidity_available = available_cash + total_sell_val
-        is_sufficient = total_buy_val <= (total_liquidity_available + Decimal("0.0001"))
+        ars_liquidity = portfolio.cash_balance_ars + net_sells_ars
+        usd_liquidity = portfolio.cash_balance_usd + net_sells_usd
+        ars_sufficient = net_buys_ars <= (ars_liquidity + Decimal("0.0001"))
+        usd_sufficient = net_buys_usd <= (usd_liquidity + Decimal("0.0001"))
+        is_sufficient = ars_sufficient and usd_sufficient
 
         warning_msg: str | None = None
         if not is_sufficient:
-            deficit = _q2(total_buy_val - total_liquidity_available)
+            deficit_parts: list[str] = []
+            if not ars_sufficient:
+                deficit_ars = _q2(net_buys_ars - ars_liquidity)
+                deficit_parts.append(f"ARS ${deficit_ars:,.2f}")
+            if not usd_sufficient:
+                deficit_usd = _q2(net_buys_usd - usd_liquidity)
+                deficit_parts.append(f"USD ${deficit_usd:,.2f}")
             warning_msg = (
-                f"Alerta de Liquidez: Las compras sugeridas superan el efectivo disponible "
-                f"sumado a las ventas estimadas. "
-                f"Déficit de capital para ejecutar rebalanceo: ${deficit:,.2f}."
+                "Alerta de Liquidez: Las compras sugeridas con aranceles superan el efectivo "
+                "disponible sumado a las ventas netas estimadas. "
+                f"Déficit por moneda de liquidación: {', '.join(deficit_parts)}."
             )
 
         return RebalancePlan(

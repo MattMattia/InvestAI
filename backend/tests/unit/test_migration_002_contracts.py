@@ -25,8 +25,12 @@ def _load_migration() -> ModuleType:
 
 
 def test_migration_usd_native_tickers_match_order_settlement() -> None:
-    """The migration keeps a frozen copy (it must not import app code); it must not drift."""
+    """
+    Migration 002 keeps its historical frozen copy (which included GD35 before L-08b moved GD35
+    to ARS and migration 006 repaired unheld GD35 rows). It must not import app code or drift
+    on the remaining USD-native tickers.
+    """
     migration = _load_migration()
 
     assert len(migration._USD_NATIVE_TICKERS) == len(set(migration._USD_NATIVE_TICKERS))
-    assert frozenset(migration._USD_NATIVE_TICKERS) == USD_NATIVE_TICKERS
+    assert frozenset(migration._USD_NATIVE_TICKERS) == USD_NATIVE_TICKERS | {"GD35"}

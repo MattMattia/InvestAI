@@ -29,7 +29,7 @@ _BACKEND_DIR = Path(__file__).resolve().parents[2]
 REV_001 = "001_initial_schema"
 REV_002 = "002_monetary_numeric_20_8"
 REV_003 = "003_b2b_organizations"
-HEAD_REVISION = "004_cash_movements"
+HEAD_REVISION = "006_normalize_asset_taxonomy"
 
 
 def _sqlite_alembic_cfg(db_path: Path) -> Config:
@@ -869,13 +869,6 @@ def test_migration_003_sqlite_roundtrip_and_fk_on_from_001(tmp_path: Path) -> No
             assert conn.execute(sa.text("PRAGMA foreign_keys")).scalar_one() == 1
             conn.commit()
 
-            # alembic check compares the models with the latest revision only.
-            command.upgrade(cfg_inj, "head")
-            command.check(cfg_inj)
-            assert _snapshot_values(conn) == before
-            assert conn.execute(sa.text("PRAGMA foreign_keys")).scalar_one() == 1
-            conn.commit()
-
             command.downgrade(cfg_inj, REV_002)
             assert _snapshot_values(conn) == before
             assert conn.execute(sa.text("PRAGMA foreign_keys")).scalar_one() == 1
@@ -883,6 +876,12 @@ def test_migration_003_sqlite_roundtrip_and_fk_on_from_001(tmp_path: Path) -> No
 
             command.upgrade(cfg_inj, REV_003)
             assert _snapshot_values(conn) == before
+            assert conn.execute(sa.text("PRAGMA foreign_keys")).scalar_one() == 1
+            conn.commit()
+
+            # alembic check compares the models with the latest revision only (006 DML normalizes taxonomy/orders).
+            command.upgrade(cfg_inj, "head")
+            command.check(cfg_inj)
             assert conn.execute(sa.text("PRAGMA foreign_keys")).scalar_one() == 1
             conn.commit()
     finally:
@@ -1140,10 +1139,7 @@ def test_migration_003_postgresql_roundtrip_constraints_and_downgrade_guard() ->
                 before = _snapshot_values(conn)
                 assert before["counts"] == (2, 2, 1, 1)
 
-            command.upgrade(cfg, "head")
-            command.check(cfg)
-            command.downgrade(cfg, REV_003)
-
+            command.upgrade(cfg, REV_003)
             with engine.connect() as conn:
                 assert _snapshot_values(conn) == before
 
@@ -1151,10 +1147,7 @@ def test_migration_003_postgresql_roundtrip_constraints_and_downgrade_guard() ->
             with engine.connect() as conn:
                 assert _snapshot_values(conn) == before
 
-            command.upgrade(cfg, "head")
-            command.check(cfg)
-            command.downgrade(cfg, REV_003)
-
+            command.upgrade(cfg, REV_003)
             with engine.connect() as conn:
                 assert _snapshot_values(conn) == before
                 _assert_schema_matches_spec(conn)
@@ -1166,6 +1159,9 @@ def test_migration_003_postgresql_roundtrip_constraints_and_downgrade_guard() ->
             with engine.connect() as conn:
                 ver = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
                 assert ver == REV_003
+
+            command.upgrade(cfg, "head")
+            command.check(cfg)
         finally:
             engine.dispose()
 

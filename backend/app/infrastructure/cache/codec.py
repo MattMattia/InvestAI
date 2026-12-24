@@ -175,14 +175,23 @@ def _aware_iso(value: Any, field: str) -> str:
     return text
 
 
+def _optional_aware_iso(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    return _aware_iso(value, field)
+
+
 def _real_price(ticker: str, entry: Any) -> dict[str, Any]:
     entry = _mapping(entry, f"real_prices.{ticker}")
-    return {
+    result: dict[str, Any] = {
         "price": _number(_require(entry, "price"), "price", positive=True),
         "previous_close": _number(_require(entry, "previous_close"), "previous_close"),
         "source": _text(_require(entry, "source"), "source"),
         "observed_at": _aware_iso(_require(entry, "observed_at"), "observed_at"),
     }
+    if "market_time" in entry:
+        result["market_time"] = _optional_aware_iso(entry["market_time"], "market_time")
+    return result
 
 
 _QUOTE_TEXT_FIELDS = ("name", "asset_type", "currency")

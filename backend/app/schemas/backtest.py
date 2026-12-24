@@ -1,6 +1,6 @@
 import datetime as dt
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -176,4 +176,8 @@ class BacktestResult(BaseModel):
     )
     orders: list[dict[str, Any]] = Field(
         default_factory=list, description="Registro cronológico de órdenes ejecutadas"
+    )
+    price_series_source: Literal["CUSTOM_PRICES", "GBM_SIMULATION"] = Field(
+        default="CUSTOM_PRICES",
+        description="Origen de la serie de precios utilizada: CUSTOM_PRICES o GBM_SIMULATION",
     )

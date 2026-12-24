@@ -1,4 +1,5 @@
 import math
+from decimal import Decimal
 from typing import Annotated
 
 import numpy as np
@@ -6,6 +7,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_active_user, get_db_session
+from app.domain.models.asset import FIXED_INCOME_ASSET_TYPES, AssetType, normalize_asset_type
 from app.domain.services.portfolio_optimizer import (
     calculate_diversification_ratio,
     calculate_portfolio_volatility,
@@ -28,7 +30,11 @@ from app.schemas.optimization import (
     OptimizationResult,
     TailRiskMetrics,
 )
-from app.services.portfolio_service import get_user_portfolio_or_404
+from app.services.portfolio_service import (
+    FX_UNAVAILABLE_DETAIL,
+    get_user_portfolio_or_404,
+    valuate_portfolio_model,
+)
 
 router = APIRouter()
 
@@ -50,13 +56,13 @@ def _generate_synthetic_returns(
 
     rng = np.random.default_rng(seed=seed)
 
-    # Daily volatilities based on asset class
+    # Daily volatilities based on canonical asset class
     daily_vols = []
     for at in asset_types:
-        at_upper = (at or "").upper()
-        if at_upper in ["BONO", "ON", "LETRA", "FIXED_INCOME", "SOVEREIGN_BOND", "CORPORATE_BOND"]:
+        norm = normalize_asset_type(at)
+        if norm in FIXED_INCOME_ASSET_TYPES:
             annual_vol = 0.12
-        elif at_upper in ["CEDEAR", "ACCION", "EQUITY"]:
+        elif norm in {AssetType.EQUITY, AssetType.CEDEAR}:
             annual_vol = 0.28
         else:
             annual_vol = 0.22
@@ -86,6 +92,8 @@ def _generate_synthetic_returns(
 def _prepare_quantitative_inputs(
     portfolio: PortfolioModel,
     request: OptimizationRequest | None,
+    *,
+    valued_amounts_by_ticker: dict[str, Decimal] | None = None,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray]:
     """
     Prepares tickers, current portfolio weights, return series, and covariance matrix.
@@ -108,11 +116,17 @@ def _prepare_quantitative_inputs(
     if n_assets == 0:
         return [], np.array([]), np.empty((0, 0)), np.empty((0, 0))
 
-    # Current holding weights based on market value
-    values = np.array([float(h.quantity * h.current_price) for h in holdings], dtype=np.float64)
-    total_val = float(np.sum(values))
-    if total_val > 0:
-        current_weights = values / total_val
+    # Current holding weights: use unified valuation when supplied, else uniform placeholder
+    if valued_amounts_by_ticker is not None:
+        values = np.array(
+            [float(valued_amounts_by_ticker.get(t, Decimal("0"))) for t in tickers],
+            dtype=np.float64,
+        )
+        total_val = float(np.sum(values))
+        if total_val > 0:
+            current_weights = values / total_val
+        else:
+            current_weights = np.full(n_assets, 1.0 / n_assets, dtype=np.float64)
     else:
         current_weights = np.full(n_assets, 1.0 / n_assets, dtype=np.float64)
 
@@ -170,6 +184,9 @@ def _prepare_quantitative_inputs(
 def _compute_tail_metrics(
     portfolio_returns: np.ndarray,
     confidence_level: float = 0.95,
+    *,
+    fx_ccl_used: Decimal | None = None,
+    stale_tickers: list[str] | None = None,
 ) -> TailRiskMetrics:
     """Calculates standardized tail risk metrics for a 1D portfolio return series."""
     return TailRiskMetrics(
@@ -183,6 +200,8 @@ def _compute_tail_metrics(
         ),
         cvar_historical=calculate_cvar(portfolio_returns, alpha=confidence_level),
         confidence_level=confidence_level,
+        fx_ccl_used=fx_ccl_used,
+        stale_tickers=list(stale_tickers or []),
     )
 
 
@@ -343,10 +362,36 @@ async def evaluate_tail_risk(
     portfolio = await get_user_portfolio_or_404(id, current_user, db)
     req = request or OptimizationRequest()
 
-    tickers, current_weights, returns, _ = _prepare_quantitative_inputs(portfolio, req)
+    valuation = valuate_portfolio_model(portfolio)
+    if valuation.valuation_status == "FX_UNAVAILABLE":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=FX_UNAVAILABLE_DETAIL,
+        )
+
+    valued_amounts: dict[str, Decimal] = {}
+    for hv in valuation.holdings:
+        amt = hv.market_value_ars if hv.market_value_ars is not None else hv.market_value_native
+        valued_amounts[hv.ticker] = valued_amounts.get(hv.ticker, Decimal("0")) + amt
+
+    tickers, current_weights, returns, _ = _prepare_quantitative_inputs(
+        portfolio,
+        req,
+        valued_amounts_by_ticker=valued_amounts,
+    )
 
     if len(tickers) == 0:
-        return _compute_tail_metrics(np.array([0.0]), req.confidence_level)
+        return _compute_tail_metrics(
+            np.array([0.0]),
+            req.confidence_level,
+            fx_ccl_used=valuation.fx_ccl_used,
+            stale_tickers=valuation.stale_tickers,
+        )
 
     port_returns = returns @ current_weights
-    return _compute_tail_metrics(port_returns, req.confidence_level)
+    return _compute_tail_metrics(
+        port_returns,
+        req.confidence_level,
+        fx_ccl_used=valuation.fx_ccl_used,
+        stale_tickers=valuation.stale_tickers,
+    )

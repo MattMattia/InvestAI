@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { useEffect, useState } from "react";
+import { PriceFreshnessBadge } from "@/components/market/PriceFreshnessBadge";
 import { formatDate, normalizeSnapshotPayload } from "@/lib/formatters";
 import type { RiskAuditSnapshot } from "@/types/api";
 
@@ -95,6 +96,12 @@ export const SnapshotDetailModal: React.FC<SnapshotDetailModalProps> = ({
         ? (r.details as Record<string, unknown>)
         : undefined,
   }));
+
+  const failedDataRule = rulesList.find((r) => r.rule_id === "RULE_DATA_001" && !r.passed);
+  const failedDataTickers =
+    failedDataRule?.details && Array.isArray(failedDataRule.details.stale_tickers)
+      ? failedDataRule.details.stale_tickers.map((t) => String(t))
+      : [];
 
   const handleCopy = async () => {
     try {
@@ -227,6 +234,23 @@ export const SnapshotDetailModal: React.FC<SnapshotDetailModalProps> = ({
               </span>
             </div>
           </div>
+
+          {failedDataTickers.length > 0 && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="p-3.5 rounded-xl bg-amber-950 border border-amber-500/70 text-amber-50 text-xs flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-200 shrink-0" aria-hidden="true" />
+                <span>
+                  Evaluación calculada con precios sin cotización real vigente en:{" "}
+                  {failedDataTickers.join(", ")}.
+                </span>
+              </div>
+              <PriceFreshnessBadge dataFreshness="STALE" priceIsReal={false} />
+            </div>
+          )}
 
           {/* Visual Rule-by-Rule Evaluation Cards */}
           <div className="space-y-2.5">

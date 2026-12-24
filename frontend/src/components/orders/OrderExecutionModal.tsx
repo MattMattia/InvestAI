@@ -1,11 +1,11 @@
 /**
  * OrderExecutionModal Component for InvestAI Enterprise.
- * High-precision assisted order dispatch modal featuring dynamic BYMA species selector,
- * native currency resolution (ARS vs USD), pre-trade fee breakdown (Broker 0.50%, VAT 21%,
- * BYMA/CNV 0.10%), real-time inventory & liquidity guards, and immediate FSM settlement.
+ * Uses authoritative server quotes and freshness telemetry from /market/live-quotes,
+ * enforces c/100 VN pricing and market-session guards, computes ROUND_HALF_UP pre-trade
+ * breakdowns, and never replays order creation if /execute fails after creation.
  */
 
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   AlertTriangle,
@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { useEffect, useId, useMemo, useState } from "react";
+import { PriceFreshnessBadge } from "@/components/market/PriceFreshnessBadge";
 import { useAuth } from "@/hooks/useAuth";
 import { usePortfolio, usePortfolios } from "@/hooks/usePortfolios";
 import { extractErrorMessage } from "@/lib/apiClient";
@@ -35,11 +36,7 @@ import {
 import { marketKeys, orderKeys, portfolioKeys } from "@/lib/queryKeys";
 import { marketService } from "@/services/marketService";
 import { orderService } from "@/services/orderService";
-import type { CreateOrderPayload, OrderRecord, Portfolio } from "@/types/api";
-
-function formatPriceOrMissing(price: number | null, currency: "ARS" | "USD"): string {
-  return price !== null ? formatMoney(price, currency) : "sin precio";
-}
+import type { CreateOrderPayload, MarketQuote, OrderRecord, Portfolio } from "@/types/api";
 
 interface OrderExecutionModalProps {
   isOpen: boolean;
@@ -49,6 +46,42 @@ interface OrderExecutionModalProps {
   initialCurrency?: "ARS" | "USD";
   initialPortfolioId?: string;
   onOrderCreated?: (order: OrderRecord) => void;
+}
+
+interface SpeciesOption {
+  ticker: string;
+  name: string;
+  asset_type: "STOCK" | "CEDEAR" | "BOND" | "OTHER";
+  currency: "ARS" | "USD";
+  price_unit: 1 | 100;
+  quote?: MarketQuote;
+}
+
+function normalizeSpeciesGroup(rawType: string | undefined): SpeciesOption["asset_type"] {
+  const upper = (rawType || "").trim().toUpperCase();
+  if (upper === "CEDEAR") return "CEDEAR";
+  if (
+    upper === "BOND" ||
+    upper === "BOND_SOVEREIGN" ||
+    upper === "BOND_CORPORATE" ||
+    upper === "TREASURY_BILL"
+  ) {
+    return "BOND";
+  }
+  return "STOCK";
+}
+
+function formatServerPriceLabel(
+  quote: MarketQuote | undefined,
+  canDisplayServerPrice: boolean,
+  currency: "ARS" | "USD",
+  priceUnit: 1 | 100,
+): string {
+  if (!canDisplayServerPrice || !quote || quote.last_price <= 0) {
+    return "Sin cotización real";
+  }
+  const suffix = priceUnit === 100 ? " (c/100 VN)" : "";
+  return `${formatMoney(quote.last_price, currency)}${suffix}`;
 }
 
 export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
@@ -66,7 +99,21 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   const canTrade = isAuthenticated && (isTrader || isAdmin);
 
   const { data: portfolios = [] } = usePortfolios();
-  const curatedCatalog = useMemo(() => marketService.getCuratedQuotesSync("ALL"), []);
+  const {
+    data: liveFeed,
+    isLoading: isLoadingFeed,
+    isError: isFeedError,
+  } = useQuery({
+    queryKey: marketKeys.quotes("ALL"),
+    queryFn: () => marketService.getLiveMarketFeed("ALL", false),
+    enabled: isOpen,
+    refetchOnMount: "always",
+  });
+
+  const isFeedFromBackend = Boolean(
+    liveFeed && !isFeedError && liveFeed.data_source !== "CACHE_FALLBACK",
+  );
+  const feedQuotes = useMemo(() => (liveFeed?.quotes ? liveFeed.quotes : []), [liveFeed]);
 
   // Form State
   const [selectedPortfolioId, setSelectedPortfolioId] = useState<string>(initialPortfolioId || "");
@@ -79,12 +126,14 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   const parsedQuantity = quantityInput.trim() === "" ? Number.NaN : Number(quantityInput);
   const isValidQuantity = Number.isInteger(parsedQuantity) && parsedQuantity >= 1;
   const quantity = isValidQuantity ? parsedQuantity : 0;
-  const [customPrice, setCustomPrice] = useState<number | null>(
+  // initialPrice is only allowed to pre-fill the editable LIMIT input, never MARKET.
+  const [limitPriceInput, setLimitPriceInput] = useState<number | null>(
     initialPrice && initialPrice > 0 ? initialPrice : null,
   );
   const [justification, setJustification] = useState<string>("");
   const [autoExecuteOnSubmit, setAutoExecuteOnSubmit] = useState<boolean>(true);
   const [successOrder, setSuccessOrder] = useState<OrderRecord | null>(null);
+  const [createdPendingOrder, setCreatedPendingOrder] = useState<OrderRecord | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   // Fetch full portfolio detail (including holdings array) for the selected portfolio
@@ -98,86 +147,133 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
     return portfolios.find((p) => p.id === resolvedPortfolioId) || portfolios[0];
   }, [detailedPortfolio, portfolios, resolvedPortfolioId]);
 
-  // Combined species catalog (26 BYMA species + any custom portfolio holding)
-  const speciesOptions = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        ticker: string;
-        name: string;
-        asset_type: string;
-        currency: "ARS" | "USD";
-        price: number | null;
-      }
-    >();
+  const holdingsByTicker = useMemo(() => {
+    const map = new Map<string, NonNullable<Portfolio["holdings"]>[number]>();
+    const list = detailedPortfolio?.holdings || activePortfolio?.holdings || [];
+    for (const h of list) {
+      const t = (h.asset_ticker || "").trim().toUpperCase();
+      if (t) map.set(t, h);
+    }
+    return map;
+  }, [detailedPortfolio, activePortfolio]);
 
-    for (const q of curatedCatalog) {
-      map.set(q.ticker, {
-        ticker: q.ticker,
+  // Combined species catalog: server quotes + portfolio holdings metadata (never holding prices).
+  const speciesOptions = useMemo<SpeciesOption[]>(() => {
+    const map = new Map<string, SpeciesOption>();
+
+    for (const q of feedQuotes) {
+      const ticker = q.ticker.trim().toUpperCase();
+      const unit: 1 | 100 = q.price_unit === 100 ? 100 : 1;
+      map.set(ticker, {
+        ticker,
         name: q.name,
-        asset_type: q.asset_type,
-        currency: q.currency,
-        price: q.last_price,
+        asset_type: normalizeSpeciesGroup(q.asset_type),
+        currency: inferAssetNativeCurrency(ticker, q.currency),
+        price_unit: unit,
+        quote: q,
       });
     }
 
-    if (activePortfolio?.holdings) {
-      for (const h of activePortfolio.holdings) {
-        const t = (h.asset_ticker || "").trim().toUpperCase();
-        if (t && !map.has(t)) {
-          const cur = inferAssetNativeCurrency(t, (h.asset?.currency as "ARS" | "USD") || "ARS");
-          map.set(t, {
-            ticker: t,
-            name: h.asset?.name || `${t} (Posición en Cartera)`,
-            asset_type: h.asset?.asset_type || "STOCK",
-            currency: cur,
-            price: parseDecimalSafe(h.current_price) > 0 ? parseDecimalSafe(h.current_price) : null,
-          });
-        }
+    for (const [ticker, h] of holdingsByTicker.entries()) {
+      const existing = map.get(ticker);
+      const holdingCurrency = inferAssetNativeCurrency(ticker, h.asset?.currency);
+      const holdingUnit: 1 | 100 =
+        h.price_unit === 100 || h.asset?.price_unit === 100 ? 100 : (existing?.price_unit ?? 1);
+      if (existing) {
+        map.set(ticker, {
+          ...existing,
+          currency: holdingCurrency,
+          price_unit: holdingUnit,
+          // Rule "Moneda distinta": a quote in another currency counts as missing
+          quote: existing.currency === holdingCurrency ? existing.quote : undefined,
+        });
+      } else {
+        map.set(ticker, {
+          ticker,
+          name: h.asset?.name || `${ticker} (Posición en Cartera)`,
+          asset_type: normalizeSpeciesGroup(h.asset?.asset_type),
+          currency: holdingCurrency,
+          price_unit: holdingUnit,
+        });
       }
     }
 
     return Array.from(map.values());
-  }, [curatedCatalog, activePortfolio]);
+  }, [feedQuotes, holdingsByTicker]);
 
-  const activeSpecies = useMemo(() => {
+  const activeSpecies = useMemo<SpeciesOption>(() => {
     const clean = selectedTicker.trim().toUpperCase();
     return (
       speciesOptions.find((s) => s.ticker === clean) || {
         ticker: clean,
         name: clean,
         asset_type: "STOCK",
-        currency: inferAssetNativeCurrency(clean, initialCurrency || "ARS"),
-        price: initialPrice && initialPrice > 0 ? initialPrice : null,
+        currency: inferAssetNativeCurrency(clean, initialCurrency),
+        price_unit: 1,
       }
     );
-  }, [speciesOptions, selectedTicker, initialCurrency, initialPrice]);
+  }, [speciesOptions, selectedTicker, initialCurrency]);
 
-  // Sync initial props on open
+  const activeHolding = holdingsByTicker.get(selectedTicker.trim().toUpperCase());
+  const effectiveQuote = isFeedFromBackend ? activeSpecies.quote : undefined;
+
+  const isMarketClosed = effectiveQuote?.market_open === false;
+  const isPriceOutOfSession =
+    effectiveQuote?.market_open !== false && effectiveQuote?.price_in_session === false;
+
+  const hasExecutablePrice = Boolean(
+    effectiveQuote &&
+      effectiveQuote.last_price > 0 &&
+      (effectiveQuote.data_freshness === "LIVE" || effectiveQuote.data_freshness === "DELAYED"),
+  );
+  const hasRealPriceWhenClosed = Boolean(
+    effectiveQuote &&
+      effectiveQuote.last_price > 0 &&
+      effectiveQuote.last_real_update_at !== null &&
+      effectiveQuote.last_real_update_at !== undefined,
+  );
+  const canShowServerPrice = hasExecutablePrice || (isMarketClosed && hasRealPriceWhenClosed);
+  const canCreateMarketOrder =
+    !isLoadingFeed &&
+    isFeedFromBackend &&
+    (isMarketClosed ? hasRealPriceWhenClosed : hasExecutablePrice);
+
+  const canAutoExecute = hasExecutablePrice && !isMarketClosed && !isPriceOutOfSession;
+  const effectiveAutoExecute = canAutoExecute ? autoExecuteOnSubmit : false;
+
+  const currency: "ARS" | "USD" = activeSpecies.currency;
+  const priceUnit: 1 | 100 =
+    effectiveQuote?.price_unit === 100 || activeSpecies.price_unit === 100 ? 100 : 1;
+
+  // Sync initial props on open. Must not depend on query data: a background refetch would
+  // wipe the form and the created-order guard, allowing the same order to be sent twice.
   useEffect(() => {
     if (isOpen) {
-      const targetPortId = initialPortfolioId || portfolios[0]?.id || "";
-      if (targetPortId) {
-        setSelectedPortfolioId(targetPortId);
-      }
+      setSelectedPortfolioId(initialPortfolioId || "");
       const cleanInitTicker = (initialTicker || "GGAL").trim().toUpperCase();
       setSelectedTicker(cleanInitTicker);
-
-      const matched = curatedCatalog.find((q) => q.ticker === cleanInitTicker);
-      const resolvedPrice = initialPrice && initialPrice > 0 ? initialPrice : matched?.last_price;
-
-      setCustomPrice(resolvedPrice && resolvedPrice > 0 ? resolvedPrice : null);
+      setOrderType("MARKET");
+      setLimitPriceInput(initialPrice && initialPrice > 0 ? initialPrice : null);
+      setAutoExecuteOnSubmit(true);
       setSuccessOrder(null);
+      setCreatedPendingOrder(null);
       setSubmitError(null);
     }
-  }, [isOpen, initialPortfolioId, initialTicker, initialPrice, portfolios, curatedCatalog]);
+  }, [isOpen, initialPortfolioId, initialTicker, initialPrice]);
 
-  // Update reference price when user picks a different ticker in the dropdown
+  // Pin the default portfolio so a reordered list cannot switch the destination mid-order
+  const defaultPortfolioId = portfolios[0]?.id;
+  useEffect(() => {
+    if (isOpen && !selectedPortfolioId && defaultPortfolioId) {
+      setSelectedPortfolioId(defaultPortfolioId);
+    }
+  }, [isOpen, selectedPortfolioId, defaultPortfolioId]);
+
   const handleSelectSpecies = (newTicker: string) => {
     const clean = newTicker.trim().toUpperCase();
     setSelectedTicker(clean);
-    const found = speciesOptions.find((s) => s.ticker === clean);
-    setCustomPrice(found?.price ?? null);
+    setLimitPriceInput(null);
+    setCreatedPendingOrder(null);
     setSubmitError(null);
   };
 
@@ -191,17 +287,14 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, onClose]);
 
-  const marketReferencePrice = activeSpecies.price;
-  const effectivePrice = orderType === "MARKET" ? marketReferencePrice : customPrice;
-  // No default prices: without a positive price the order cannot be sent.
+  const serverPrice = canShowServerPrice && effectiveQuote ? effectiveQuote.last_price : null;
+  const effectivePrice = orderType === "MARKET" ? serverPrice : limitPriceInput;
+  const hasValidLimitPrice =
+    limitPriceInput !== null && Number.isFinite(limitPriceInput) && limitPriceInput > 0;
   const hasValidPrice =
-    effectivePrice !== null && Number.isFinite(effectivePrice) && effectivePrice > 0;
-  const priceBlockReason = hasValidPrice
-    ? null
-    : orderType === "MARKET"
-      ? `No hay precio de referencia para ${selectedTicker}. Cambie a orden LIMIT e ingrese un precio.`
-      : "Ingrese un precio límite mayor que cero.";
-  const currency: "ARS" | "USD" = activeSpecies.currency;
+    orderType === "MARKET"
+      ? canCreateMarketOrder && serverPrice !== null && serverPrice > 0
+      : hasValidLimitPrice;
 
   // Pre-Trade Cost Breakdown
   const breakdown = useMemo(() => {
@@ -209,25 +302,17 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
       quantity,
       price: effectivePrice ?? 0,
       side,
+      priceUnit,
     });
-  }, [quantity, effectivePrice, side]);
+  }, [quantity, effectivePrice, side, priceUnit]);
 
-  // Holding inventory check in SELL mode (using full detailedPortfolio.holdings)
-  const currentHoldingShares = useMemo(() => {
-    const holdingsList = detailedPortfolio?.holdings || activePortfolio?.holdings || [];
-    const target = selectedTicker.trim().toUpperCase();
-    const h = holdingsList.find(
-      (item) =>
-        (item.asset_ticker || (item as { ticker?: string }).ticker || "").trim().toUpperCase() ===
-        target,
-    );
-    return h ? Math.floor(parseDecimalSafe(h.quantity)) : 0;
-  }, [detailedPortfolio, activePortfolio, selectedTicker]);
+  const currentHoldingShares = activeHolding
+    ? Math.floor(parseDecimalSafe(activeHolding.quantity))
+    : 0;
 
   const hasInsufficientHoldings =
     side === "SELL" && isValidQuantity && quantity > currentHoldingShares;
 
-  // Cash liquidity check in BUY mode against true native currency balance
   const availableCash = useMemo(() => {
     if (!activePortfolio) return 0;
     return currency === "ARS"
@@ -238,27 +323,47 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   const hasInsufficientCash =
     side === "BUY" && isValidQuantity && breakdown.netTotal > availableCash;
 
-  // Mutation
+  const invalidateOrderQueries = (portfolioId: string) => {
+    queryClient.invalidateQueries({ queryKey: portfolioKeys.lists() });
+    queryClient.invalidateQueries({ queryKey: portfolioKeys.detail(portfolioId) });
+    queryClient.invalidateQueries({ queryKey: orderKeys.all });
+    queryClient.invalidateQueries({ queryKey: marketKeys.quotes("ALL") });
+  };
+
   const orderMutation = useMutation({
-    mutationFn: async (payload: CreateOrderPayload) => {
+    mutationFn: async ({
+      payload,
+      shouldExecute,
+    }: {
+      payload: CreateOrderPayload;
+      shouldExecute: boolean;
+    }): Promise<{ order: OrderRecord; executeError?: unknown; createdOnly?: boolean }> => {
       const created = await orderService.createOrder(payload);
-      if (autoExecuteOnSubmit) {
-        return await orderService.executeOrder(created.id);
+      if (!shouldExecute) {
+        return { order: created };
       }
-      return created;
+      try {
+        const executed = await orderService.executeOrder(created.id);
+        return { order: executed };
+      } catch (executeError: unknown) {
+        // Never retry createOrder when /execute fails: the order already exists on the server.
+        return { order: created, executeError, createdOnly: true };
+      }
     },
-    onSuccess: (order) => {
+    onSuccess: ({ order, executeError, createdOnly }) => {
+      invalidateOrderQueries(order.portfolio_id);
+      if (createdOnly && executeError !== undefined) {
+        setCreatedPendingOrder(order);
+        setSubmitError(
+          extractErrorMessage(
+            executeError,
+            "La orden fue creada como pendiente, pero falló la ejecución inmediata. Reintente desde la tabla de órdenes.",
+          ),
+        );
+        return;
+      }
       setSuccessOrder(order);
       setSubmitError(null);
-
-      // Invalidate relevant caches in parallel
-      queryClient.invalidateQueries({ queryKey: portfolioKeys.lists() });
-      queryClient.invalidateQueries({
-        queryKey: portfolioKeys.detail(order.portfolio_id),
-      });
-      queryClient.invalidateQueries({ queryKey: orderKeys.all });
-      queryClient.invalidateQueries({ queryKey: marketKeys.quotes() });
-
       if (onOrderCreated) {
         onOrderCreated(order);
       }
@@ -270,13 +375,17 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canTrade || !activePortfolio) return;
+    if (!canTrade || !activePortfolio || createdPendingOrder) return;
     if (!isValidQuantity) {
       setSubmitError("La cantidad debe ser un entero estrictamente positivo.");
       return;
     }
-    if (!hasValidPrice || effectivePrice === null) {
-      setSubmitError(priceBlockReason);
+    if (!hasValidPrice) {
+      setSubmitError(
+        orderType === "MARKET"
+          ? `Orden a mercado bloqueada: ${selectedTicker} no tiene cotización real vigente en el servidor.`
+          : "Ingrese un precio límite mayor que cero.",
+      );
       return;
     }
     if (hasInsufficientHoldings) {
@@ -294,18 +403,57 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
 
     setSubmitError(null);
     orderMutation.mutate({
-      portfolio_id: activePortfolio.id,
-      ticker: selectedTicker,
-      side,
-      order_type: orderType,
-      quantity,
-      price: effectivePrice,
-      currency,
-      justification: justification.trim() || undefined,
+      payload: {
+        portfolio_id: activePortfolio.id,
+        ticker: selectedTicker,
+        side,
+        order_type: orderType,
+        quantity,
+        price: orderType === "MARKET" ? null : limitPriceInput,
+        currency,
+        justification: justification.trim() || undefined,
+      },
+      shouldExecute: effectiveAutoExecute,
     });
   };
 
   if (!isOpen) return null;
+
+  const isSubmitDisabled =
+    !canTrade ||
+    Boolean(createdPendingOrder) ||
+    orderMutation.isPending ||
+    isLoadingFeed ||
+    !isValidQuantity ||
+    !hasValidPrice ||
+    hasInsufficientHoldings ||
+    hasInsufficientCash;
+
+  const isMarketBlockedNoRealPrice =
+    !isLoadingFeed &&
+    orderType === "MARKET" &&
+    (!isFeedFromBackend || (isMarketClosed ? !hasRealPriceWhenClosed : !hasExecutablePrice));
+
+  const showMarketClosedNotice = !isLoadingFeed && isMarketClosed && hasRealPriceWhenClosed;
+  const showPriceOutOfSessionNotice =
+    !isLoadingFeed &&
+    !showMarketClosedNotice &&
+    hasExecutablePrice &&
+    !isMarketClosed &&
+    isPriceOutOfSession;
+  const showMarketDelayedNotice =
+    !isLoadingFeed &&
+    !showMarketClosedNotice &&
+    !showPriceOutOfSessionNotice &&
+    orderType === "MARKET" &&
+    hasExecutablePrice &&
+    effectiveQuote?.data_freshness === "DELAYED";
+  const showLimitNoRealPriceNotice =
+    !isLoadingFeed && !showMarketClosedNotice && orderType === "LIMIT" && !hasExecutablePrice;
+
+  const isOrderSettled = successOrder?.status === "EXECUTED" || successOrder?.status === "FILLED";
+  const pendingPriceLabel =
+    successOrder?.order_type === "LIMIT" ? "Precio Límite:" : "Precio de Referencia:";
 
   return (
     <div
@@ -317,24 +465,24 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
       <div className="relative w-full max-w-xl bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800/80 bg-slate-950/40">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
             <div
-              className={`h-9 w-9 rounded-xl flex items-center justify-center font-bold text-xs ${
+              className={`h-9 w-9 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${
                 side === "BUY"
                   ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30"
                   : "bg-rose-500/20 text-rose-400 border border-rose-500/30"
               }`}
             >
               {side === "BUY" ? (
-                <ArrowUpRight className="h-5 w-5" />
+                <ArrowUpRight className="h-5 w-5" aria-hidden="true" />
               ) : (
-                <ArrowDownRight className="h-5 w-5" />
+                <ArrowDownRight className="h-5 w-5" aria-hidden="true" />
               )}
             </div>
-            <div>
+            <div className="min-w-0">
               <h2
                 id={`${modalId}-title`}
-                className="text-base font-bold text-white tracking-tight flex items-center gap-2"
+                className="text-base font-bold text-white tracking-tight flex items-center gap-2 flex-wrap"
               >
                 <span>Operar Especie: {selectedTicker}</span>
                 <span
@@ -347,20 +495,44 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   {currency}
                 </span>
               </h2>
-              <p className="text-xs text-slate-400 font-mono truncate max-w-sm">
-                {activeSpecies.name} • Precio Ref:{" "}
-                {formatPriceOrMissing(marketReferencePrice, currency)}
-              </p>
+              <div className="text-xs text-slate-300 font-mono flex flex-wrap items-center gap-2 mt-0.5">
+                <span className="truncate max-w-[16rem] text-slate-400">{activeSpecies.name}</span>
+                <span>•</span>
+                <span>
+                  Precio servidor:{" "}
+                  {isLoadingFeed
+                    ? "Cargando..."
+                    : formatServerPriceLabel(
+                        effectiveQuote,
+                        canShowServerPrice,
+                        currency,
+                        priceUnit,
+                      )}
+                </span>
+                {!isLoadingFeed && canShowServerPrice && effectiveQuote && (
+                  <PriceFreshnessBadge
+                    dataFreshness={effectiveQuote.data_freshness}
+                    lastRealUpdateAt={effectiveQuote.last_real_update_at}
+                  />
+                )}
+                {!isLoadingFeed && !canShowServerPrice && (
+                  <PriceFreshnessBadge
+                    dataFreshness="STALE"
+                    lastRealUpdateAt={effectiveQuote?.last_real_update_at ?? null}
+                  />
+                )}
+              </div>
             </div>
           </div>
 
           <button
             type="button"
             onClick={onClose}
+            aria-label="Cerrar ventana"
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
             title="Cerrar ventana"
           >
-            <X className="h-5 w-5" />
+            <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 
@@ -368,10 +540,10 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
         <div className="p-6 overflow-y-auto space-y-4">
           {/* RBAC Viewer Warning */}
           {!canTrade && (
-            <div className="p-3.5 rounded-xl bg-amber-950/40 border border-amber-800/40 flex items-start gap-2.5 text-xs text-amber-200">
-              <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="p-3.5 rounded-xl bg-amber-950 border border-amber-500/60 flex items-start gap-2.5 text-xs text-amber-100">
+              <ShieldAlert className="h-4 w-4 text-amber-200 shrink-0 mt-0.5" aria-hidden="true" />
               <div>
-                <span className="font-semibold block text-amber-300">
+                <span className="font-semibold block text-amber-50">
                   Cuenta en Modo Solo Lectura (VIEWER)
                 </span>
                 El despacho de órdenes al mercado exige privilegios de <strong>TRADER</strong> o{" "}
@@ -382,18 +554,17 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
           )}
 
           {successOrder ? (
-            /* Success confirmation card */
-            <div className="p-6 rounded-2xl bg-emerald-950/20 border border-emerald-800/40 text-center space-y-4">
+            <div className="p-6 rounded-2xl bg-emerald-950/30 border border-emerald-500/40 text-center space-y-4">
               <div className="h-12 w-12 rounded-full bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mx-auto">
-                <CheckCircle2 className="h-7 w-7" />
+                <CheckCircle2 className="h-7 w-7" aria-hidden="true" />
               </div>
               <div>
                 <h3 className="text-base font-bold text-white">
-                  {successOrder.status === "EXECUTED"
+                  {isOrderSettled
                     ? "Orden Ejecutada y Liquidada en Cartera"
                     : "Orden Registrada en la FSM"}
                 </h3>
-                <p className="text-xs text-slate-400 font-mono mt-1">
+                <p className="text-xs text-slate-300 font-mono mt-1">
                   ID: {successOrder.id.slice(0, 12)} • Estado FSM: {successOrder.status}
                 </p>
               </div>
@@ -411,19 +582,26 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-400">Precio Operado:</span>
-                  <span className="text-white">{formatMoney(successOrder.price, currency)}</span>
+                  <span className="text-slate-400">
+                    {isOrderSettled ? "Precio Operado:" : pendingPriceLabel}
+                  </span>
+                  <span className="text-white">
+                    {formatMoney(successOrder.price, successOrder.currency)}
+                    {priceUnit === 100 ? " (c/100 VN)" : ""}
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">Aranceles BYMA/CNV:</span>
-                  <span className="text-amber-400">
-                    {formatMoney(successOrder.total_fees, currency)}
+                  <span className="text-amber-300">
+                    {formatMoney(successOrder.total_fees, successOrder.currency)}
                   </span>
                 </div>
                 <div className="flex justify-between border-t border-slate-800 pt-1 font-bold">
-                  <span className="text-slate-200">Total Liquidado ({currency}):</span>
+                  <span className="text-slate-200">
+                    {`${isOrderSettled ? "Total Liquidado" : "Total Estimado"} (${successOrder.currency}):`}
+                  </span>
                   <span className="text-sky-400">
-                    {formatMoney(successOrder.net_amount, currency)}
+                    {formatMoney(successOrder.net_amount, successOrder.currency)}
                   </span>
                 </div>
               </div>
@@ -440,14 +618,13 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
             <form onSubmit={handleSubmit} className="space-y-4">
               {/* Destination Portfolio Selector & Species Selector */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {/* Portfolio Selector */}
                 <div className="space-y-1.5">
                   <label
                     htmlFor={`${modalId}-portfolio`}
                     className="text-xs font-medium text-slate-300 flex items-center justify-between"
                   >
                     <span className="flex items-center gap-1.5">
-                      <Briefcase className="h-3.5 w-3.5 text-sky-400" />
+                      <Briefcase className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
                       Cartera Operativa:
                     </span>
                   </label>
@@ -466,14 +643,13 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   </select>
                 </div>
 
-                {/* Dynamic BYMA Species Selector */}
                 <div className="space-y-1.5">
                   <label
                     htmlFor={`${modalId}-ticker`}
                     className="text-xs font-medium text-slate-300 flex items-center justify-between"
                   >
                     <span className="flex items-center gap-1.5">
-                      <TrendingUp className="h-3.5 w-3.5 text-emerald-400" />
+                      <TrendingUp className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
                       Especie BYMA:
                     </span>
                     <span className="font-mono text-[10px] text-slate-400">
@@ -491,31 +667,64 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                     <optgroup label="Acciones Líderes BYMA (ARS)">
                       {speciesOptions
                         .filter((s) => s.asset_type === "STOCK")
-                        .map((s) => (
-                          <option key={s.ticker} value={s.ticker}>
-                            {s.ticker} — {formatPriceOrMissing(s.price, s.currency)} (
-                            {s.name.slice(0, 22)})
-                          </option>
-                        ))}
+                        .map((s) => {
+                          const hasQ = Boolean(
+                            isFeedFromBackend &&
+                              s.quote &&
+                              s.quote.last_price > 0 &&
+                              (s.quote.data_freshness === "LIVE" ||
+                                s.quote.data_freshness === "DELAYED" ||
+                                (s.quote.market_open === false && s.quote.last_real_update_at)),
+                          );
+                          return (
+                            <option key={s.ticker} value={s.ticker}>
+                              {s.ticker} —{" "}
+                              {formatServerPriceLabel(s.quote, hasQ, s.currency, s.price_unit)} (
+                              {s.name.slice(0, 22)})
+                            </option>
+                          );
+                        })}
                     </optgroup>
                     <optgroup label="CEDEARs (ARS)">
                       {speciesOptions
                         .filter((s) => s.asset_type === "CEDEAR")
-                        .map((s) => (
-                          <option key={s.ticker} value={s.ticker}>
-                            {s.ticker} — {formatPriceOrMissing(s.price, s.currency)} (
-                            {s.name.slice(0, 22)})
-                          </option>
-                        ))}
+                        .map((s) => {
+                          const hasQ = Boolean(
+                            isFeedFromBackend &&
+                              s.quote &&
+                              s.quote.last_price > 0 &&
+                              (s.quote.data_freshness === "LIVE" ||
+                                s.quote.data_freshness === "DELAYED" ||
+                                (s.quote.market_open === false && s.quote.last_real_update_at)),
+                          );
+                          return (
+                            <option key={s.ticker} value={s.ticker}>
+                              {s.ticker} —{" "}
+                              {formatServerPriceLabel(s.quote, hasQ, s.currency, s.price_unit)} (
+                              {s.name.slice(0, 22)})
+                            </option>
+                          );
+                        })}
                     </optgroup>
                     <optgroup label="Bonos Soberanos (ARS / USD)">
                       {speciesOptions
                         .filter((s) => s.asset_type === "BOND")
-                        .map((s) => (
-                          <option key={s.ticker} value={s.ticker}>
-                            {s.ticker} ({s.currency}) — {formatPriceOrMissing(s.price, s.currency)}
-                          </option>
-                        ))}
+                        .map((s) => {
+                          const hasQ = Boolean(
+                            isFeedFromBackend &&
+                              s.quote &&
+                              s.quote.last_price > 0 &&
+                              (s.quote.data_freshness === "LIVE" ||
+                                s.quote.data_freshness === "DELAYED" ||
+                                (s.quote.market_open === false && s.quote.last_real_update_at)),
+                          );
+                          return (
+                            <option key={s.ticker} value={s.ticker}>
+                              {s.ticker} ({s.currency}) —{" "}
+                              {formatServerPriceLabel(s.quote, hasQ, s.currency, s.price_unit)}
+                            </option>
+                          );
+                        })}
                     </optgroup>
                   </select>
                 </div>
@@ -525,7 +734,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
               {activePortfolio && (
                 <div className="px-3.5 py-2 rounded-xl bg-slate-950/80 border border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
                   <span className="text-slate-400 flex items-center gap-1.5">
-                    <Wallet className="h-3.5 w-3.5 text-emerald-400" />
+                    <Wallet className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
                     Caja {currency} Disponible:{" "}
                     <strong className="text-slate-100">
                       {formatMoney(availableCash, currency)}
@@ -548,11 +757,11 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   disabled={!canTrade || orderMutation.isPending}
                   className={`py-2 px-3 rounded-xl text-xs font-mono font-bold flex items-center justify-center gap-1.5 transition-all ${
                     side === "BUY"
-                      ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 shadow-sm shadow-emerald-500/10"
+                      ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-sm shadow-emerald-500/10"
                       : "bg-slate-950 text-slate-400 border border-slate-800 hover:text-slate-300"
                   }`}
                 >
-                  <ArrowUpRight className="h-4 w-4" />
+                  <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
                   <span>COMPRA ({currency})</span>
                 </button>
 
@@ -562,18 +771,17 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   disabled={!canTrade || orderMutation.isPending}
                   className={`py-2 px-3 rounded-xl text-xs font-mono font-bold flex items-center justify-center gap-1.5 transition-all ${
                     side === "SELL"
-                      ? "bg-rose-500/20 text-rose-400 border border-rose-500/40 shadow-sm shadow-rose-500/10"
+                      ? "bg-rose-500/20 text-rose-300 border border-rose-500/40 shadow-sm shadow-rose-500/10"
                       : "bg-slate-950 text-slate-400 border border-slate-800 hover:text-slate-300"
                   }`}
                 >
-                  <ArrowDownRight className="h-4 w-4" />
+                  <ArrowDownRight className="h-4 w-4" aria-hidden="true" />
                   <span>VENTA ({currency})</span>
                 </button>
               </div>
 
               {/* Order Type & Quantity Inputs */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {/* Order Type */}
                 <div className="space-y-1">
                   <span className="text-[11px] font-medium text-slate-400 font-mono">
                     Tipo de Orden:
@@ -581,10 +789,13 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setOrderType("MARKET")}
+                      onClick={() => {
+                        setOrderType("MARKET");
+                        setSubmitError(null);
+                      }}
                       className={`py-1.5 text-xs font-mono rounded-lg transition-colors ${
                         orderType === "MARKET"
-                          ? "bg-sky-500/20 text-sky-400 border border-sky-500/30"
+                          ? "bg-sky-500/20 text-sky-300 border border-sky-500/30"
                           : "bg-slate-950 text-slate-400 border border-slate-800"
                       }`}
                     >
@@ -592,10 +803,13 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setOrderType("LIMIT")}
+                      onClick={() => {
+                        setOrderType("LIMIT");
+                        setSubmitError(null);
+                      }}
                       className={`py-1.5 text-xs font-mono rounded-lg transition-colors ${
                         orderType === "LIMIT"
-                          ? "bg-sky-500/20 text-sky-400 border border-sky-500/30"
+                          ? "bg-sky-500/20 text-sky-300 border border-sky-500/30"
                           : "bg-slate-950 text-slate-400 border border-slate-800"
                       }`}
                     >
@@ -604,7 +818,6 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   </div>
                 </div>
 
-                {/* Quantity + Quick Fill Buttons on SELL */}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <label
@@ -629,7 +842,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                                 String(Math.max(1, Math.floor(currentHoldingShares * btn.pct))),
                               )
                             }
-                            className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-sky-500/20 text-[9px] text-sky-400 border border-slate-700 transition-colors"
+                            className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-sky-500/20 text-[9px] text-sky-300 border border-slate-700 transition-colors"
                           >
                             {btn.label}
                           </button>
@@ -650,24 +863,26 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                 </div>
               </div>
 
-              {/* Price Row (If LIMIT) */}
+              {/* Price Row (LIMIT only) */}
               {orderType === "LIMIT" && (
                 <div className="space-y-1">
                   <label
                     htmlFor={`${modalId}-limit-price`}
                     className="text-[11px] font-medium text-slate-400 font-mono"
                   >
-                    Precio Límite ({currency}):
+                    {priceUnit === 100
+                      ? "Precio Límite (c/100 VN)"
+                      : `Precio Límite (${currency}):`}
                   </label>
                   <input
                     id={`${modalId}-limit-price`}
                     type="number"
                     step="0.01"
                     min="0.01"
-                    value={customPrice ?? ""}
+                    value={limitPriceInput ?? ""}
                     onChange={(e) => {
-                      const parsed = parseFloat(e.target.value);
-                      setCustomPrice(Number.isFinite(parsed) ? parsed : null);
+                      const parsed = Number.parseFloat(e.target.value);
+                      setLimitPriceInput(Number.isFinite(parsed) ? parsed : null);
                     }}
                     disabled={!canTrade || orderMutation.isPending}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:ring-1 focus:ring-sky-500"
@@ -695,14 +910,23 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   />
                 </div>
 
-                <label className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer text-xs text-slate-300 select-none">
+                <label
+                  htmlFor={`${modalId}-auto-exec`}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs select-none ${
+                    canAutoExecute
+                      ? "cursor-pointer text-slate-300"
+                      : "cursor-not-allowed text-slate-500"
+                  }`}
+                >
                   <input
+                    id={`${modalId}-auto-exec`}
                     type="checkbox"
-                    checked={autoExecuteOnSubmit}
+                    checked={effectiveAutoExecute}
+                    disabled={!canAutoExecute || orderMutation.isPending}
                     onChange={(e) => setAutoExecuteOnSubmit(e.target.checked)}
-                    className="rounded accent-emerald-500"
+                    className="rounded accent-emerald-500 disabled:opacity-50"
                   />
-                  <span className="font-mono text-[11px]">Liquidar al instante (EXECUTED)</span>
+                  <span className="font-mono text-[11px]">Ejecutar y liquidar de inmediato</span>
                 </label>
               </div>
 
@@ -710,7 +934,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
               <div className="p-4 rounded-xl bg-slate-950 border border-slate-800/80 space-y-2">
                 <div className="flex items-center justify-between text-xs font-mono text-slate-300 font-semibold pb-1.5 border-b border-slate-800/60">
                   <span className="flex items-center gap-1.5">
-                    <Receipt className="h-3.5 w-3.5 text-sky-400" />
+                    <Receipt className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
                     Cómputo Pre-Trade de Comisiones ({currency})
                   </span>
                   <span className="text-[10px] text-slate-400 uppercase">Aranceles BYMA / CNV</span>
@@ -719,7 +943,10 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                 <div className="space-y-1 text-xs font-mono text-slate-400">
                   <div className="flex justify-between">
                     <span>
-                      Subtotal Bruto ({quantity} x {formatPriceOrMissing(effectivePrice, currency)}
+                      Subtotal Bruto ({priceUnit === 100 ? `${quantity} / 100` : quantity} x{" "}
+                      {effectivePrice !== null
+                        ? formatMoney(effectivePrice, currency)
+                        : "sin precio"}
                       ):
                     </span>
                     <span className="text-slate-200 tabular-nums">
@@ -758,25 +985,90 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                     </span>
                   </div>
                 </div>
+
+                {orderType === "MARKET" && (
+                  <p className="text-[11px] font-sans text-slate-400 pt-1 border-t border-slate-800/60">
+                    Estimación pre-trade; el servidor liquida al último precio real vigente.
+                  </p>
+                )}
               </div>
 
-              {/* Guard Warnings */}
-              {canTrade && priceBlockReason && (
+              {/* Guard Notices (exact copy & ARIA roles from 03-frontend.md) */}
+              {isMarketBlockedNoRealPrice && (
                 <div
                   role="alert"
-                  className="p-3 rounded-xl bg-amber-950/40 border border-amber-800/50 flex items-center gap-2 text-xs text-amber-200"
+                  className="p-3 rounded-xl bg-rose-950 border border-rose-500/70 flex items-center gap-2 text-xs text-rose-50"
                 >
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-                  <span>{priceBlockReason}</span>
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-200" aria-hidden="true" />
+                  <span>
+                    Orden a mercado bloqueada: {selectedTicker} no tiene cotización real vigente en
+                    el servidor.
+                  </span>
+                </div>
+              )}
+
+              {showMarketClosedNotice && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="p-3 rounded-xl bg-amber-950 border border-amber-500/70 flex items-center gap-2 text-xs text-amber-50"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-200" aria-hidden="true" />
+                  <span>
+                    Mercado cerrado: la orden queda pendiente y podrá ejecutarse cuando abra la
+                    rueda.
+                  </span>
+                </div>
+              )}
+
+              {showPriceOutOfSessionNotice && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="p-3 rounded-xl bg-amber-950 border border-amber-500/70 flex items-center gap-2 text-xs text-amber-50"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-200" aria-hidden="true" />
+                  <span>
+                    Todavía no hay un precio de esta rueda para {selectedTicker}: la orden queda
+                    pendiente.
+                  </span>
+                </div>
+              )}
+
+              {showMarketDelayedNotice && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="p-3 rounded-xl bg-amber-950 border border-amber-500/70 flex items-center gap-2 text-xs text-amber-50"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-200" aria-hidden="true" />
+                  <span>
+                    Cotización demorada: el servidor liquidará al último precio real vigente al
+                    ejecutar.
+                  </span>
+                </div>
+              )}
+
+              {showLimitNoRealPriceNotice && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="p-3 rounded-xl bg-amber-950 border border-amber-500/70 flex items-center gap-2 text-xs text-amber-50"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-200" aria-hidden="true" />
+                  <span>
+                    Sin cotización real vigente para {selectedTicker}: la orden límite solo puede
+                    guardarse como pendiente y no se ejecutará ahora.
+                  </span>
                 </div>
               )}
 
               {hasInsufficientHoldings && (
                 <div
                   role="alert"
-                  className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/50 flex items-center gap-2 text-xs text-rose-300"
+                  className="p-3 rounded-xl bg-rose-950 border border-rose-500/70 flex items-center gap-2 text-xs text-rose-50"
                 >
-                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-200" aria-hidden="true" />
                   <span>
                     Tenencias insuficientes en cartera: posee {currentHoldingShares} títulos de{" "}
                     {selectedTicker}.
@@ -787,9 +1079,9 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
               {hasInsufficientCash && (
                 <div
                   role="alert"
-                  className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/50 flex items-center gap-2 text-xs text-rose-300"
+                  className="p-3 rounded-xl bg-rose-950 border border-rose-500/70 flex items-center gap-2 text-xs text-rose-50"
                 >
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-200" aria-hidden="true" />
                   <span>
                     Saldo de caja en {currency} insuficiente: dispone de{" "}
                     {formatMoney(availableCash, currency)} y la operación requiere{" "}
@@ -801,9 +1093,9 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
               {submitError && (
                 <div
                   role="alert"
-                  className="p-3 rounded-xl bg-rose-950/50 border border-rose-800/60 text-xs text-rose-300 flex items-center gap-2"
+                  className="p-3 rounded-xl bg-rose-950 border border-rose-500/70 text-xs text-rose-50 flex items-center gap-2"
                 >
-                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-200" aria-hidden="true" />
                   <span>{submitError}</span>
                 </div>
               )}
@@ -816,26 +1108,15 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                   disabled={orderMutation.isPending}
                   className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition-colors"
                 >
-                  Cancelar
+                  {createdPendingOrder ? "Cerrar" : "Cancelar"}
                 </button>
                 <button
                   type="submit"
-                  disabled={
-                    !canTrade ||
-                    orderMutation.isPending ||
-                    !isValidQuantity ||
-                    !hasValidPrice ||
-                    hasInsufficientHoldings ||
-                    hasInsufficientCash
-                  }
+                  disabled={isSubmitDisabled}
+                  aria-disabled={isSubmitDisabled ? "true" : undefined}
                   className={`px-5 py-2.5 rounded-xl text-xs font-semibold shadow-lg transition-all flex items-center gap-2 ${
-                    !canTrade ||
-                    orderMutation.isPending ||
-                    !isValidQuantity ||
-                    !hasValidPrice ||
-                    hasInsufficientHoldings ||
-                    hasInsufficientCash
-                      ? "bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700"
+                    isSubmitDisabled
+                      ? "bg-slate-800 text-slate-400 cursor-not-allowed border border-slate-700"
                       : side === "BUY"
                         ? "bg-emerald-700 hover:bg-emerald-800 text-white shadow-emerald-600/20"
                         : "bg-rose-600 hover:bg-rose-500 text-white shadow-rose-600/20"
@@ -843,12 +1124,17 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
                 >
                   {orderMutation.isPending ? (
                     <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                       <span>Enviando Orden a BYMA...</span>
+                    </>
+                  ) : isLoadingFeed ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      <span>Consultando precio del servidor...</span>
                     </>
                   ) : !canTrade ? (
                     <>
-                      <Lock className="h-4 w-4" />
+                      <Lock className="h-4 w-4" aria-hidden="true" />
                       <span>Acceso Restringido</span>
                     </>
                   ) : (

@@ -6,7 +6,7 @@
  * idempotent dry-run FSM order simulation preview, and 1-click batch settlement.
  */
 
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   AlertCircle,
@@ -24,10 +24,11 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { useId, useMemo, useState } from "react";
+import { PriceFreshnessBadge } from "@/components/market/PriceFreshnessBadge";
 import { useAuth } from "@/hooks/useAuth";
 import { extractErrorMessage } from "@/lib/apiClient";
 import { inferAssetNativeCurrency, parseDecimalSafe } from "@/lib/formatters";
-import { orderKeys, portfolioKeys } from "@/lib/queryKeys";
+import { marketKeys, orderKeys, portfolioKeys } from "@/lib/queryKeys";
 import { marketService } from "@/services/marketService";
 import { orderService } from "@/services/orderService";
 import { portfolioService } from "@/services/portfolioService";
@@ -168,28 +169,50 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
 
   const holdings = portfolio.holdings || [];
   const holdingsCount = holdings.length;
+  const nonRealTickers = useMemo(
+    () =>
+      holdings
+        .filter((h) => h.price_is_real === false)
+        .map((h) => h.asset_ticker.trim().toUpperCase()),
+    [holdings],
+  );
 
-  // Compute 10Y metrics, optimal target weights, and tolerance bands for all active holdings
-  const { bandItems, enrichedMetrics, totalValuation, anyBreach } = useMemo(() => {
-    let total = 0;
-    const values = holdings.map((h) => {
-      const qty = parseDecimalSafe(h.quantity);
-      const price = parseDecimalSafe(h.current_price);
-      const val = qty * price;
-      total += val;
-      return { ticker: h.asset_ticker.trim().toUpperCase(), val };
-    });
+  const { data: liveFeed } = useQuery({
+    queryKey: marketKeys.quotes("ALL"),
+    queryFn: () => marketService.getLiveMarketFeed("ALL", false),
+    enabled: holdingsCount > 0,
+    staleTime: 15_000,
+  });
 
-    if (total <= 0 || holdingsCount === 0) {
+  // Compute 10Y metrics, optimal target weights, and tolerance bands using server weight_pct
+  // (never summing ARS and USD 1:1 on the client).
+  const { bandItems, enrichedMetrics, hasWeightData, anyBreach } = useMemo(() => {
+    const rawTotal =
+      portfolio.total_market_value_ars !== null && portfolio.total_market_value_ars !== undefined
+        ? parseDecimalSafe(portfolio.total_market_value_ars)
+        : 0;
+    const anyServerWeight = holdings.some(
+      (h) => h.weight_pct !== null && h.weight_pct !== undefined,
+    );
+
+    if (holdingsCount === 0 || (!anyServerWeight && rawTotal <= 0)) {
       return {
         bandItems: [],
         enrichedMetrics: [],
-        totalValuation: 0,
+        hasWeightData: false,
         anyBreach: false,
       };
     }
 
-    const rawMetrics = values.map((v) => marketService.getCalibrated10YMetricsSync(v.ticker));
+    const holdingsInfo = holdings.map((h) => ({
+      ticker: h.asset_ticker.trim().toUpperCase(),
+      weightPct:
+        h.weight_pct === null || h.weight_pct === undefined ? 0 : parseDecimalSafe(h.weight_pct),
+      priceFreshness: h.price_freshness,
+      priceIsReal: h.price_is_real,
+    }));
+
+    const rawMetrics = holdingsInfo.map((v) => marketService.getCalibrated10YMetricsSync(v.ticker));
     const clientWeightsMap = computeClientSide10YTargetWeights(
       rawMetrics,
       selectedStrategy,
@@ -199,9 +222,8 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
     let hasBreach = false;
     const metricsOut: AssetFundamentalQuantMetrics[] = [];
 
-    const items: ToleranceBandItem[] = values.map((v, idx) => {
-      const currentWeight = Number(((v.val / total) * 100).toFixed(2));
-      // If backend returned asset_metrics for the current strategy, prefer backend target_weight
+    const items: ToleranceBandItem[] = holdingsInfo.map((v, idx) => {
+      const currentWeight = Number(v.weightPct.toFixed(2));
       const backendMetric = simulationResult?.asset_metrics?.find((am) => am.ticker === v.ticker);
       const targetWeight =
         backendMetric?.target_weight !== undefined
@@ -237,7 +259,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
     return {
       bandItems: items,
       enrichedMetrics: metricsOut,
-      totalValuation: total,
+      hasWeightData: true,
       anyBreach: hasBreach,
     };
   }, [
@@ -246,8 +268,30 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
     tolerancePct,
     selectedStrategy,
     portfolio.investor_profile,
+    portfolio.total_market_value_ars,
     simulationResult,
   ]);
+
+  const executableSimulatedOrders = useMemo(
+    () =>
+      (simulationResult?.orders || []).filter(
+        (order) =>
+          order.is_executable === true &&
+          (order.side === "BUY" || order.side === "SELL") &&
+          Number.isInteger(parseDecimalSafe(order.estimated_shares)) &&
+          parseDecimalSafe(order.estimated_shares) > 0,
+      ),
+    [simulationResult],
+  );
+
+  const isBatchBlockedBySession = useMemo(() => {
+    if (!liveFeed?.quotes || executableSimulatedOrders.length === 0) return false;
+    const byTicker = new Map(liveFeed.quotes.map((q) => [q.ticker.trim().toUpperCase(), q]));
+    return executableSimulatedOrders.some((order) => {
+      const q = byTicker.get(order.ticker.trim().toUpperCase());
+      return q?.market_open === false || q?.price_in_session === false;
+    });
+  }, [liveFeed, executableSimulatedOrders]);
 
   // Handle Idempotent Dry-Run Simulation Trigger with 10Y Quantitative Strategy
   const handleSimulate = async () => {
@@ -297,15 +341,14 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
       order,
       index,
       shares: parseDecimalSafe(order.estimated_shares),
-      price: parseDecimalSafe(order.price_used),
     }));
-    // Lines with zero units or without a price are never sent (the server would answer 422).
+    // Execute only lines the server marked as executable with valid integer shares.
     const executable = proposals.filter(
       (p) =>
+        p.order.is_executable === true &&
         (p.order.side === "BUY" || p.order.side === "SELL") &&
         Number.isInteger(p.shares) &&
-        p.shares > 0 &&
-        p.price > 0,
+        p.shares > 0,
     );
     const queue = [
       ...executable.filter((p) => p.order.side === "SELL"),
@@ -324,8 +367,8 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
           side: proposed.order.side as "BUY" | "SELL",
           order_type: "MARKET",
           quantity: proposed.shares,
-          price: proposed.price,
-          currency: inferAssetNativeCurrency(proposed.order.ticker, "ARS"),
+          price: null,
+          currency: proposed.order.currency || inferAssetNativeCurrency(proposed.order.ticker),
           justification:
             proposed.order.justification ||
             `Rebalanceo cuantitativo 10Y (${selectedStrategy}, ±${tolerancePct.toFixed(1)}%)`,
@@ -393,7 +436,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
     setIsExecutingBatch(false);
   };
 
-  if (holdingsCount === 0 || totalValuation <= 0) {
+  if (holdingsCount === 0 || !hasWeightData) {
     return (
       <div className="rounded-xl bg-slate-900 border border-slate-800 p-10 text-center space-y-4">
         <div className="h-12 w-12 rounded-full bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
@@ -402,8 +445,9 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
         <div>
           <h3 className="text-base font-semibold text-slate-200">Rebalanceo no disponible</h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto mt-1">
-            Esta cartera no registra posiciones de títulos valores abiertas para evaluar desvíos
-            respecto a bandas de tolerancia.
+            {holdingsCount > 0 && portfolio.valuation_status === "FX_UNAVAILABLE"
+              ? "Sin tipo de cambio CCL real disponible: no se pueden comparar posiciones en ARS y USD."
+              : "Esta cartera no registra posiciones de títulos valores abiertas para evaluar desvíos respecto a bandas de tolerancia."}
           </p>
         </div>
       </div>
@@ -623,11 +667,11 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
                 )}
               </button>
 
-              {simulationResult && simulationResult.orders.length > 0 && (
+              {simulationResult && executableSimulatedOrders.length > 0 && (
                 <button
                   type="button"
                   onClick={handleExecuteRebalanceOrders}
-                  disabled={isExecutingBatch || isSimulating}
+                  disabled={isExecutingBatch || isSimulating || isBatchBlockedBySession}
                   className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold shadow-lg shadow-emerald-600/30 transition-all disabled:opacity-50 active:scale-95 shrink-0"
                 >
                   {isExecutingBatch ? (
@@ -638,7 +682,9 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
                   ) : (
                     <>
                       <Zap className="h-4 w-4" />
-                      <span>Ejecutar Órdenes de Rebalanceo ({simulationResult.orders.length})</span>
+                      <span>
+                        Ejecutar Órdenes de Rebalanceo ({executableSimulatedOrders.length})
+                      </span>
                     </>
                   )}
                 </button>
@@ -660,6 +706,35 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
           )}
         </div>
       </div>
+
+      {/* Non-real price exclusion notice */}
+      {nonRealTickers.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="p-4 rounded-xl bg-amber-950 border border-amber-500/70 text-amber-50 text-xs flex items-center gap-3"
+        >
+          <AlertTriangle className="h-5 w-5 shrink-0 text-amber-200" aria-hidden="true" />
+          <span>
+            Las especies sin cotización real vigente ({nonRealTickers.join(", ")}) se excluyen de la
+            ejecución automática.
+          </span>
+        </div>
+      )}
+
+      {isBatchBlockedBySession && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="p-4 rounded-xl bg-amber-950 border border-amber-500/70 text-amber-50 text-xs flex items-center gap-3"
+        >
+          <AlertTriangle className="h-5 w-5 shrink-0 text-amber-200" aria-hidden="true" />
+          <span>
+            Mercado cerrado o sin precios de esta rueda: el rebalanceo podrá ejecutarse cuando haya
+            cotizaciones de la rueda.
+          </span>
+        </div>
+      )}
 
       {/* Execution Success Banner */}
       {executionSuccessMsg && (
@@ -715,10 +790,13 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
                 const targW = m.target_weight ?? 0;
                 const delta = Number((targW - currW).toFixed(2));
                 const isBond = m.asset_type === "BOND";
+                const holdingMatch = holdings.find(
+                  (h) => h.asset_ticker.trim().toUpperCase() === m.ticker,
+                );
                 return (
                   <tr key={m.ticker} className="hover:bg-slate-800/30 transition-colors">
                     <td className="py-3 px-4">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-bold text-white">{m.ticker}</span>
                         <span
                           className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
@@ -731,6 +809,10 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
                         >
                           {m.asset_type}
                         </span>
+                        <PriceFreshnessBadge
+                          dataFreshness={holdingMatch?.price_freshness}
+                          priceIsReal={holdingMatch?.price_is_real}
+                        />
                       </div>
                       <p className="text-[11px] font-sans text-slate-400 truncate max-w-[180px]">
                         {m.name}

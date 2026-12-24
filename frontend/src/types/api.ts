@@ -8,7 +8,16 @@ export type UserRole = "VIEWER" | "TRADER" | "ADMIN";
 
 export type InvestorProfile = "CONSERVATIVE" | "MODERATE" | "AGGRESSIVE";
 
-export type OrderStatus = "PENDING" | "VALIDATED" | "ROUTED" | "EXECUTED" | "FAILED" | "REJECTED";
+export type OrderStatus =
+  | "PENDING"
+  | "CREATED"
+  | "VALIDATED"
+  | "ROUTED"
+  | "EXECUTED"
+  | "FILLED"
+  | "CANCELLED"
+  | "FAILED"
+  | "REJECTED";
 
 export type OrderSide = "BUY" | "SELL";
 
@@ -53,6 +62,7 @@ export interface Asset {
   currency: string;
   sector: string;
   market: string;
+  price_unit?: 1 | 100;
   // Accounting field: the API serializes it as a decimal string (L-01, ADR-0008).
   cedear_ratio?: number | string | null;
 }
@@ -64,11 +74,19 @@ export interface Holding {
   quantity: number | string;
   average_buy_price: number | string;
   current_price: number | string;
-  total_cost?: number | string;
-  market_value?: number | string;
-  unrealized_pnl?: number | string;
+  price_unit?: 1 | 100;
+  price_freshness?: DataFreshness;
+  price_is_real?: boolean;
+  market_value_native?: number | string;
+  total_cost_native?: number | string;
+  unrealized_pnl_native?: number | string;
+  total_cost?: number | string | null;
+  market_value?: number | string | null;
+  unrealized_pnl?: number | string | null;
   unrealized_pnl_pct?: number | string;
+  market_value_usd?: number | string | null;
   weight_pct?: number | string | null;
+  scale_warning?: string | null;
   asset?: Asset | null;
 }
 
@@ -79,11 +97,15 @@ export interface HoldingWithMetrics {
   quantity: number;
   average_buy_price: number;
   current_price: number;
+  price_unit: 1 | 100;
+  price_freshness?: DataFreshness;
+  price_is_real?: boolean;
+  scale_warning?: string | null;
   market_value: number;
   cost_basis: number;
   unrealized_pnl: number;
   unrealized_pnl_pct: number;
-  weight_pct: number;
+  weight_pct: number | null;
   currency: "ARS" | "USD";
   asset?: Asset | null;
 }
@@ -95,8 +117,18 @@ export interface Portfolio {
   investor_profile: InvestorProfile | string;
   cash_balance_ars: number | string;
   cash_balance_usd: number | string;
-  total_market_value_ars?: number | string;
-  total_market_value_usd?: number | string;
+  total_market_value_ars?: number | string | null;
+  total_market_value_usd?: number | string | null;
+  total_cost_ars?: number | string | null;
+  unrealized_pnl_ars?: number | string | null;
+  unrealized_pnl_pct?: number | string | null;
+  subtotal_ars?: number | string;
+  subtotal_usd?: number | string;
+  fx_ccl_used?: number | string | null;
+  fx_data_freshness?: DataFreshness;
+  stale_tickers?: string[];
+  warnings?: string[];
+  valuation_status?: "OK" | "PARTIAL_STALE" | "FX_UNAVAILABLE";
   holdings_count?: number;
   holdings?: Holding[];
   created_at?: string;
@@ -132,6 +164,10 @@ export interface RebalanceOrder {
   portfolio_id: string;
   ticker: string;
   side: OrderSide | string;
+  currency?: "ARS" | "USD";
+  price_unit?: 1 | 100;
+  is_executable?: boolean;
+  price_freshness?: DataFreshness;
   current_weight: string | number;
   target_weight: string | number;
   delta_weight?: string | number;
@@ -323,6 +359,9 @@ export interface MarketQuote {
   name: string;
   asset_type: "STOCK" | "CEDEAR" | "BOND" | "OTHER";
   currency: "ARS" | "USD";
+  price_unit?: 1 | 100;
+  market_open?: boolean;
+  price_in_session?: boolean;
   last_price: number;
   open_price?: number;
   high_price?: number;
@@ -363,8 +402,8 @@ export interface CreateOrderPayload {
   order_type: "MARKET" | "LIMIT";
   /** Whole units only: the server rejects fractional quantities. */
   quantity: number;
-  /** Required and greater than zero: the server rejects orders without a price. */
-  price: number;
+  /** Optional/null in MARKET (server resolves price); required > 0 in LIMIT. */
+  price: number | null;
   currency?: "ARS" | "USD";
   justification?: string;
   idempotency_key?: string;
@@ -376,6 +415,8 @@ export interface OrderRecord {
   ticker: string;
   side: "BUY" | "SELL";
   order_type: "MARKET" | "LIMIT";
+  currency: "ARS" | "USD";
+  limit_price?: number | null;
   quantity: number;
   price: number;
   gross_amount: number;

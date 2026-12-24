@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 
-from app.domain.models.asset import Asset, AssetType, Currency, Sector
+from app.domain.models.asset import Asset, AssetType, Currency, Sector, gross_amount
 
 _MONEY_SCALE = Decimal("0.01")
 _HUNDRED = Decimal("100")
@@ -39,6 +39,7 @@ class Holding:
     current_price: Decimal
     currency: Currency = Currency.ARS
     target_weight_pct: Decimal | None = None
+    price_scale_unverified: bool = False
 
     def __post_init__(self) -> None:
         self.quantity = _to_decimal(self.quantity)
@@ -50,12 +51,12 @@ class Holding:
     @property
     def total_cost(self) -> Decimal:
         """Total historical acquisition cost."""
-        return self.quantity * self.average_buy_price
+        return gross_amount(self.quantity, self.average_buy_price, self.asset.price_unit)
 
     @property
     def market_value(self) -> Decimal:
         """Current market valuation in holding currency."""
-        return self.quantity * self.current_price
+        return gross_amount(self.quantity, self.current_price, self.asset.price_unit)
 
     @property
     def unrealized_pnl(self) -> Decimal:

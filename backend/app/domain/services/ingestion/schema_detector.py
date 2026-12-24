@@ -37,6 +37,7 @@ class CanonicalReportField(str, Enum):
     AVG_PRICE = "avg_price"
     CURRENCY = "currency"
     TOTAL_AMOUNT = "total_amount"
+    INITIAL_AMOUNT = "initial_amount"
 
 
 class DetectedColumnMapping(BaseSchema):
@@ -160,8 +161,6 @@ _PRIMARY_SYNONYMS: dict[CanonicalReportField, frozenset[str]] = {
             "importe",
             "valor actual",
             "valoractual",
-            "valor inicial",
-            "valorinicial",
             "valuacion",
             "total",
             "monto total",
@@ -171,6 +170,15 @@ _PRIMARY_SYNONYMS: dict[CanonicalReportField, frozenset[str]] = {
             "valuacion al cierre",
             "importe total",
             "valor mercado",
+        }
+    ),
+    CanonicalReportField.INITIAL_AMOUNT: frozenset(
+        {
+            "valor inicial",
+            "valorinicial",
+            "monto inicial",
+            "importe inicial",
+            "costo total",
         }
     ),
 }
@@ -385,8 +393,11 @@ class SchemaDetector:
         if header_tokens[0] in _NON_HOLDING_NOISE_PREFIX_TOKENS:
             return 0.0
 
-        # Prevent quantity columns like "total nominales" from matching TOTAL_AMOUNT
-        if field == CanonicalReportField.TOTAL_AMOUNT and any(
+        # Prevent quantity columns like "total nominales" from matching TOTAL_AMOUNT / INITIAL_AMOUNT
+        if field in {
+            CanonicalReportField.TOTAL_AMOUNT,
+            CanonicalReportField.INITIAL_AMOUNT,
+        } and any(
             qty_word in header_tokens
             for qty_word in ("nominales", "cantidad", "unidades", "tenencia")
         ):

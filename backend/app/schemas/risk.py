@@ -86,7 +86,9 @@ class RebalanceRequest(BaseModel):
     custom_prices: dict[str, PositivePrice] | None = Field(
         default=None, description="Precios de mercado opcionales"
     )
-    fx_ccl: PositivePrice = Field(default=Decimal("1300"), description="Dólar CCL de referencia")
+    fx_ccl: PositivePrice | None = Field(
+        default=None, description="Override diagnóstico opcional de dólar CCL"
+    )
     include_hold: bool = Field(default=False, description="Incluir órdenes de tipo HOLD")
 
 
@@ -95,6 +97,10 @@ class RebalanceOrderResponse(BaseModel):
 
     ticker: str
     side: str
+    currency: str = "ARS"
+    price_unit: int = 1
+    is_executable: bool = True
+    price_freshness: str = "STALE"
     current_weight: Decimal
     target_weight: Decimal
     delta_weight: Decimal

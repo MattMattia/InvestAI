@@ -8,7 +8,6 @@ from app.domain.models.fx import Currency
 from app.domain.services.cash_movement import CashDirection
 from app.schemas.decimal_types import (
     NonNegativeMoney,
-    OptionalNonNegativeMoney,
     PositiveMoney,
     PositiveQuantity,
 )
@@ -23,6 +22,7 @@ class AssetResponse(BaseModel):
     currency: str
     sector: str
     market: str
+    price_unit: int = 1
     cedear_ratio: Decimal | None = None
     underlying_ticker: str | None = None
 
@@ -60,11 +60,19 @@ class HoldingResponse(BaseModel):
     quantity: Decimal
     average_buy_price: Decimal
     current_price: Decimal
-    total_cost: Decimal = Decimal("0.00")
-    market_value: Decimal = Decimal("0.00")
-    unrealized_pnl: Decimal = Decimal("0.00")
+    price_unit: int = 1
+    price_freshness: Literal["LIVE", "DELAYED", "STALE"] = "STALE"
+    price_is_real: bool = False
+    market_value_native: Decimal = Decimal("0.00")
+    total_cost_native: Decimal = Decimal("0.00")
+    unrealized_pnl_native: Decimal = Decimal("0.00")
+    total_cost: Decimal | None = Decimal("0.00")
+    market_value: Decimal | None = Decimal("0.00")
+    unrealized_pnl: Decimal | None = Decimal("0.00")
     unrealized_pnl_pct: Decimal = Decimal("0.00")
+    market_value_usd: Decimal | None = None
     weight_pct: Decimal | None = None
+    scale_warning: str | None = None
     asset: AssetResponse | None = None
 
 
@@ -95,8 +103,6 @@ class PortfolioUpdate(BaseModel):
     investor_profile: str | None = Field(
         default=None, description="Perfil del inversor: CONSERVATIVE, MODERATE, AGGRESSIVE"
     )
-    cash_balance_ars: OptionalNonNegativeMoney = Field(default=None)
-    cash_balance_usd: OptionalNonNegativeMoney = Field(default=None)
 
     @field_validator("investor_profile")
     @classmethod
@@ -128,7 +134,18 @@ class PortfolioListItemResponse(BaseModel):
     investor_profile: str = "MODERATE"
     cash_balance_ars: Decimal
     cash_balance_usd: Decimal
-    total_market_value_ars: Decimal
+    total_market_value_ars: Decimal | None = None
+    total_market_value_usd: Decimal | None = None
+    total_cost_ars: Decimal | None = None
+    unrealized_pnl_ars: Decimal | None = None
+    unrealized_pnl_pct: Decimal | None = None
+    subtotal_ars: Decimal = Decimal("0.00")
+    subtotal_usd: Decimal = Decimal("0.00")
+    fx_ccl_used: Decimal | None = None
+    fx_data_freshness: str = "STALE"
+    stale_tickers: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    valuation_status: Literal["OK", "PARTIAL_STALE", "FX_UNAVAILABLE"] = "OK"
     holdings_count: int
     updated_at: datetime
 
@@ -142,8 +159,18 @@ class PortfolioResponse(BaseModel):
     investor_profile: str = "MODERATE"
     cash_balance_ars: Decimal
     cash_balance_usd: Decimal
-    total_market_value_ars: Decimal
-    total_market_value_usd: Decimal
+    total_market_value_ars: Decimal | None = None
+    total_market_value_usd: Decimal | None = None
+    total_cost_ars: Decimal | None = None
+    unrealized_pnl_ars: Decimal | None = None
+    unrealized_pnl_pct: Decimal | None = None
+    subtotal_ars: Decimal = Decimal("0.00")
+    subtotal_usd: Decimal = Decimal("0.00")
+    fx_ccl_used: Decimal | None = None
+    fx_data_freshness: str = "STALE"
+    stale_tickers: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    valuation_status: Literal["OK", "PARTIAL_STALE", "FX_UNAVAILABLE"] = "OK"
     holdings_count: int
     holdings: list[HoldingResponse]
     updated_at: datetime

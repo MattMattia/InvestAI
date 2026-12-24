@@ -9,6 +9,7 @@ import type {
   APIResponse,
   AssetFundamentalQuantMetrics,
   CashMovementInput,
+  DataFreshness,
   OrderSide,
   OrderStatus,
   Portfolio,
@@ -24,6 +25,10 @@ type DecimalField = number | string;
 interface BackendRebalanceOrder {
   ticker: string;
   side: string;
+  currency?: "ARS" | "USD";
+  price_unit?: 1 | 100;
+  is_executable?: boolean;
+  price_freshness?: DataFreshness;
   current_weight: DecimalField;
   target_weight: DecimalField;
   delta_weight: DecimalField;
@@ -185,6 +190,10 @@ export const portfolioService = {
         portfolio_id: plan.portfolio_id,
         ticker: o.ticker,
         side: o.side as OrderSide,
+        currency: o.currency,
+        price_unit: o.price_unit === 100 ? 100 : o.price_unit === 1 ? 1 : undefined,
+        is_executable: o.is_executable,
+        price_freshness: o.price_freshness,
         current_weight: parseDecimalSafe(o.current_weight),
         target_weight: parseDecimalSafe(o.target_weight),
         delta_weight: parseDecimalSafe(o.delta_weight),
@@ -253,15 +262,14 @@ export const portfolioService = {
   },
 
   /**
-   * Updates portfolio metadata (name, investor_profile) or cash balances (cash_balance_ars, cash_balance_usd).
+   * Updates portfolio metadata (name, investor_profile).
+   * Cash balances are mutated exclusively via applyCashMovement or order settlements.
    */
   async updatePortfolio(
     portfolioId: string,
     payload: {
       name?: string;
       investor_profile?: string;
-      cash_balance_ars?: number;
-      cash_balance_usd?: number;
     },
   ): Promise<Portfolio> {
     const response = await apiClient.patch<Portfolio | APIResponse<Portfolio>>(

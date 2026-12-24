@@ -1,4 +1,3 @@
-from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
@@ -28,6 +27,7 @@ from app.schemas.portfolio import (
 )
 from app.schemas.user import UserRole
 from app.services.portfolio_service import (
+    build_portfolio_list_item,
     build_portfolio_response,
     ensure_asset,
     get_user_portfolio_or_404,
@@ -35,10 +35,6 @@ from app.services.portfolio_service import (
 )
 
 router = APIRouter()
-
-_DEFAULT_FX_CCL = Decimal("1300")
-_ONE = Decimal("1")
-_TWO_DP = Decimal("0.01")
 
 
 @router.get("", response_model=list[PortfolioListItemResponse])
@@ -67,31 +63,7 @@ async def list_portfolios(
     result = await db.execute(stmt)
     portfolios = result.scalars().all()
 
-    items = []
-    for p in portfolios:
-        cash_ars = coerce_finite_decimal(p.cash_balance_ars, "cash_balance_ars")
-        cash_usd = coerce_finite_decimal(p.cash_balance_usd, "cash_balance_usd")
-        total_ars = cash_ars + (cash_usd * _DEFAULT_FX_CCL)
-        for h in p.holdings:
-            qty = coerce_finite_decimal(h.quantity, "quantity")
-            curr_price = coerce_finite_decimal(h.current_price, "current_price")
-            mult = _DEFAULT_FX_CCL if (h.asset and h.asset.currency == "USD") else _ONE
-            total_ars += qty * curr_price * mult
-
-        items.append(
-            PortfolioListItemResponse(
-                id=str(p.id),
-                user_id=str(p.user_id),
-                name=p.name,
-                investor_profile=getattr(p, "investor_profile", "MODERATE"),
-                cash_balance_ars=cash_ars,
-                cash_balance_usd=cash_usd,
-                total_market_value_ars=total_ars.quantize(_TWO_DP, rounding=ROUND_HALF_UP),
-                holdings_count=len(p.holdings),
-                updated_at=p.updated_at,
-            )
-        )
-    return items
+    return [build_portfolio_list_item(p) for p in portfolios]
 
 
 @router.post("", response_model=PortfolioResponse, status_code=status.HTTP_201_CREATED)
@@ -125,6 +97,7 @@ async def create_portfolio(
                 currency=item.currency,
                 market=item.market or "BYMA",
                 sector=item.sector or "OTHER",
+                strict_unknown=True,
             )
             holding = HoldingModel(
                 portfolio_id=new_portfolio.id,
@@ -165,7 +138,9 @@ async def update_portfolio(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> PortfolioResponse:
     """
-    Updates portfolio metadata, investor profile or cash balances.
+    Updates portfolio metadata or investor profile.
+    Cash balances mutate exclusively through POST /portfolios/{id}/cash-movements
+    and atomic order settlements.
     Enforces RBAC (TRADER or ADMIN) and tenant ownership isolation.
     """
     portfolio = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
@@ -173,10 +148,6 @@ async def update_portfolio(
         portfolio.name = payload.name
     if payload.investor_profile is not None:
         portfolio.investor_profile = payload.investor_profile.upper()
-    if payload.cash_balance_ars is not None:
-        portfolio.cash_balance_ars = payload.cash_balance_ars
-    if payload.cash_balance_usd is not None:
-        portfolio.cash_balance_usd = payload.cash_balance_usd
 
     await db.flush()
     portfolio = await get_user_portfolio_or_404(id, current_user, db)

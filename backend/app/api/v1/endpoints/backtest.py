@@ -54,12 +54,14 @@ async def run_backtest_simulation(
         # Utilizar precios personalizados o sintetizar trayectorias con GBM
         if request.custom_prices:
             prices_data = request.custom_prices
+            price_series_source = "CUSTOM_PRICES"
         else:
             prices_data = generate_gbm_market_prices(
                 tickers=request.tickers,
                 start_date=start_d,
                 end_date=end_d,
             )
+            price_series_source = "GBM_SIMULATION"
 
         # Instanciar configuración canónica y motor
         base_config = BacktestConfig(
@@ -75,7 +77,7 @@ async def run_backtest_simulation(
 
         engine = BacktestEngine(config=base_config)
         result = engine.run(prices_data=prices_data)
-        return result
+        return result.model_copy(update={"price_series_source": price_series_source})
 
     except HTTPException:
         raise

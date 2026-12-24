@@ -1,3 +1,4 @@
+from decimal import Decimal
 from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -26,6 +27,13 @@ class TailRiskMetrics(BaseModel):
     )
     confidence_level: float = Field(
         default=0.95, description="Nivel de confianza alpha utilizado (ej. 0.95)"
+    )
+    fx_ccl_used: Decimal | None = Field(
+        default=None, description="Tipo de cambio CCL real utilizado para consolidación"
+    )
+    stale_tickers: list[str] = Field(
+        default_factory=list,
+        description="Tickers valuados sin cotización real vigente",
     )
 
 

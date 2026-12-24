@@ -107,41 +107,47 @@ describe("AssetAllocationDonut", () => {
     expect(screen.queryByText("Caja ARS")).not.toBeInTheDocument();
   });
 
-  it("filters holdings by inferred native currency (e.g. AL30D in USD)", async () => {
+  it("uses server currency and price_unit=100 market_value_native for AL30D in USD", async () => {
     const user = userEvent.setup();
     const portfolio = makePortfolio({
+      cash_balance_usd: 200,
       holdings: [
         {
           id: 1,
           portfolio_id: "pf-test-001",
           asset_ticker: "GGAL",
           quantity: 10,
-          average_buy_price: 4000,
-          current_price: 5000,
+          average_buy_price: 6000,
+          current_price: 6500,
+          price_unit: 1,
+          market_value_native: "65000.00",
           asset: {
             ticker: "GGAL",
             name: "Galicia",
-            asset_type: "STOCK",
+            asset_type: "EQUITY",
             currency: "ARS",
-            sector: "FINANCIALS",
+            sector: "FINANCIAL_SERVICES",
             market: "BYMA",
+            price_unit: 1,
           },
         },
         {
           id: 2,
           portfolio_id: "pf-test-001",
           asset_ticker: "AL30D",
-          quantity: 100,
-          average_buy_price: 60,
-          current_price: 70,
-          // Even if backend asset metadata says ARS, inferAssetNativeCurrency classifies AL30D as USD
+          quantity: 1000,
+          average_buy_price: 65,
+          current_price: 68.45,
+          price_unit: 100,
+          market_value_native: "684.50",
           asset: {
             ticker: "AL30D",
             name: "Bono AL30D",
-            asset_type: "BOND",
-            currency: "ARS",
-            sector: "SOVEREIGN",
+            asset_type: "BOND_SOVEREIGN",
+            currency: "USD",
+            sector: "GOVERNMENT",
             market: "BYMA",
+            price_unit: 100,
           },
         },
       ],
@@ -155,6 +161,8 @@ describe("AssetAllocationDonut", () => {
     await user.click(screen.getByRole("button", { name: "USD" }));
 
     expect(screen.getByText("AL30D")).toBeInTheDocument();
+    expect(screen.getByText("US$ 684,50")).toBeInTheDocument();
+    expect(screen.getByText("US$ 884,50")).toBeInTheDocument();
     expect(screen.queryByText("GGAL")).not.toBeInTheDocument();
   });
 

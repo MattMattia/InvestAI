@@ -12,9 +12,6 @@ class FXService:
     """
 
     DEFAULT_FALLBACK_RATES: dict[str, float] = {
-        "USD/ARS": 1300.0,
-        "USD_CCL/ARS": 1300.0,
-        "USD_MEP/ARS": 1260.0,
         "USD_CCL/USD": 1.0,
         "USD_MEP/USD": 1.0,
     }

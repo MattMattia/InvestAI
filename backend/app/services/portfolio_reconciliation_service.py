@@ -9,6 +9,7 @@ ORM rows within the caller's database transaction. The caller commits.
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -17,7 +18,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.domain.services.ingestion.data_cleaning_pipeline import CleanHoldingRecord
+from app.domain.services.ingestion.data_cleaning_pipeline import (
+    CleanHoldingRecord,
+    DataCleaningPipeline,
+    classify_broker_record,
+)
+from app.domain.services.order_settlement import resolve_settlement_currency
 from app.domain.services.portfolio_reconciliation import (
     PersistedHoldingSnapshot,
     PortfolioReconciliationPlanner,
@@ -29,7 +35,11 @@ from app.domain.services.portfolio_reconciliation import (
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
-from app.services.portfolio_service import lock_portfolio_row, retail_portfolio_scope
+from app.services.portfolio_service import (
+    lock_portfolio_row,
+    retail_portfolio_scope,
+    tickers_held_elsewhere,
+)
 
 
 def _index_holdings_by_ticker(holdings: Sequence[HoldingModel]) -> dict[str, HoldingModel]:
@@ -50,6 +60,7 @@ def _snapshot_holding(ticker: str, holding: HoldingModel) -> PersistedHoldingSna
         current_price=holding.current_price,
         has_asset=asset is not None,
         asset_currency=asset.currency if asset is not None else None,
+        price_scale_unverified=bool(getattr(holding, "price_scale_unverified", False)),
     )
 
 
@@ -81,11 +92,63 @@ class PortfolioReconciliationService:
         asset = result.scalar_one_or_none()
         if asset is None:
             asset = AssetModel(
-                **self._planner.build_asset_attributes(normalized_ticker, currency, meta)
+                **self._planner.build_asset_attributes(
+                    normalized_ticker,
+                    currency,
+                    meta,
+                    classify_broker_record(normalized_ticker, currency, raw_fields),
+                )
             )
             db.add(asset)
             await db.flush()
         return asset
+
+    @staticmethod
+    async def _align_with_stored_assets(
+        db: AsyncSession, portfolio_id: str, records: Sequence[CleanHoldingRecord]
+    ) -> tuple[list[CleanHoldingRecord], list[str]]:
+        """
+        Express each record in the quote unit and currency of its asset when it already exists.
+
+        Assets are shared between users: a file can only change the currency of an asset that no
+        other portfolio holds. Otherwise its price is discarded, never read in another currency.
+        """
+        tickers = {r.ticker.strip().upper() for r in records}
+        rows = await db.execute(
+            select(AssetModel.ticker, AssetModel.price_unit, AssetModel.currency).where(
+                AssetModel.ticker.in_(tickers)
+            )
+        )
+        stored = {ticker: (unit, currency) for ticker, unit, currency in rows.all()}
+        held_elsewhere = await tickers_held_elsewhere(db, tickers, portfolio_id)
+
+        aligned: list[CleanHoldingRecord] = []
+        warnings: list[str] = []
+        for record in records:
+            ticker = record.ticker.strip().upper()
+            if ticker not in stored:
+                aligned.append(record)
+                continue
+            unit, raw_currency = stored[ticker]
+            currency = resolve_settlement_currency(ticker, raw_currency)
+            record, scale_warning = DataCleaningPipeline.align_to_stored_unit(record, unit)
+            if scale_warning is not None:
+                warnings.append(f"Row {record.row_number} ({ticker}): {scale_warning}")
+
+            if record.currency != currency:
+                if not record.currency_declared or record.avg_price is None:
+                    record = record.model_copy(update={"currency": currency})
+                elif ticker in held_elsewhere:
+                    warnings.append(
+                        f"Row {record.row_number} ({ticker}): el archivo informa el precio en "
+                        f"{record.currency} y el activo está registrado en {currency}; se "
+                        "importó la cantidad y se descartó el precio."
+                    )
+                    record = record.model_copy(
+                        update={"currency": currency, "avg_price": None, "scale_verified": False}
+                    )
+            aligned.append(record)
+        return aligned, warnings
 
     async def _load_owned_portfolio(
         self, db: AsyncSession, portfolio_id: str, user_id: str | UUID | None
@@ -124,7 +187,11 @@ class PortfolioReconciliationService:
                 quantity=record.quantity,
                 average_buy_price=addition.average_buy_price,
                 current_price=addition.current_price,
+                price_scale_unverified=False,
             )
+            # Alignment only lets a different currency through when no other portfolio holds it
+            if asset.currency != record.currency:
+                asset.currency = record.currency
             new_holding.asset = asset
             portfolio.holdings.append(new_holding)
 
@@ -134,6 +201,8 @@ class PortfolioReconciliationService:
             holding.average_buy_price = update.average_buy_price
             if update.current_price is not None:
                 holding.current_price = update.current_price
+            if update.clear_scale_unverified:
+                holding.price_scale_unverified = False
             if update.asset_currency is not None and holding.asset is not None:
                 holding.asset.currency = update.asset_currency
 
@@ -164,7 +233,11 @@ class PortfolioReconciliationService:
             ticker: _snapshot_holding(ticker, holding)
             for ticker, holding in holdings_by_ticker.items()
         }
-        plan = self._planner.plan(snapshots, clean_records, mode, preserve_tickers)
+        aligned_records, alignment_warnings = await self._align_with_stored_assets(
+            db, str(portfolio.id), clean_records
+        )
+        plan = self._planner.plan(snapshots, aligned_records, mode, preserve_tickers)
+        plan = replace(plan, warnings=(*alignment_warnings, *plan.warnings))
 
         await self._apply_plan(db, portfolio, holdings_by_ticker, plan)
         portfolio.updated_at = datetime.now(UTC)

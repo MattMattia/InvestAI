@@ -20,9 +20,16 @@ from typing import Any
 
 from pydantic import Field, field_validator, model_validator
 
+from app.domain.models.asset import (
+    InstrumentClassification,
+    classify_byma_instrument,
+    normalize_sector,
+)
 from app.domain.services.decimal_utils import coerce_finite_decimal
-from app.domain.services.ingestion.data_cleaning_pipeline import CleanHoldingRecord
-from app.domain.services.market_data_provider import infer_instrument_metadata
+from app.domain.services.ingestion.data_cleaning_pipeline import (
+    CleanHoldingRecord,
+    infer_broker_record_metadata,
+)
 from app.schemas.envelope import BaseSchema
 
 # ============================================================================
@@ -30,66 +37,6 @@ from app.schemas.envelope import BaseSchema
 # ============================================================================
 RECONCILIATION_QUANTIZE: Decimal = Decimal("0.00000001")
 MAX_RECONCILED_DECIMAL: Decimal = Decimal("1000000000000")
-
-_KNOWN_SOVEREIGN_TICKERS: frozenset[str] = frozenset(
-    {
-        "AL30",
-        "GD30",
-        "AL29",
-        "GD29",
-        "AL35",
-        "GD35",
-        "AE38",
-        "GD38",
-        "AL41",
-        "GD41",
-        "GD46",
-        "TX26",
-        "TX28",
-        "T2V4",
-        "TV24",
-        "TO26",
-        "DICP",
-        "PARP",
-    }
-)
-
-_KNOWN_LOCAL_EQUITIES: frozenset[str] = frozenset(
-    {
-        "GGAL",
-        "YPFD",
-        "PAMP",
-        "BMA",
-        "BBAR",
-        "ALUA",
-        "TXAR",
-        "CRES",
-        "TGSU2",
-        "TECO2",
-        "CEPU",
-        "EDN",
-        "TRAN",
-        "LOMA",
-        "MIRG",
-        "COME",
-        "BYMA",
-        "VALO",
-        "SUPV",
-        "MORI",
-        "BHIP",
-        "BPAT",
-        "DGCU2",
-        "CGPA2",
-        "BOLT",
-        "AUSO",
-        "OEST",
-        "INVJ",
-        "HAVA",
-        "SEMI",
-        "MOLI",
-        "AGRO",
-    }
-)
 
 
 # ============================================================================
@@ -232,6 +179,7 @@ class PersistedHoldingSnapshot:
     current_price: DbNumeric
     has_asset: bool
     asset_currency: str | None
+    price_scale_unverified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +203,7 @@ class HoldingUpdate:
     average_buy_price: Decimal
     current_price: Decimal | None
     asset_currency: str | None
+    clear_scale_unverified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,18 +243,7 @@ class PortfolioReconciliationPlanner:
     @staticmethod
     def _infer_asset_type(ticker: str) -> str:
         """Infer a canonical asset_type string for newly registered tickers."""
-        t = ticker.strip().upper()
-        if t in _KNOWN_SOVEREIGN_TICKERS or (
-            t.startswith(("AL", "GD", "AE", "TX", "TV", "TO", "T2")) and len(t) in (4, 5)
-        ):
-            return "BOND_SOVEREIGN"
-        if t.startswith(("YMC", "IRC", "TLC", "MTC")):
-            return "BOND_CORPORATE"
-        if t.startswith(("S", "LE", "BONCAP")) and len(t) > 3:
-            return "TREASURY_BILL"
-        if t in _KNOWN_LOCAL_EQUITIES:
-            return "EQUITY"
-        return "CEDEAR"
+        return classify_byma_instrument(ticker).asset_type.value
 
     @staticmethod
     def resolve_asset_metadata(
@@ -317,32 +255,19 @@ class PortfolioReconciliationPlanner:
         Infer instrument metadata (10Y historical & fundamental metrics, asset
         type) for a ticker from the broker description columns of its record.
         """
-        raw_desc = ""
-        raw_type_hint = ""
-        if raw_fields:
-            raw_desc = str(
-                raw_fields.get("Descripcion")
-                or raw_fields.get("descripcion")
-                or raw_fields.get("Especie")
-                or raw_fields.get("Instrumento")
-                or normalized_ticker
-            )
-            raw_type_hint = str(
-                raw_fields.get("Tipo") or raw_fields.get("tipo") or raw_fields.get("Clase") or ""
-            )
-        return infer_instrument_metadata(
-            raw_desc or normalized_ticker,
-            raw_type_hint=raw_type_hint,
-            raw_currency_hint=currency,
-        )
+        return infer_broker_record_metadata(normalized_ticker, currency, raw_fields)
 
     @classmethod
     def build_asset_attributes(
-        cls, normalized_ticker: str, currency: str, meta: Mapping[str, Any]
+        cls,
+        normalized_ticker: str,
+        currency: str,
+        meta: Mapping[str, Any],
+        classification: InstrumentClassification | None = None,
     ) -> dict[str, Any]:
         """
         Build the attributes of a newly registered asset from its inferred
-        metadata (`resolve_asset_metadata`).
+        metadata (`resolve_asset_metadata`) and its classification.
         """
         raw_ratio = meta.get("cedear_ratio")
         cedear_ratio_dec: Decimal | None = None
@@ -356,13 +281,24 @@ class PortfolioReconciliationPlanner:
             except ValueError:
                 cedear_ratio_dec = None
 
+        classified = classification or classify_byma_instrument(
+            normalized_ticker,
+            declared_type=meta.get("asset_type"),
+        )
+        canonical_type = classified.asset_type
+        norm_meta_sector = normalize_sector(meta.get("sector"))
+        canonical_sector = (
+            norm_meta_sector if norm_meta_sector.value != "OTHER" else classified.sector
+        )
+
         return {
             "ticker": normalized_ticker,
             "name": meta.get("name", normalized_ticker),
-            "asset_type": meta.get("asset_type") or cls._infer_asset_type(normalized_ticker),
+            "asset_type": canonical_type.value,
             "currency": currency,
-            "sector": meta.get("sector", "OTHER"),
+            "sector": canonical_sector.value,
             "market": "BYMA",
+            "price_unit": classified.price_unit,
             "cedear_ratio": cedear_ratio_dec,
             "underlying_ticker": meta.get("underlying_ticker"),
             "history_start_date": meta.get("history_start_date", "2016-11-01"),
@@ -422,6 +358,8 @@ class PortfolioReconciliationPlanner:
                         quantity=q_qty,
                         avg_price=q_price,
                         currency=single.currency,
+                        scale_verified=single.scale_verified,
+                        price_unit=single.price_unit,
                         raw_fields=dict(single.raw_fields),
                     )
                 )
@@ -483,6 +421,8 @@ class PortfolioReconciliationPlanner:
                     quantity=total_qty,
                     avg_price=weighted_avg_price,
                     currency=primary_currency,
+                    scale_verified=all(r.scale_verified for r in group),
+                    price_unit=group[0].price_unit,
                     raw_fields=dict(group[0].raw_fields),
                 )
             )
@@ -505,7 +445,7 @@ class PortfolioReconciliationPlanner:
         """Current price of a new holding: its average price, else the reference price."""
         if avg_price > Decimal("0"):
             return avg_price
-        ref_meta = infer_instrument_metadata(ticker, raw_currency_hint=currency)
+        ref_meta = infer_broker_record_metadata(ticker, currency)
         raw_ref_price = ref_meta.get("reference_price", 0)
         try:
             parsed_ref = coerce_finite_decimal(raw_ref_price, "reference_price").quantize(
@@ -586,11 +526,27 @@ class PortfolioReconciliationPlanner:
                 new_avg_price=effective_new_avg_price,
                 currency=record.currency,
             )
+            if record.scale_verified and snapshot.price_scale_unverified:
+                clear_only = HoldingUpdate(
+                    ticker=ticker,
+                    quantity=prev_qty,
+                    average_buy_price=(
+                        prev_avg_price if prev_avg_price is not None else Decimal("0")
+                    ),
+                    current_price=None,
+                    asset_currency=None,
+                    clear_scale_unverified=True,
+                )
+                return clear_only, unchanged, warning
             return None, unchanged, warning
 
-        refresh_current_price = (
+        currency_changes = snapshot.has_asset and snapshot.asset_currency != record.currency
+        # The stored price is unusable if it is missing, in another currency or, once the row
+        # proves the c/100 VN scale, still in the unknown scale it was marked for
+        refresh_current_price = effective_new_avg_price is not None and (
             self._extract_db_decimal(snapshot.current_price) <= Decimal("0")
-            and effective_new_avg_price is not None
+            or currency_changes
+            or (record.scale_verified and snapshot.price_scale_unverified)
         )
         update = HoldingUpdate(
             ticker=ticker,
@@ -599,11 +555,8 @@ class PortfolioReconciliationPlanner:
                 effective_new_avg_price if effective_new_avg_price is not None else Decimal("0")
             ),
             current_price=effective_new_avg_price if refresh_current_price else None,
-            asset_currency=(
-                record.currency
-                if snapshot.has_asset and snapshot.asset_currency != record.currency
-                else None
-            ),
+            asset_currency=record.currency if currency_changes else None,
+            clear_scale_unverified=record.scale_verified,
         )
         updated = HoldingReconciliationEvent(
             ticker=ticker,

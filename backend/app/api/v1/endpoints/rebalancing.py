@@ -8,13 +8,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db_session, require_trader_or_admin
-from app.domain.models.asset import Currency
+from app.domain.models.asset import (
+    FIXED_INCOME_ASSET_TYPES,
+    classify_byma_instrument,
+    normalize_asset_type,
+)
 from app.domain.rules.rebalancing import (
     RebalancePlan,
     TargetAllocation,
     ToleranceBandRebalancer,
 )
 from app.domain.services.market_data_provider import (
+    PublicMarket10YProvider,
     compute_10y_covariance_and_expected_returns,
 )
 from app.domain.services.order_settlement import resolve_settlement_currency
@@ -28,8 +33,9 @@ from app.schemas.risk import (
     RebalanceRequest,
 )
 from app.services.portfolio_service import (
+    FX_UNAVAILABLE_DETAIL,
     get_user_portfolio_or_404,
-    orm_to_domain_portfolio,
+    valuate_portfolio_model,
 )
 
 router = APIRouter()
@@ -93,8 +99,8 @@ def compute_10y_optimal_strategy_weights(
             sigma = max(0.10, float(m.get("volatility_annualized", 0.30)))
             mdd = max(0.10, float(m.get("max_drawdown", 0.35)))
             beta = max(0.30, float(m.get("beta_market", 1.0)))
-            a_type = str(m.get("asset_type", "STOCK")).upper()
-            type_bonus = 1.65 if a_type == "BOND" else (1.25 if beta < 0.95 else 0.75)
+            is_fixed_income = normalize_asset_type(m.get("asset_type")) in FIXED_INCOME_ASSET_TYPES
+            type_bonus = 1.65 if is_fixed_income else (1.25 if beta < 0.95 else 0.75)
             defensive_scores[i] = (1.0 / (sigma * sigma)) * (1.0 / mdd) * (1.0 / beta) * type_bonus
 
         mv_norm = mv_scores / np.sum(mv_scores)
@@ -128,8 +134,8 @@ def compute_10y_optimal_strategy_weights(
             cagr = max(0.05, float(m.get("cagr_annualized", 0.14)))
             sharpe = max(0.15, float(m.get("sharpe_ratio", 0.40)))
             roe = max(8.0, float(m.get("roe_pct") or 16.0)) / 100.0
-            a_type = str(m.get("asset_type", "STOCK")).upper()
-            growth_multiplier = 0.55 if a_type == "BOND" else 1.35
+            is_fixed_income = normalize_asset_type(m.get("asset_type")) in FIXED_INCOME_ASSET_TYPES
+            growth_multiplier = 0.55 if is_fixed_income else 1.35
             growth_scores[i] = (
                 (cagr**1.5) * sharpe * (1.0 + 0.6 * min(1.0, roe)) * growth_multiplier
             )
@@ -169,7 +175,27 @@ async def generate_portfolio_rebalance(
     Max-Sharpe, or Equal-Weight) when a strategy is specified.
     """
     portfolio_model = await get_user_portfolio_or_404(id, current_user, db)
-    domain_portfolio = orm_to_domain_portfolio(portfolio_model, fx_ccl=payload.fx_ccl)
+    if not dry_run and (payload.custom_prices is not None or payload.fx_ccl is not None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "custom_prices y fx_ccl solo se admiten con dry_run=true "
+                "para simulaciones diagnósticas."
+            ),
+        )
+    valuation = valuate_portfolio_model(
+        portfolio_model,
+        fx_ccl_override=payload.fx_ccl,
+        custom_prices=payload.custom_prices,
+    )
+    if valuation.valuation_status == "FX_UNAVAILABLE":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=FX_UNAVAILABLE_DETAIL,
+        )
+
+    domain_portfolio = valuation.valued_portfolio
+    effective_fx = valuation.fx_ccl_used if valuation.fx_ccl_used is not None else Decimal("1")
 
     holdings_tickers = [h.asset.ticker for h in domain_portfolio.holdings]
     _, _, meta_list = compute_10y_covariance_and_expected_returns(holdings_tickers)
@@ -213,6 +239,49 @@ async def generate_portfolio_rebalance(
             for t in (payload.targets or [])
         ]
 
+    # Resolve DB metadata (currency, price_unit) for targets not currently held
+    asset_metadata: dict[str, tuple[str, int]] = {}
+    held_tickers = {hv.ticker for hv in valuation.holdings}
+    unheld_target_tickers = {
+        t.ticker.strip().upper()
+        for t in domain_targets
+        if t.ticker.strip().upper() not in held_tickers
+    }
+    if unheld_target_tickers:
+        asset_rows = await db.execute(
+            select(AssetModel.ticker, AssetModel.currency, AssetModel.price_unit).where(
+                AssetModel.ticker.in_(unheld_target_tickers)
+            )
+        )
+        for t_code, t_curr, t_unit in asset_rows.all():
+            if t_code:
+                norm_t = str(t_code).strip().upper()
+                unit_val = int(t_unit) if t_unit in (1, 100) else 1
+                asset_metadata[norm_t] = (str(t_curr or "ARS"), unit_val)
+
+    if valuation.fx_ccl_used is None:
+        # Sizing a trade in the other currency needs a real CCL, even if holdings share one
+        currencies = {hv.currency for hv in valuation.holdings}
+        if domain_portfolio.cash_balance_ars > _ZERO:
+            currencies.add("ARS")
+        if domain_portfolio.cash_balance_usd > _ZERO:
+            currencies.add("USD")
+        for target in domain_targets:
+            symbol = target.ticker.strip().upper()
+            if symbol not in held_tickers:
+                inferred_curr = (
+                    asset_metadata[symbol][0]
+                    if symbol in asset_metadata
+                    else classify_byma_instrument(symbol).currency.value
+                )
+                settles_in_usd = resolve_settlement_currency(symbol, inferred_curr) == "USD"
+                currencies.add("USD" if settles_in_usd else "ARS")
+        if len(currencies) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=FX_UNAVAILABLE_DETAIL,
+            )
+
     if not domain_targets:
         return RebalancePlanResponse(
             portfolio_id=portfolio_model.id,
@@ -227,12 +296,20 @@ async def generate_portfolio_rebalance(
             liquidity_warning=None,
         )
 
+    real_quotes = PublicMarket10YProvider.real_quotes_for_valuation()
+    scale_warning_tickers = {hv.ticker for hv in valuation.holdings if hv.scale_warning}
+    weight_by_ticker = {hv.ticker: hv.weight_pct for hv in valuation.holdings}
+
     plan: RebalancePlan = ToleranceBandRebalancer.generate_plan(
         portfolio=domain_portfolio,
         targets=domain_targets,
-        prices=payload.custom_prices,
-        fx_ccl=payload.fx_ccl,
+        prices=payload.custom_prices if dry_run else None,
+        fx_ccl=effective_fx,
         include_hold=payload.include_hold,
+        real_quotes=real_quotes,
+        scale_warning_tickers=scale_warning_tickers,
+        asset_metadata=asset_metadata,
+        current_weights_override=weight_by_ticker,
     )
 
     for order in plan.orders:
@@ -246,66 +323,28 @@ async def generate_portfolio_rebalance(
             )
 
     target_map = {t.ticker: float(t.target_weight) for t in domain_targets}
-    total_val_ars = _ZERO
-    holding_vals_ars: dict[str, Decimal] = {}
-    for h in domain_portfolio.holdings:
-        t_sym = h.asset.ticker
-        px = (payload.custom_prices or {}).get(t_sym, h.current_price)
-        val = h.quantity * px
-        if h.currency == Currency.USD:
-            val *= payload.fx_ccl
-        holding_vals_ars[t_sym] = val
-        total_val_ars += val
 
     enriched_metrics: list[dict[str, Any]] = []
     for h in domain_portfolio.holdings:
         t_sym = h.asset.ticker
         m_info = dict(meta_by_ticker.get(t_sym) or {})
-        curr_w_dec = (
-            ((holding_vals_ars.get(t_sym, _ZERO) / total_val_ars) * _HUNDRED).quantize(
-                _TWO_DP, rounding=ROUND_HALF_UP
-            )
-            if total_val_ars > _ZERO
-            else Decimal("0.00")
-        )
+        curr_w_dec = weight_by_ticker.get(t_sym) or Decimal("0.00")
         curr_w = float(curr_w_dec)
         m_info["current_weight"] = curr_w
         m_info["target_weight"] = round(target_map.get(t_sym, curr_w), 2)
         enriched_metrics.append(m_info)
 
     if not dry_run:
-        holding_currency_by_ticker: dict[str, str] = {}
-        for h_model in portfolio_model.holdings:
-            if h_model.asset is not None and h_model.asset.currency:
-                holding_currency_by_ticker[h_model.asset_ticker.strip().upper()] = (
-                    h_model.asset.currency
-                )
-
-        missing_tickers = {
-            o.ticker.strip().upper()
-            for o in plan.orders
-            if o.ticker.strip().upper() not in holding_currency_by_ticker
-        }
-        if missing_tickers:
-            asset_rows = await db.execute(
-                select(AssetModel.ticker, AssetModel.currency).where(
-                    AssetModel.ticker.in_(missing_tickers)
-                )
-            )
-            for t_code, t_curr in asset_rows.all():
-                if t_code and t_curr:
-                    holding_currency_by_ticker[str(t_code).strip().upper()] = str(t_curr)
-
         for order in plan.orders:
-            norm_ticker = order.ticker.strip().upper()
-            order_currency = resolve_settlement_currency(
-                norm_ticker, holding_currency_by_ticker.get(norm_ticker)
-            )
+            if not order.is_executable:
+                continue
             order_model = RebalanceOrderModel(
                 portfolio_id=portfolio_model.id,
                 ticker=order.ticker,
                 side=order.side.value,
-                currency=order_currency,
+                currency=order.currency,
+                order_type="MARKET",
+                limit_price=None,
                 current_weight=order.current_weight,
                 target_weight=order.target_weight,
                 delta_amount=order.delta_amount,
@@ -328,6 +367,10 @@ async def generate_portfolio_rebalance(
             RebalanceOrderResponse(
                 ticker=o.ticker,
                 side=o.side.value,
+                currency=o.currency,
+                price_unit=o.price_unit,
+                is_executable=o.is_executable,
+                price_freshness=o.price_freshness,
                 current_weight=o.current_weight,
                 target_weight=o.target_weight,
                 delta_weight=o.delta_weight,

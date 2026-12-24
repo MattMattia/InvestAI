@@ -5,13 +5,15 @@ get_current_active_user para consultas), aislamiento anti-IDOR/BOLA sobre la car
 y liquidación contable atómica sobre saldos de caja y tenencias al ejecutar órdenes.
 """
 
+import math
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -21,6 +23,7 @@ from app.api.deps import (
     get_db_session,
     require_trader_or_admin,
 )
+from app.domain.models.asset import classify_byma_instrument, gross_amount
 from app.domain.models.fx import Currency
 from app.domain.models.order import (
     VALID_TRANSITIONS,
@@ -29,14 +32,18 @@ from app.domain.models.order import (
     OrderType,
 )
 from app.domain.services.decimal_utils import coerce_finite_decimal
+from app.domain.services.market_data_provider import ExecutionQuote, PublicMarket10YProvider
 from app.domain.services.order_settlement import (
     USD_NATIVE_TICKERS,
     InsufficientCashError,
     InsufficientHoldingError,
     InvalidOrderError,
+    LimitNotReachedError,
+    resolve_execution_fill_price,
     resolve_settlement_currency,
     settle_order,
 )
+from app.domain.services.portfolio_valuation import detect_holding_scale_warning
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
@@ -72,7 +79,10 @@ class OrderCreateRequest(BaseSchema):
         default=OrderType.MARKET, description="Tipo de orden: MARKET o LIMIT"
     )
     quantity: PositiveOrderShares = Field(..., description="Cantidad nominal entera a operar (> 0)")
-    price: PositivePrice = Field(..., description="Precio límite o estimado de ejecución (> 0)")
+    price: PositivePrice | None = Field(
+        default=None,
+        description="Precio límite (> 0 obligatorio en LIMIT; opcional e ignorado en MARKET)",
+    )
     currency: Currency = Field(
         default=Currency.ARS,
         description="Moneda declarada por el cliente (ignorada: el servidor resuelve la moneda)",
@@ -80,6 +90,14 @@ class OrderCreateRequest(BaseSchema):
     justification: str | None = Field(
         default="Manual trade order", description="Motivo o justificación de la orden"
     )
+
+    @model_validator(mode="after")
+    def validate_price_for_order_type(self) -> "OrderCreateRequest":
+        if self.order_type == OrderType.LIMIT and self.price is None:
+            raise ValueError(
+                "Una orden LIMIT requiere especificar un precio límite estrictamente positivo (> 0)."
+            )
+        return self
 
 
 class OrderTransitionRequest(BaseSchema):
@@ -107,6 +125,8 @@ class OrderResponseDTO(BaseModel):
     ticker: str
     side: str
     currency: str = "ARS"
+    order_type: Literal["MARKET", "LIMIT"] = "MARKET"
+    limit_price: Decimal | None = None
     estimated_shares: int
     price_used: Decimal
     delta_amount: Decimal
@@ -166,6 +186,31 @@ async def _lock_order_or_404(
     return order_model, portfolio
 
 
+def _quote_in_currency(ticker: str, currency: str) -> ExecutionQuote:
+    """Resolve the real quote; one in another currency counts as having no real price."""
+    quote = PublicMarket10YProvider.resolve_execution_quote(ticker)
+    if quote.currency not in (None, currency):
+        return replace(quote, price=None)
+    return quote
+
+
+def _format_price(value: Decimal) -> str:
+    """Show at least two decimals without the storage padding."""
+    trimmed = value.normalize()
+    exponent = trimmed.as_tuple().exponent
+    decimals = max(2, -exponent) if isinstance(exponent, int) else 2
+    return f"{trimmed:.{decimals}f}"
+
+
+def _stale_quote_detail(ticker: str, quote: ExecutionQuote) -> str:
+    ttl_s = int(quote.stale_after_seconds)
+    age_s = math.ceil(quote.age_seconds) if quote.age_seconds is not None else ttl_s + 1
+    return (
+        f"Cotización real desactualizada para '{ticker}' ({age_s} s > {ttl_s} s). "
+        "Reintente cuando se restablezca el proveedor."
+    )
+
+
 async def _settle_order_on_portfolio(
     order_model: RebalanceOrderModel,
     portfolio: PortfolioModel,
@@ -174,13 +219,14 @@ async def _settle_order_on_portfolio(
     """
     Aplica el impacto contable de una orden ejecutada (BUY o SELL) sobre la caja
     (ARS o USD) y las posiciones (HoldingModel) del portafolio propietario,
-    incluyendo aranceles BYMA/CNV (Broker 0.50% + IVA 21% + Derechos 0.10%) en Decimal exacto.
+    resolviendo el precio real vigente en el servidor y aplicando aranceles BYMA/CNV
+    (Broker 0.50% + IVA 21% + Derechos 0.10%) en Decimal exacto.
     La cartera y la orden deben venir bloqueadas por `_lock_order_or_404`.
     """
     ticker = (order_model.ticker or "").strip().upper()
     shares = int(order_model.estimated_shares)
-    price = coerce_finite_decimal(order_model.price_used, "price_used")
     side = str(order_model.side).upper()
+    order_type = str(getattr(order_model, "order_type", None) or OrderType.MARKET.value).upper()
     order_currency = str(order_model.currency or "ARS").strip().upper()
     is_usd = order_currency == "USD"
 
@@ -190,10 +236,33 @@ async def _settle_order_on_portfolio(
             existing_holding = h
             break
 
-    current_cash = coerce_finite_decimal(
-        portfolio.cash_balance_usd if is_usd else portfolio.cash_balance_ars,
-        "cash_balance",
-    )
+    # Step (4): resolve asset metadata (price_unit, currency) under lock using DB only.
+    price_unit = classify_byma_instrument(ticker).price_unit
+    asset_currency = order_currency
+    if existing_holding is not None and existing_holding.asset is not None:
+        price_unit = existing_holding.asset.price_unit
+        asset_currency = existing_holding.asset.currency
+    else:
+        stored_asset = (
+            await db.execute(
+                select(AssetModel.price_unit, AssetModel.currency).where(
+                    AssetModel.ticker == ticker
+                )
+            )
+        ).one_or_none()
+        if stored_asset is not None:
+            price_unit, asset_currency = stored_asset
+
+    # An import may have corrected the asset currency after the order was created
+    if resolve_settlement_currency(ticker, asset_currency) != order_currency:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"La moneda de '{ticker}' cambió después de crear la orden ({order_currency}). "
+                "Cancele la orden y vuelva a cargarla."
+            ),
+        )
+
     held_qty = (
         coerce_finite_decimal(existing_holding.quantity, "quantity")
         if existing_holding is not None
@@ -205,14 +274,106 @@ async def _settle_order_on_portfolio(
         else _ZERO
     )
 
+    # Step (5): single in-memory read of real price, freshness, and trading session after locks.
+    quote = _quote_in_currency(ticker, order_currency)
+
+    # Rejection priority order:
+    # 1. No real price
+    if not quote.has_real_price or quote.price is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"No hay cotización real disponible para '{ticker}'. "
+                "La operación requiere un precio de mercado verificado."
+            ),
+        )
+
+    # 2. Doubtful price scale on existing holding
+    if existing_holding is not None:
+        scale_warning = detect_holding_scale_warning(
+            ticker=ticker,
+            currency=order_currency,
+            average_buy_price=held_avg,
+            effective_price=quote.price,
+            price_scale_unverified=bool(getattr(existing_holding, "price_scale_unverified", False)),
+        )
+        if scale_warning is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"La posición de '{ticker}' tiene un precio de escala dudosa. "
+                    "Corríjalo antes de operar."
+                ),
+            )
+
+    # 3. Closed trading session (regardless of freshness)
+    if not quote.market_open:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Mercado cerrado para '{ticker}'. "
+                "La orden queda pendiente y puede ejecutarse cuando abra la rueda."
+            ),
+        )
+
+    # 4. STALE real price during open session
+    if not quote.is_fresh:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=_stale_quote_detail(ticker, quote),
+        )
+
+    # 5. Open session without a price from the current session (market_time < open or None)
+    if not quote.price_in_session:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Todavía no hay un precio de esta rueda para '{ticker}'. "
+                "La orden queda pendiente; reintente más tarde."
+            ),
+        )
+
+    # 6. Resolve MARKET or LIMIT fill price (LIMIT crossing check)
+    raw_limit = getattr(order_model, "limit_price", None)
+    limit_price_dec = (
+        coerce_finite_decimal(raw_limit, "limit_price") if raw_limit is not None else None
+    )
+    try:
+        fill_price = resolve_execution_fill_price(
+            order_type=order_type,
+            side=side,
+            real_price=quote.price,
+            limit_price=limit_price_dec,
+        )
+    except LimitNotReachedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"El precio de mercado actual de '{ticker}' ({_format_price(exc.real_price)}) "
+                f"no alcanza el límite de la orden ({exc.side} @ {_format_price(exc.limit_price)})."
+            ),
+        ) from exc
+    except InvalidOrderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    # Step (6): deterministic Decimal settlement
+    current_cash = coerce_finite_decimal(
+        portfolio.cash_balance_usd if is_usd else portfolio.cash_balance_ars,
+        "cash_balance",
+    )
+
     try:
         settlement = settle_order(
             side=side,
             quantity=shares,
-            price=price,
+            price=fill_price,
             cash=current_cash,
             held_quantity=held_qty,
             held_average_price=held_avg,
+            price_unit=price_unit,
         )
     except (InsufficientCashError, InsufficientHoldingError) as exc:
         raise HTTPException(
@@ -225,6 +386,11 @@ async def _settle_order_on_portfolio(
             detail=str(exc),
         ) from exc
 
+    order_model.price_used = fill_price
+    order_model.delta_amount = (
+        -settlement.gross if side == OrderSide.SELL.value else settlement.gross
+    )
+
     if is_usd:
         portfolio.cash_balance_usd = settlement.new_cash
     else:
@@ -234,7 +400,7 @@ async def _settle_order_on_portfolio(
         if existing_holding is not None:
             existing_holding.average_buy_price = settlement.new_average_price
             existing_holding.quantity = settlement.new_quantity
-            existing_holding.current_price = price
+            existing_holding.current_price = fill_price
         else:
             asset = await ensure_asset(
                 db=db,
@@ -247,7 +413,7 @@ async def _settle_order_on_portfolio(
                 asset_ticker=asset.ticker,
                 quantity=settlement.new_quantity,
                 average_buy_price=settlement.new_average_price,
-                current_price=price,
+                current_price=fill_price,
             )
             db.add(new_holding)
 
@@ -256,7 +422,7 @@ async def _settle_order_on_portfolio(
             await db.delete(existing_holding)
         else:
             existing_holding.quantity = settlement.new_quantity
-            existing_holding.current_price = price
+            existing_holding.current_price = fill_price
 
 
 @router.get("", response_model=list[OrderResponseDTO], status_code=status.HTTP_200_OK)
@@ -311,17 +477,52 @@ async def create_order(
         )
 
     asset_currency: str | None = None
+    price_unit: int | None = None
     for h in portfolio.holdings:
         if (h.asset_ticker or "").strip().upper() == normalized_ticker and h.asset is not None:
             asset_currency = h.asset.currency
+            price_unit = getattr(h.asset, "price_unit", 1)
             break
     if asset_currency is None:
-        asset_currency = await db.scalar(
-            select(AssetModel.currency).where(AssetModel.ticker == normalized_ticker)
-        )
+        row = (
+            await db.execute(
+                select(AssetModel.currency, AssetModel.price_unit).where(
+                    AssetModel.ticker == normalized_ticker
+                )
+            )
+        ).one_or_none()
+        if row is not None:
+            asset_currency = row[0]
+            price_unit = int(row[1]) if row[1] in (1, 100) else 1
+
+    if price_unit is None:
+        price_unit = classify_byma_instrument(normalized_ticker).price_unit
 
     settlement_currency = resolve_settlement_currency(normalized_ticker, asset_currency)
-    gross_delta = (Decimal(payload.quantity) * payload.price).quantize(
+
+    if payload.order_type == OrderType.MARKET:
+        quote = _quote_in_currency(normalized_ticker, settlement_currency)
+        if not quote.has_real_price or quote.price is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"No hay cotización real disponible para '{normalized_ticker}'. "
+                    "La operación requiere un precio de mercado verificado."
+                ),
+            )
+        if quote.market_open and not quote.is_fresh:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=_stale_quote_detail(normalized_ticker, quote),
+            )
+        effective_price = quote.price
+        limit_price_val: Decimal | None = None
+    else:
+        assert payload.price is not None
+        effective_price = payload.price
+        limit_price_val = payload.price
+
+    gross_delta = gross_amount(payload.quantity, effective_price, price_unit).quantize(
         _TWO_DP, rounding=ROUND_HALF_UP
     )
     if gross_delta >= MAX_EXACT_ABS:
@@ -337,11 +538,13 @@ async def create_order(
         ticker=normalized_ticker,
         side=payload.side.value,
         currency=settlement_currency,
+        order_type=payload.order_type.value,
+        limit_price=limit_price_val,
         current_weight=_ZERO,
         target_weight=_ZERO,
         delta_amount=delta_amt,
         estimated_shares=payload.quantity,
-        price_used=payload.price,
+        price_used=effective_price,
         status=OrderState.CREATED.value,
         justification=payload.justification or "Manual trade order",
     )
@@ -399,6 +602,9 @@ async def transition_order_state(
     Ejecuta una transición de estado gobernada por la FSM de órdenes.
     Exige rol TRADER o ADMIN y valida propiedad de la cartera asociada.
     """
+    if payload.new_state == OrderState.FILLED:
+        await PublicMarket10YProvider.sync_shared_state_if_stale()
+
     order_model, portfolio = await _lock_order_or_404(order_id, current_user, db)
 
     previous_status = str(order_model.status).upper()
@@ -456,6 +662,7 @@ async def execute_order(
     avanza su ciclo de vida FSM hasta EXECUTED e impacta contablemente los saldos de caja
     (ARS/USD) y las tenencias (HoldingModel) del portafolio.
     """
+    await PublicMarket10YProvider.sync_shared_state_if_stale()
     order_model, portfolio = await _lock_order_or_404(order_id, current_user, db)
 
     current_status = str(order_model.status).upper()

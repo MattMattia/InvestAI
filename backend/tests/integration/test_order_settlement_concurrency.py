@@ -14,6 +14,7 @@ import io
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -34,9 +35,12 @@ from app.api.v1.endpoints.portfolios import (
 from app.domain.models.fx import Currency
 from app.domain.models.order import OrderState
 from app.domain.services.cash_movement import CashDirection
+from app.domain.services.data_freshness import FreshnessPolicy
 from app.domain.services.ingestion.data_cleaning_pipeline import CleanHoldingRecord
+from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.domain.services.order_settlement import settle_order
 from app.domain.services.portfolio_reconciliation import ReconciliationMode
+from app.domain.services.session_manager import ART_TZ
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
@@ -159,11 +163,30 @@ class Account:
 
 
 @pytest.fixture
-async def account(test_engine: AsyncEngine) -> AsyncGenerator[Account, None]:
+async def account(
+    test_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[Account, None]:
     # Same session options as app.core.database.AsyncSessionLocal.
     sessions = async_sessionmaker(test_engine, autoflush=False, expire_on_commit=False)
     suffix = uuid.uuid4().hex[:8]
     ticker = f"LK{suffix.upper()}"
+    open_utc = datetime(2026, 12, 22, 14, 0, 0, tzinfo=ART_TZ).astimezone(UTC)
+    monkeypatch.setattr(PublicMarket10YProvider, "_CLOCK", staticmethod(lambda: open_utc))
+    monkeypatch.setattr(PublicMarket10YProvider, "FRESHNESS_POLICY", FreshnessPolicy())
+    monkeypatch.setattr(
+        PublicMarket10YProvider,
+        "_REAL_PRICES",
+        {
+            ticker: {
+                "price": float(PRICE),
+                "previous_close": float(PRICE),
+                "source": "YAHOO_LIVE",
+                "observed_at": open_utc.isoformat(),
+                "market_time": open_utc.isoformat(),
+            }
+        },
+    )
     user = UserModel(
         id=uuid.uuid4(),
         email=f"lock_{suffix}@investai.com",
@@ -321,6 +344,89 @@ class TestOrderSettlement:
         assert await account.cash() == INITIAL_CASH
         assert await account.quantities() == []
 
+    async def test_price_expiring_while_waiting_for_lock_rejects_with_409(
+        self, account: Account, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        While a second execution waits on the portfolio row lock, the real price ages past TTL.
+        Because the server reads the quote AFTER acquiring the lock, the waiting execution sees
+        STALE and rejects with 409 without mutating cash, holdings, or order status.
+        """
+        first_id = await account.add_order(3)
+        second_id = await account.add_order(4)
+        base_utc = datetime(2026, 12, 22, 14, 0, 0, tzinfo=ART_TZ).astimezone(UTC)
+        clock_now = [base_utc]
+        monkeypatch.setattr(PublicMarket10YProvider, "_CLOCK", staticmethod(lambda: clock_now[0]))
+        PublicMarket10YProvider._REAL_PRICES[account.ticker]["observed_at"] = base_utc.isoformat()
+        PublicMarket10YProvider._REAL_PRICES[account.ticker]["market_time"] = base_utc.isoformat()
+
+        async with account.sessions() as session_a, account.sessions() as session_b:
+            await account.execute(first_id)(session_a)
+            pid = await _backend_pid(session_b)
+            task = asyncio.create_task(_run_request(session_b, account.execute(second_id)))
+            try:
+                await _wait_blocked_or_done(account.engine, pid, task)
+                # Price expires past 600s TTL while session_b is blocked waiting on the lock
+                clock_now[0] = base_utc + timedelta(seconds=601)
+                await session_a.commit()
+                async with asyncio.timeout(TIMEOUT_SECONDS):
+                    outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        _assert_http_error(outcome, 409)
+        assert "desactualizada" in str(outcome.detail)
+        assert await account.order_status(first_id) == "EXECUTED"
+        assert await account.order_status(second_id) == "PENDING"
+        assert await account.cash() == _cash_after_buys(3)
+        assert await account.quantities() == [Decimal("3")]
+
+    async def test_market_closing_while_waiting_for_lock_rejects_with_409(
+        self, account: Account, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        While a second execution waits on the portfolio row lock, BYMA transitions to CLOSED
+        (17:59:30 -> 18:01:00 ART). Because session state is evaluated AFTER acquiring the lock,
+        the waiting execution rejects with 409 (closed market) without mutating state.
+        """
+        first_id = await account.add_order(3)
+        second_id = await account.add_order(4)
+        before_close = datetime(2026, 12, 22, 17, 59, 30, tzinfo=ART_TZ).astimezone(UTC)
+        after_close = datetime(2026, 12, 22, 18, 1, 0, tzinfo=ART_TZ).astimezone(UTC)
+        clock_now = [before_close]
+        monkeypatch.setattr(PublicMarket10YProvider, "_CLOCK", staticmethod(lambda: clock_now[0]))
+        PublicMarket10YProvider._REAL_PRICES[account.ticker]["observed_at"] = (
+            before_close.isoformat()
+        )
+        PublicMarket10YProvider._REAL_PRICES[account.ticker]["market_time"] = (
+            before_close.isoformat()
+        )
+
+        async with account.sessions() as session_a, account.sessions() as session_b:
+            await account.execute(first_id)(session_a)
+            pid = await _backend_pid(session_b)
+            task = asyncio.create_task(_run_request(session_b, account.execute(second_id)))
+            try:
+                await _wait_blocked_or_done(account.engine, pid, task)
+                # Market closes while session_b is blocked waiting on the lock (price still fresh)
+                clock_now[0] = after_close
+                await session_a.commit()
+                async with asyncio.timeout(TIMEOUT_SECONDS):
+                    outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        _assert_http_error(outcome, 409)
+        assert "Mercado cerrado" in str(outcome.detail)
+        assert await account.order_status(first_id) == "EXECUTED"
+        assert await account.order_status(second_id) == "PENDING"
+        assert await account.cash() == _cash_after_buys(3)
+        assert await account.quantities() == [Decimal("3")]
+
 
 class TestCashMovements:
     @pytest.mark.parametrize("deposit_first", [True, False])
@@ -359,9 +465,11 @@ class TestCashMovements:
 
 
 class TestOtherWriters:
-    async def test_cash_edit_is_visible_to_a_concurrent_settlement(self, account: Account) -> None:
+    async def test_metadata_edit_is_visible_with_a_concurrent_settlement(
+        self, account: Account
+    ) -> None:
         order_id = await account.add_order(3)
-        payload = PortfolioUpdate(cash_balance_ars=INITIAL_CASH + 500)
+        payload = PortfolioUpdate(name="Renamed Portfolio")
 
         await _overlap(
             account,
@@ -369,12 +477,21 @@ class TestOtherWriters:
             account.execute(order_id),
         )
 
-        assert await account.cash() == _cash_after_buys(3) + 500
+        assert await account.cash() == _cash_after_buys(3)
+        async with account.sessions() as session:
+            name = (
+                await session.execute(
+                    select(PortfolioModel.name).where(PortfolioModel.id == account.portfolio_id)
+                )
+            ).scalar_one()
+        assert name == "Renamed Portfolio"
 
-    async def test_cash_edit_after_a_settlement_is_not_dropped(self, account: Account) -> None:
-        """A stale read makes the ORM see no change and skip the UPDATE."""
+    async def test_metadata_edit_after_a_settlement_preserves_settled_cash(
+        self, account: Account
+    ) -> None:
+        """Updating portfolio metadata after a concurrent settlement never overwrites cash."""
         order_id = await account.add_order(3)
-        payload = PortfolioUpdate(cash_balance_ars=INITIAL_CASH)
+        payload = PortfolioUpdate(name="Post-Settlement Name")
 
         outcome = await _overlap(
             account,
@@ -382,8 +499,9 @@ class TestOtherWriters:
             lambda db: update_portfolio(account.portfolio_id, payload, account.user, db),
         )
 
-        assert outcome.cash_balance_ars == INITIAL_CASH
-        assert await account.cash() == INITIAL_CASH
+        assert outcome.name == "Post-Settlement Name"
+        assert outcome.cash_balance_ars == _cash_after_buys(3)
+        assert await account.cash() == _cash_after_buys(3)
 
     async def test_holding_edit_does_not_duplicate_a_settled_position(
         self, account: Account

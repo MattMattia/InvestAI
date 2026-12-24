@@ -167,8 +167,9 @@ export const RecentOrdersTable: React.FC<RecentOrdersTableProps> = ({
             ) : (
               orders.map((o) => {
                 const isBuy = o.side === "BUY";
-                const currency = inferAssetNativeCurrency(o.ticker, "ARS");
+                const currency = o.currency || inferAssetNativeCurrency(o.ticker);
                 const statusStr = String(o.status).toUpperCase();
+                const isExecuted = statusStr === "EXECUTED" || statusStr === "FILLED";
                 const isActionable = ACTIONABLE_FSM_STATES.has(statusStr);
                 const isRowBusy = processingOrderId === o.id;
 
@@ -176,6 +177,7 @@ export const RecentOrdersTable: React.FC<RecentOrdersTableProps> = ({
                   (
                     {
                       EXECUTED: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
+                      FILLED: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
                       VALIDATED: "bg-sky-500/15 text-sky-400 border-sky-500/30",
                       ROUTED: "bg-indigo-500/15 text-indigo-400 border-indigo-500/30",
                       PENDING: "bg-amber-500/15 text-amber-300 border-amber-500/30",
@@ -246,7 +248,7 @@ export const RecentOrdersTable: React.FC<RecentOrdersTableProps> = ({
                       <span
                         className={`text-[10px] font-semibold px-2 py-0.5 rounded border inline-flex items-center gap-1 ${statusBadgeStyle}`}
                       >
-                        {statusStr === "EXECUTED" ? (
+                        {isExecuted ? (
                           <CheckCircle2 className="h-3 w-3" />
                         ) : statusStr === "FAILED" ||
                           statusStr === "REJECTED" ||
@@ -319,11 +321,12 @@ export const RecentOrdersTable: React.FC<RecentOrdersTableProps> = ({
         >
           {(() => {
             const ord = selectedOrderDetail;
-            const cur = inferAssetNativeCurrency(ord.ticker, "ARS");
+            const cur = ord.currency || inferAssetNativeCurrency(ord.ticker);
             const detailBreakdown = calculateOrderCostBreakdown({
               quantity: ord.quantity,
               price: ord.price,
               side: ord.side,
+              grossAmountOverride: ord.gross_amount,
             });
             const isActionable = ACTIONABLE_FSM_STATES.has(ord.status);
 

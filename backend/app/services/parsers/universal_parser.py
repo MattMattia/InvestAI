@@ -9,12 +9,28 @@ from typing import Any
 import pandas as pd
 from pydantic import ValidationError
 
-from app.domain.models.asset import Asset, AssetType, Currency, Sector
+from app.domain.models.asset import (
+    Asset,
+    AssetType,
+    Currency,
+    classify_byma_instrument,
+)
 from app.domain.models.portfolio import Holding
+from app.domain.services.portfolio_valuation import normalize_imported_bond_prices
 from app.schemas.ingestion import RawHoldingRecord
 
 _PARSER_QUANTIZE: Decimal = Decimal("0.00000001")
 _PARSER_CEILING: Decimal = Decimal("1000000000000")
+
+
+@dataclass(frozen=True)
+class RowScaleEvidence:
+    """Prices and totals exactly as the file reports them, before any scale conversion."""
+
+    purchase_price: Decimal | None
+    current_price: Decimal | None
+    current_total: Decimal | None
+    initial_total: Decimal | None
 
 
 @dataclass
@@ -26,6 +42,11 @@ class IngestionReport:
     discarded_records_count: int = 0
     holdings: list[Holding] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    scale_verified_by_ticker: dict[str, bool] = field(default_factory=dict)
+    scale_evidence_by_ticker: dict[str, RowScaleEvidence] = field(default_factory=dict)
+    # Tickers whose currency the file does not say (the holding carries the ARS default)
+    tickers_without_currency: set[str] = field(default_factory=set)
 
     @property
     def is_successful(self) -> bool:
@@ -161,6 +182,24 @@ class UniversalHoldingParser(BaseHoldingParser):
             "market_price",
             "precio",
         ],
+        "current_total": [
+            "valor actual",
+            "valoractual",
+            "importe",
+            "monto",
+            "valuacion",
+            "total",
+            "monto total",
+            "importe total",
+            "valor mercado",
+        ],
+        "initial_total": [
+            "valor inicial",
+            "valorinicial",
+            "monto inicial",
+            "importe inicial",
+            "costo total",
+        ],
         "currency": ["moneda", "divisa", "currency"],
         "market": ["mercado", "plaza", "market"],
         "asset_type": ["tipo", "tipo activo", "tipo_activo", "asset_type", "clase"],
@@ -239,25 +278,7 @@ class UniversalHoldingParser(BaseHoldingParser):
         return quantized
 
     def _infer_asset_type(self, ticker: str, explicit_type: str | None = None) -> AssetType:
-        if explicit_type:
-            up_type = explicit_type.strip().upper()
-            for at in AssetType:
-                if at.value == up_type:
-                    return at
-
-        t = ticker.strip().upper()
-        if t in self.KNOWN_SOVEREIGN or (
-            t.startswith(("AL", "GD", "AE", "TX", "TV", "TO", "T2")) and len(t) in (4, 5)
-        ):
-            return AssetType.BOND_SOVEREIGN
-        if t.startswith(("YMC", "IRC", "TLC", "MTC")):
-            return AssetType.BOND_CORPORATE
-        if t.startswith(("S", "LE", "BONCAP")) and len(t) > 3:
-            return AssetType.TREASURY_BILL
-        if t in self.KNOWN_LOCAL_EQUITIES:
-            return AssetType.EQUITY
-
-        return AssetType.CEDEAR
+        return classify_byma_instrument(ticker, declared_type=explicit_type).asset_type
 
     def parse(self, content: bytes, file_format: str = "csv") -> IngestionReport:
         report = IngestionReport()
@@ -311,16 +332,32 @@ class UniversalHoldingParser(BaseHoldingParser):
                 raw_qty = row.get(col_map["quantity"])
                 quantity = self._parse_numeric(raw_qty)
 
-                purchase_price = Decimal("0")
+                purchase_price_opt: Decimal | None = None
                 if "purchase_price" in col_map and not pd.isna(row.get(col_map["purchase_price"])):
-                    purchase_price = self._parse_numeric(row.get(col_map["purchase_price"]))
+                    purchase_price_opt = self._parse_numeric(row.get(col_map["purchase_price"]))
 
-                current_price = purchase_price
+                current_price_opt: Decimal | None = None
                 if "current_price" in col_map and not pd.isna(row.get(col_map["current_price"])):
-                    current_price = self._parse_numeric(row.get(col_map["current_price"]))
+                    current_price_opt = self._parse_numeric(row.get(col_map["current_price"]))
+
+                current_total_opt: Decimal | None = None
+                if "current_total" in col_map and not pd.isna(row.get(col_map["current_total"])):
+                    try:
+                        current_total_opt = self._parse_numeric(row.get(col_map["current_total"]))
+                    except ValueError:
+                        current_total_opt = None
+
+                initial_total_opt: Decimal | None = None
+                if "initial_total" in col_map and not pd.isna(row.get(col_map["initial_total"])):
+                    try:
+                        initial_total_opt = self._parse_numeric(row.get(col_map["initial_total"]))
+                    except ValueError:
+                        initial_total_opt = None
 
                 currency_val = "ARS"
+                currency_declared = False
                 if "currency" in col_map and not pd.isna(row.get(col_map["currency"])):
+                    currency_declared = True
                     c_str = str(row.get(col_map["currency"])).strip().upper()
                     if "USD" in c_str:
                         currency_val = "USD"
@@ -333,6 +370,45 @@ class UniversalHoldingParser(BaseHoldingParser):
                 if "asset_type" in col_map and not pd.isna(row.get(col_map["asset_type"])):
                     asset_type_val = str(row.get(col_map["asset_type"])).strip()
 
+                classified = classify_byma_instrument(ticker_str, declared_type=asset_type_val)
+                if classified.currency == Currency.USD:
+                    # Dollar species (e.g. AL30D) settle in USD whatever the file omits
+                    currency_val = "USD"
+                    currency_declared = True
+                scale_res = normalize_imported_bond_prices(
+                    ticker=ticker_str,
+                    price_unit=classified.price_unit,
+                    quantity=quantity,
+                    purchase_price=purchase_price_opt,
+                    current_price=current_price_opt,
+                    current_total=current_total_opt,
+                    initial_total=initial_total_opt,
+                )
+                if scale_res.warning is not None:
+                    report.warnings.append(f"Row {row_idx}: {scale_res.warning}")
+                report.scale_verified_by_ticker[ticker_str] = scale_res.scale_verified
+                report.scale_evidence_by_ticker[ticker_str] = RowScaleEvidence(
+                    purchase_price=purchase_price_opt,
+                    current_price=current_price_opt,
+                    current_total=current_total_opt,
+                    initial_total=initial_total_opt,
+                )
+                if currency_declared:
+                    report.tickers_without_currency.discard(ticker_str)
+                else:
+                    report.tickers_without_currency.add(ticker_str)
+
+                purchase_price = (
+                    scale_res.purchase_price
+                    if scale_res.purchase_price is not None
+                    else Decimal("0")
+                )
+                current_price = (
+                    scale_res.current_price
+                    if scale_res.current_price is not None
+                    else purchase_price
+                )
+
                 raw_record = RawHoldingRecord(
                     ticker=ticker_str,
                     quantity=quantity,
@@ -343,17 +419,15 @@ class UniversalHoldingParser(BaseHoldingParser):
                     asset_type=asset_type_val,
                 )
 
-                inferred_asset_type = self._infer_asset_type(
-                    raw_record.ticker, raw_record.asset_type
-                )
                 holding_curr = Currency.USD if raw_record.currency == "USD" else Currency.ARS
 
                 asset = Asset(
                     ticker=raw_record.ticker,
                     name=raw_record.ticker,
-                    asset_type=inferred_asset_type,
+                    asset_type=classified.asset_type,
                     currency=holding_curr,
-                    sector=Sector.OTHER,
+                    sector=classified.sector,
+                    price_unit=classified.price_unit,
                 )
 
                 holding = Holding(

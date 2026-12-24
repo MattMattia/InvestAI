@@ -17,6 +17,9 @@ interface BackendOrderDTO {
   portfolio_id: string;
   ticker: string;
   side: string;
+  currency?: string;
+  order_type?: "MARKET" | "LIMIT";
+  limit_price?: number | string | null;
   estimated_shares: number;
   // Accounting fields arrive as decimal strings (ADR-0008).
   price_used: number | string;
@@ -34,11 +37,22 @@ function mapBackendOrderToRecord(
   const shares = item.estimated_shares ?? 0;
   const price = parseDecimalSafe(item.price_used);
   const side = (item.side || "BUY").toUpperCase() as "BUY" | "SELL";
-  // Non-authoritative preview: the ledger amounts are computed server-side at settlement.
+  const orderType =
+    item.order_type === "LIMIT" || item.order_type === "MARKET"
+      ? item.order_type
+      : orderTypeFallback;
+  const limitPrice =
+    item.limit_price === null || item.limit_price === undefined
+      ? null
+      : parseDecimalSafe(item.limit_price);
+  const currency = inferAssetNativeCurrency(item.ticker, item.currency);
+  // Gross amount comes from server |delta_amount| so historical orders keep their true scale.
+  const grossFromServer = Math.abs(parseDecimalSafe(item.delta_amount));
   const breakdown = calculateOrderCostBreakdown({
     quantity: shares,
     price,
     side,
+    grossAmountOverride: grossFromServer,
   });
 
   return {
@@ -46,7 +60,9 @@ function mapBackendOrderToRecord(
     portfolio_id: item.portfolio_id,
     ticker: item.ticker,
     side,
-    order_type: orderTypeFallback,
+    order_type: orderType,
+    currency,
+    limit_price: limitPrice,
     quantity: shares,
     price,
     gross_amount: breakdown.grossAmount,
@@ -70,7 +86,7 @@ export const orderService = {
         : `ord-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`);
 
     const cleanTicker = payload.ticker.trim().toUpperCase();
-    const nativeCurrency = inferAssetNativeCurrency(cleanTicker, payload.currency || "ARS");
+    const nativeCurrency = inferAssetNativeCurrency(cleanTicker, payload.currency);
 
     const requestBody = {
       portfolio_id: payload.portfolio_id,
@@ -78,7 +94,7 @@ export const orderService = {
       side: payload.side,
       order_type: payload.order_type,
       quantity: payload.quantity,
-      price: payload.price,
+      price: payload.order_type === "MARKET" ? null : payload.price,
       currency: nativeCurrency,
       justification: payload.justification || "Operación manual asistida con cómputo de aranceles",
     };

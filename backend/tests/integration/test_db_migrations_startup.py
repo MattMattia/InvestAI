@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
 
-HEAD_REVISION = "004_cash_movements"
+HEAD_REVISION = "006_normalize_asset_taxonomy"
 
 
 @pytest.fixture

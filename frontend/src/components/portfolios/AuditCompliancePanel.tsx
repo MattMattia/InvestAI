@@ -19,7 +19,7 @@ import {
 import type React from "react";
 import { useState } from "react";
 import { useAuth } from "@/hooks/useAuth";
-import { formatDate } from "@/lib/formatters";
+import { formatDate, normalizeSnapshotPayload } from "@/lib/formatters";
 import { snapshotKeys } from "@/lib/queryKeys";
 import { portfolioService } from "@/services/portfolioService";
 import type { Portfolio, RiskAuditSnapshot } from "@/types/api";
@@ -73,6 +73,23 @@ export const AuditCompliancePanel: React.FC<AuditCompliancePanelProps> = ({ port
   const latestSnapshot = snapshots.length > 0 ? snapshots[0] : null;
   const isLatestOk = latestSnapshot?.compliance_status === "COMPLIANCE_OK";
   const latestAlerts = latestSnapshot?.critical_alerts_count || 0;
+
+  const latestStaleTickers = (() => {
+    if (!latestSnapshot) return [];
+    const payload = normalizeSnapshotPayload(latestSnapshot.report_payload);
+    const results = Array.isArray(payload.results) ? payload.results : [];
+    const dataRule = results.find(
+      (r) =>
+        r &&
+        typeof r === "object" &&
+        (r as { rule_id?: unknown }).rule_id === "RULE_DATA_001" &&
+        (r as { passed?: unknown }).passed === false,
+    ) as { details?: { stale_tickers?: unknown } } | undefined;
+    if (!dataRule?.details || !Array.isArray(dataRule.details.stale_tickers)) {
+      return [];
+    }
+    return dataRule.details.stale_tickers.map((t) => String(t));
+  })();
 
   const handleViewSnapshot = (snapshot: RiskAuditSnapshot) => {
     setSelectedSnapshot(snapshot);
@@ -222,6 +239,21 @@ export const AuditCompliancePanel: React.FC<AuditCompliancePanelProps> = ({ port
           </div>
         </div>
       </div>
+
+      {/* Data Freshness Risk Rule Notice */}
+      {latestStaleTickers.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="p-4 rounded-xl bg-amber-950 border border-amber-500/70 text-amber-50 text-xs flex items-center gap-3"
+        >
+          <AlertCircle className="h-5 w-5 shrink-0 text-amber-200" aria-hidden="true" />
+          <span>
+            Evaluación calculada con precios sin cotización real vigente en:{" "}
+            {latestStaleTickers.join(", ")}.
+          </span>
+        </div>
+      )}
 
       {/* Error Message */}
       {auditError && (

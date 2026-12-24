@@ -108,14 +108,17 @@ export const AssetAllocationDonut: React.FC<AssetAllocationDonutProps> = ({
 
     const holdings: Holding[] = portfolio.holdings || [];
 
-    // Filter holdings belonging to the selected currency
+    // Filter holdings belonging to the selected currency using server market_value_native
     const relevantHoldings = holdings
       .map((h) => {
         const qty = parseDecimalSafe(h.quantity);
         const price = parseDecimalSafe(h.current_price);
-        const marketVal = qty * price;
-        const assetCur = h.asset?.currency?.toUpperCase() === "USD" ? "USD" : "ARS";
-        const cur = inferAssetNativeCurrency(h.asset_ticker, assetCur);
+        const priceUnit = (h.price_unit ?? h.asset?.price_unit) === 100 ? 100 : 1;
+        const marketVal =
+          h.market_value_native !== undefined && h.market_value_native !== null
+            ? parseDecimalSafe(h.market_value_native)
+            : (qty / priceUnit) * price;
+        const cur = inferAssetNativeCurrency(h.asset_ticker, h.asset?.currency);
         return {
           ticker: h.asset_ticker,
           marketVal,

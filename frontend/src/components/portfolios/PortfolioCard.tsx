@@ -68,9 +68,25 @@ export const PortfolioCard: React.FC<PortfolioCardProps> = ({ portfolio, onSelec
           <span className="text-[10px] uppercase font-mono tracking-wider text-slate-400 block mb-1">
             Valuación Estimada Total
           </span>
-          <div className="text-xl font-bold font-mono tracking-tight text-white">
-            {formatMoney(portfolio.total_market_value_ars ?? portfolio.cash_balance_ars, "ARS")}
-          </div>
+          {portfolio.valuation_status === "FX_UNAVAILABLE" ||
+          portfolio.total_market_value_ars === null ||
+          portfolio.total_market_value_ars === undefined ? (
+            <div className="space-y-1">
+              <div className="text-xl font-bold font-mono tracking-tight text-slate-300">—</div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-mono text-slate-300">
+                <span>
+                  ARS: {formatMoney(portfolio.subtotal_ars ?? portfolio.cash_balance_ars, "ARS")}
+                </span>
+                <span>
+                  USD: {formatMoney(portfolio.subtotal_usd ?? portfolio.cash_balance_usd, "USD")}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className="text-xl font-bold font-mono tracking-tight text-white">
+              {formatMoney(portfolio.total_market_value_ars, "ARS")}
+            </div>
+          )}
         </div>
 
         {/* Bimonetary Cash Balances */}

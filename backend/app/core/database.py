@@ -75,6 +75,10 @@ LEGACY_POST_BASELINE_TABLES: frozenset[str] = frozenset(
 LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
     {
         ("rebalance_orders", "currency"),
+        ("rebalance_orders", "order_type"),
+        ("rebalance_orders", "limit_price"),
+        ("assets", "price_unit"),
+        ("holdings", "price_scale_unverified"),
         ("portfolios", "organization_id"),
         ("risk_audit_snapshots", "organization_id"),
     }

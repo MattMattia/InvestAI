@@ -6,7 +6,8 @@
 
 import { ArrowDownLeft, ArrowUpRight, Clock, FileText, ShieldCheck } from "lucide-react";
 import type React from "react";
-import { formatMoney, formatNumber } from "@/lib/formatters";
+import { PriceFreshnessBadge } from "@/components/market/PriceFreshnessBadge";
+import { formatMoney, formatNumber, parseDecimalSafe } from "@/lib/formatters";
 import type { RebalanceOrder } from "@/types/api";
 
 interface FSMOrdersPreviewTableProps {
@@ -66,6 +67,10 @@ export const FSMOrdersPreviewTable: React.FC<FSMOrdersPreviewTableProps> = ({
             {orders.map((o) => {
               const isBuy = o.side === "BUY";
               const isSell = o.side === "SELL";
+              const orderCurrency = o.currency || baseCurrency;
+              const priceSuffix = o.price_unit === 100 ? " c/100 VN" : "";
+              // Diagnostic lines without a real price arrive with price_used = 0
+              const hasPrice = parseDecimalSafe(o.price_used) > 0;
 
               return (
                 <tr
@@ -73,7 +78,12 @@ export const FSMOrdersPreviewTable: React.FC<FSMOrdersPreviewTableProps> = ({
                   className="hover:bg-slate-800/40 transition-colors"
                 >
                   {/* Ticker */}
-                  <td className="py-3.5 px-4 font-bold text-white text-sm">{o.ticker}</td>
+                  <td className="py-3.5 px-4 font-bold text-white text-sm">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span>{o.ticker}</span>
+                      <PriceFreshnessBadge dataFreshness={o.price_freshness} />
+                    </div>
+                  </td>
 
                   {/* Operation Side */}
                   <td className="py-3.5 px-3 text-center">
@@ -93,8 +103,8 @@ export const FSMOrdersPreviewTable: React.FC<FSMOrdersPreviewTableProps> = ({
                   </td>
 
                   {/* Delta Amount */}
-                  <td className="py-3.5 px-4 text-right font-semibold text-slate-100 tabular-nums">
-                    {formatMoney(o.delta_amount, baseCurrency)}
+                  <td className="py-3.5 px-4 text-right font-semibold text-slate-100 tabular-nums whitespace-nowrap">
+                    {hasPrice ? formatMoney(o.delta_amount, orderCurrency) : "—"}
                   </td>
 
                   {/* Estimated Shares */}
@@ -103,15 +113,15 @@ export const FSMOrdersPreviewTable: React.FC<FSMOrdersPreviewTableProps> = ({
                   </td>
 
                   {/* Reference Price */}
-                  <td className="py-3.5 px-4 text-right text-slate-400 tabular-nums">
-                    {formatMoney(o.price_used, baseCurrency)}
+                  <td className="py-3.5 px-4 text-right text-slate-300 tabular-nums whitespace-nowrap">
+                    {hasPrice ? `${formatMoney(o.price_used, orderCurrency)}${priceSuffix}` : "—"}
                   </td>
 
                   {/* Status Badge */}
                   <td className="py-3.5 px-3 text-center">
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono bg-sky-500/10 text-sky-400 border border-sky-500/20">
                       <Clock className="h-3 w-3" />
-                      {o.status || "PENDING"}
+                      {o.is_executable === false ? "No ejecutable" : o.status || "PENDING"}
                     </span>
                   </td>
 

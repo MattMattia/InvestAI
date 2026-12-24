@@ -6,6 +6,7 @@
  */
 
 import {
+  AlertTriangle,
   ArrowDownRight,
   ArrowLeft,
   ArrowUpRight,
@@ -19,10 +20,9 @@ import {
   Wallet,
 } from "lucide-react";
 import type React from "react";
-import { useMemo } from "react";
 import { DataFreshnessBanner } from "@/components/market/DataFreshnessBanner";
 import { useMarketFreshness } from "@/hooks/useMarketFreshness";
-import { formatMoney, formatSignedPercent, parseDecimalSafe } from "@/lib/formatters";
+import { formatMoney, formatSignedPercent } from "@/lib/formatters";
 import { navigateToPortfoliosList } from "@/lib/navigation";
 import type { InvestorProfile, Portfolio } from "@/types/api";
 
@@ -42,7 +42,7 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
   const profile = (portfolio.investor_profile || "MODERATE")
     .toString()
     .toUpperCase() as InvestorProfile;
-  const { data: freshness, dataUpdatedAt } = useMarketFreshness();
+  const { data: freshness, dataUpdatedAt, isError: isFreshnessError } = useMarketFreshness();
 
   const profileBadgeStyle =
     {
@@ -51,37 +51,25 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
       AGGRESSIVE: "bg-purple-500/10 text-purple-400 border-purple-500/30",
     }[profile] || "bg-slate-800 text-slate-300 border-slate-700";
 
-  // Compute aggregated KPIs
-  const kpis = useMemo(() => {
-    const holdings = portfolio.holdings || [];
+  const holdingsCount =
+    typeof portfolio.holdings_count === "number"
+      ? portfolio.holdings_count
+      : (portfolio.holdings?.length ?? 0);
+  const isFxUnavailable = portfolio.valuation_status === "FX_UNAVAILABLE";
+  const staleTickers = portfolio.stale_tickers ?? [];
 
-    let totalCostBasis = 0;
-    let totalMarketHoldings = 0;
-
-    holdings.forEach((h) => {
-      const qty = parseDecimalSafe(h.quantity);
-      const buyPrice = parseDecimalSafe(h.average_buy_price);
-      const curPrice = parseDecimalSafe(h.current_price);
-
-      totalCostBasis += qty * buyPrice;
-      totalMarketHoldings += qty * curPrice;
-    });
-
-    const netPnl = totalMarketHoldings - totalCostBasis;
-    const netPnlPct = totalCostBasis > 0 ? netPnl / totalCostBasis : 0;
-
-    return {
-      totalCostBasis,
-      totalMarketHoldings,
-      netPnl,
-      netPnlPct,
-      holdingsCount: holdings.length,
-    };
-  }, [portfolio]);
-
-  const pnlMetrics = formatSignedPercent(kpis.netPnlPct);
-  const isProfit = pnlMetrics.isPositive;
-  const isLoss = !isProfit && !pnlMetrics.isZero;
+  const totalArs = portfolio.total_market_value_ars;
+  const totalUsd = portfolio.total_market_value_usd;
+  const totalCostArs = portfolio.total_cost_ars;
+  const unrealizedPnlArs = portfolio.unrealized_pnl_ars;
+  // Server sends unrealized_pnl_pct as a percentage (e.g. "5.46"); formatSignedPercent expects a ratio.
+  const hasPnlPct =
+    portfolio.unrealized_pnl_pct !== null && portfolio.unrealized_pnl_pct !== undefined;
+  const pnlMetrics = hasPnlPct
+    ? formatSignedPercent(Number(portfolio.unrealized_pnl_pct) / 100)
+    : null;
+  const isProfit = Boolean(pnlMetrics?.isPositive);
+  const isLoss = Boolean(pnlMetrics && !pnlMetrics.isPositive && !pnlMetrics.isZero);
 
   return (
     <div className="space-y-5">
@@ -112,7 +100,7 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
             <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono mt-0.5">
               <span>ID: {portfolio.id.slice(0, 12)}</span>
               <span>•</span>
-              <span>{kpis.holdingsCount} activos en cartera</span>
+              <span>{holdingsCount} activos en cartera</span>
             </div>
           </div>
         </div>
@@ -167,36 +155,84 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
         variant="banner"
       />
 
+      {isFreshnessError && (
+        <div
+          role="alert"
+          className="w-full rounded-xl bg-rose-950 border border-rose-500/70 px-4 py-3 text-rose-50 shadow-lg flex items-start gap-3 text-xs sm:text-sm"
+        >
+          <AlertTriangle className="h-5 w-5 text-rose-200 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>
+            No se pudo verificar la frescura de precios con el servidor. Las valuaciones pueden
+            estar desactualizadas.
+          </span>
+        </div>
+      )}
+
+      {isFxUnavailable && (
+        <div
+          role="alert"
+          className="w-full rounded-xl bg-rose-950 border border-rose-500/70 px-4 py-3 text-rose-50 shadow-lg flex items-start gap-3 text-xs sm:text-sm"
+        >
+          <AlertTriangle className="h-5 w-5 text-rose-200 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>
+            Sin tipo de cambio CCL real disponible: los saldos en ARS y USD se informan por
+            separado.
+          </span>
+        </div>
+      )}
+
+      {staleTickers.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="w-full rounded-xl bg-amber-950 border border-amber-500/70 px-4 py-3 text-amber-50 flex items-start gap-3 text-xs sm:text-sm"
+        >
+          <AlertTriangle className="h-5 w-5 text-amber-200 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>
+            Valuación parcial con precios de referencia (sin cotización real vigente:{" "}
+            {staleTickers.join(", ")}).
+          </span>
+        </div>
+      )}
+
       {/* KPI Cards Grid */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
         {/* Valuación ARS */}
         <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
-            <Coins className="h-3 w-3 text-emerald-400" />
+            <Coins className="h-3 w-3 text-emerald-400" aria-hidden="true" />
             Valuación ARS
           </span>
           <div className="text-base font-bold font-mono text-emerald-400 mt-1 tabular-nums">
-            {formatMoney(portfolio.total_market_value_ars ?? portfolio.cash_balance_ars, "ARS")}
+            {totalArs !== null && totalArs !== undefined ? formatMoney(totalArs, "ARS") : "—"}
           </div>
-          <span className="text-[9px] text-slate-400 font-mono mt-0.5">Total MTM Implícito</span>
+          <span className="text-[9px] text-slate-400 font-mono mt-0.5">
+            {isFxUnavailable && portfolio.subtotal_ars !== undefined
+              ? `Subtotal ARS: ${formatMoney(portfolio.subtotal_ars, "ARS")}`
+              : "Total MTM Implícito"}
+          </span>
         </div>
 
         {/* Valuación USD */}
         <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
-            <DollarSign className="h-3 w-3 text-sky-400" />
+            <DollarSign className="h-3 w-3 text-sky-400" aria-hidden="true" />
             Valuación USD
           </span>
           <div className="text-base font-bold font-mono text-sky-400 mt-1 tabular-nums">
-            {formatMoney(portfolio.total_market_value_usd ?? portfolio.cash_balance_usd, "USD")}
+            {totalUsd !== null && totalUsd !== undefined ? formatMoney(totalUsd, "USD") : "—"}
           </div>
-          <span className="text-[9px] text-slate-400 font-mono mt-0.5">Divisa Dura Cable</span>
+          <span className="text-[9px] text-slate-400 font-mono mt-0.5">
+            {isFxUnavailable && portfolio.subtotal_usd !== undefined
+              ? `Subtotal USD: ${formatMoney(portfolio.subtotal_usd, "USD")}`
+              : "Divisa Dura Cable"}
+          </span>
         </div>
 
         {/* Caja ARS */}
         <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
-            <Wallet className="h-3 w-3 text-emerald-400" />
+            <Wallet className="h-3 w-3 text-emerald-400" aria-hidden="true" />
             Caja ARS
           </span>
           <div className="text-base font-bold font-mono text-slate-200 mt-1 tabular-nums">
@@ -208,7 +244,7 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
         {/* Caja USD */}
         <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
-            <Wallet className="h-3 w-3 text-sky-400" />
+            <Wallet className="h-3 w-3 text-sky-400" aria-hidden="true" />
             Caja USD
           </span>
           <div className="text-base font-bold font-mono text-slate-200 mt-1 tabular-nums">
@@ -220,11 +256,13 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
         {/* Total Invertido */}
         <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
-            <Briefcase className="h-3 w-3 text-slate-400" />
+            <Briefcase className="h-3 w-3 text-slate-400" aria-hidden="true" />
             Total Invertido
           </span>
           <div className="text-base font-bold font-mono text-slate-200 mt-1 tabular-nums">
-            {formatMoney(kpis.totalCostBasis, "ARS")}
+            {totalCostArs !== null && totalCostArs !== undefined
+              ? formatMoney(totalCostArs, "ARS")
+              : "—"}
           </div>
           <span className="text-[9px] text-slate-400 font-mono mt-0.5">Costo Base Contable</span>
         </div>
@@ -232,7 +270,7 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
         {/* P&L no Realizado */}
         <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 shadow-sm flex flex-col justify-between">
           <span className="text-[10px] font-mono uppercase text-slate-400 flex items-center gap-1">
-            <TrendingUp className="h-3 w-3 text-slate-400" />
+            <TrendingUp className="h-3 w-3 text-slate-400" aria-hidden="true" />
             P&L no Realizado
           </span>
           <div
@@ -240,19 +278,25 @@ export const PortfolioKPIHeader: React.FC<PortfolioKPIHeaderProps> = ({
               isProfit ? "text-emerald-400" : isLoss ? "text-rose-400" : "text-slate-200"
             }`}
           >
-            {formatMoney(kpis.netPnl, "ARS")}
+            {unrealizedPnlArs !== null && unrealizedPnlArs !== undefined
+              ? formatMoney(unrealizedPnlArs, "ARS")
+              : "—"}
           </div>
           <div className="flex items-center gap-1 mt-0.5">
-            <span
-              className={`text-[10px] font-mono font-semibold flex items-center ${
-                isProfit ? "text-emerald-400" : isLoss ? "text-rose-400" : "text-slate-400"
-              }`}
-            >
-              {isProfit && <ArrowUpRight className="h-3 w-3 inline" />}
-              {isLoss && <ArrowDownRight className="h-3 w-3 inline" />}
-              {pnlMetrics.isZero && <Minus className="h-3 w-3 inline" />}
-              {pnlMetrics.text}
-            </span>
+            {pnlMetrics ? (
+              <span
+                className={`text-[10px] font-mono font-semibold flex items-center ${
+                  isProfit ? "text-emerald-400" : isLoss ? "text-rose-400" : "text-slate-400"
+                }`}
+              >
+                {isProfit && <ArrowUpRight className="h-3 w-3 inline" aria-hidden="true" />}
+                {isLoss && <ArrowDownRight className="h-3 w-3 inline" aria-hidden="true" />}
+                {pnlMetrics.isZero && <Minus className="h-3 w-3 inline" aria-hidden="true" />}
+                {pnlMetrics.text}
+              </span>
+            ) : (
+              <span className="text-[10px] font-mono text-slate-400">—</span>
+            )}
           </div>
         </div>
       </div>

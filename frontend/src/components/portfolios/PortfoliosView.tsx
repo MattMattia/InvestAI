@@ -49,19 +49,34 @@ export const PortfoliosView: React.FC<PortfoliosViewProps> = ({
   // Consolidated Wealth Metrics
   const metrics = useMemo(() => {
     let totalArs = 0;
+    let hasUnavailableFx = false;
+    let subtotalArs = 0;
+    let subtotalUsd = 0;
     let cashArsTotal = 0;
     let cashUsdTotal = 0;
 
     portfolios.forEach((p) => {
-      const pArs = parseDecimalSafe(p.total_market_value_ars ?? p.cash_balance_ars);
-      totalArs += pArs;
       cashArsTotal += parseDecimalSafe(p.cash_balance_ars);
       cashUsdTotal += parseDecimalSafe(p.cash_balance_usd);
+      subtotalArs += parseDecimalSafe(p.subtotal_ars ?? p.cash_balance_ars);
+      subtotalUsd += parseDecimalSafe(p.subtotal_usd ?? p.cash_balance_usd);
+      if (
+        p.valuation_status === "FX_UNAVAILABLE" ||
+        p.total_market_value_ars === null ||
+        p.total_market_value_ars === undefined
+      ) {
+        hasUnavailableFx = true;
+      } else {
+        totalArs += parseDecimalSafe(p.total_market_value_ars);
+      }
     });
 
     return {
       totalCount: portfolios.length,
-      totalWealthArs: totalArs,
+      totalWealthArs: hasUnavailableFx ? null : totalArs,
+      subtotalArs,
+      subtotalUsd,
+      hasUnavailableFx,
       cashArsTotal,
       cashUsdTotal,
     };
@@ -175,10 +190,24 @@ export const PortfoliosView: React.FC<PortfoliosViewProps> = ({
               <Briefcase className="h-3.5 w-3.5 text-emerald-400" />
               Patrimonio Agregado
             </span>
-            <div className="text-2xl font-bold font-mono text-emerald-400 mt-2">
-              {formatMoney(metrics.totalWealthArs, "ARS")}
-            </div>
-            <span className="text-[10px] text-slate-400 mt-1">Valuado al tipo implícito BYMA</span>
+            {metrics.totalWealthArs === null ? (
+              <div className="mt-2 space-y-1">
+                <div className="text-lg font-bold font-mono text-amber-300">Sin CCL real</div>
+                <div className="text-[11px] font-mono text-slate-300 space-y-0.5">
+                  <div>{formatMoney(metrics.subtotalArs, "ARS")}</div>
+                  <div>{formatMoney(metrics.subtotalUsd, "USD")}</div>
+                </div>
+              </div>
+            ) : (
+              <div className="text-2xl font-bold font-mono text-emerald-400 mt-2">
+                {formatMoney(metrics.totalWealthArs, "ARS")}
+              </div>
+            )}
+            <span className="text-[10px] text-slate-400 mt-1">
+              {metrics.hasUnavailableFx
+                ? "Saldos ARS y USD separados"
+                : "Valuado al tipo implícito BYMA"}
+            </span>
           </div>
 
           <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 shadow-sm flex flex-col justify-between">

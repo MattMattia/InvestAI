@@ -47,16 +47,26 @@ export function formatMoney(
   return `${prefix}${formatter.format(num)}`;
 }
 
-const USD_NATIVE_TICKERS = new Set(["AL30D", "GD30D", "AE38D", "AL35D", "GD35", "GD35D"]);
+function roundHalfUp2(value: number): number {
+  return Math.round(Number((value * 100).toPrecision(14))) / 100;
+}
+
+const USD_NATIVE_TICKERS = new Set(["AL30D", "GD30D", "AE38D", "AL35D", "GD35D"]);
 
 /**
- * Infers the native settlement currency ('ARS' or 'USD') of a BYMA instrument from its ticker.
+ * Resolves the native settlement currency ('ARS' or 'USD') of a BYMA instrument.
+ * Prioritizes the authoritative currency reported by the server; falls back to
+ * the ticker suffix/set only when the server currency is absent or unrecognized.
  */
 export function inferAssetNativeCurrency(
   ticker: string | null | undefined,
-  fallback: "ARS" | "USD" = "ARS",
+  serverCurrency?: string | null,
 ): "ARS" | "USD" {
-  if (!ticker) return fallback;
+  const normalizedServer = serverCurrency?.trim().toUpperCase();
+  if (normalizedServer === "ARS" || normalizedServer === "USD") {
+    return normalizedServer;
+  }
+  if (!ticker) return "ARS";
   const clean = ticker.trim().toUpperCase();
   if (USD_NATIVE_TICKERS.has(clean)) {
     return "USD";
@@ -147,24 +157,27 @@ export function formatNumber(
 }
 
 /**
- * Safely calculates holding financial metrics with strict zero-division protection.
+ * Maps a holding DTO from the server into display metrics without recalculating
+ * monetary amounts client-side.
  */
-export function calculateHoldingMetrics(
-  holding: Holding,
-  totalPortfolioValue: number,
-): HoldingWithMetrics {
+export function calculateHoldingMetrics(holding: Holding): HoldingWithMetrics {
   const qty = parseDecimalSafe(holding.quantity);
   const buyPrice = parseDecimalSafe(holding.average_buy_price);
   const curPrice = parseDecimalSafe(holding.current_price);
+  const rawPriceUnit = holding.price_unit ?? holding.asset?.price_unit;
+  const priceUnit: 1 | 100 = rawPriceUnit === 100 ? 100 : 1;
 
-  const marketValue = qty * curPrice;
-  const costBasis = qty * buyPrice;
-  const unrealizedPnl = marketValue - costBasis;
-  const unrealizedPnlPct = costBasis > 0 ? unrealizedPnl / costBasis : 0;
-  const weightPct = totalPortfolioValue > 0 ? (marketValue / totalPortfolioValue) * 100 : 0;
+  const marketValue = parseDecimalSafe(holding.market_value_native ?? holding.market_value);
+  const costBasis = parseDecimalSafe(holding.total_cost_native ?? holding.total_cost);
+  const unrealizedPnl = parseDecimalSafe(holding.unrealized_pnl_native ?? holding.unrealized_pnl);
+  // Backend reports unrealized_pnl_pct as a percentage (e.g. 5.46); formatSignedPercent expects a ratio.
+  const unrealizedPnlPct = parseDecimalSafe(holding.unrealized_pnl_pct) / 100;
+  const weightPct =
+    holding.weight_pct === null || holding.weight_pct === undefined
+      ? null
+      : parseDecimalSafe(holding.weight_pct);
 
-  const rawCurrency = holding.asset?.currency?.toUpperCase();
-  const currency: "ARS" | "USD" = rawCurrency === "USD" ? "USD" : "ARS";
+  const currency = inferAssetNativeCurrency(holding.asset_ticker, holding.asset?.currency);
 
   return {
     id: holding.id,
@@ -173,6 +186,10 @@ export function calculateHoldingMetrics(
     quantity: qty,
     average_buy_price: buyPrice,
     current_price: curPrice,
+    price_unit: priceUnit,
+    price_freshness: holding.price_freshness,
+    price_is_real: holding.price_is_real,
+    scale_warning: holding.scale_warning ?? null,
     market_value: marketValue,
     cost_basis: costBasis,
     unrealized_pnl: unrealizedPnl,
@@ -206,18 +223,21 @@ export function normalizeSnapshotPayload(payload: unknown): Record<string, unkno
 }
 
 /**
- * Computes institutional pre-trade cost breakdown for BYMA/CNV operations:
- * - Gross amount = round(quantity * price, 2)
+ * Computes institutional pre-trade cost breakdown for BYMA/CNV operations using
+ * ROUND_HALF_UP-compatible rounding to match server Decimal settlement:
+ * - Gross amount = round((quantity / priceUnit) * price, 2) (or grossAmountOverride)
  * - Broker fee = round(grossAmount * (brokerFeePct ?? 0.005), 2) (0.50% arancel estándar)
  * - Broker fee VAT = round(brokerFee * 0.21, 2) (21% IVA sobre arancel de intermediación)
  * - Market fee = round(grossAmount * (marketFeePct ?? 0.001), 2) (0.10% derechos de mercado BYMA / CNV)
- * - Total fees = brokerFee + brokerFeeVat + marketFee
+ * - Total fees = round(brokerFee + brokerFeeVat + marketFee, 2)
  * - Net total = side === 'BUY' ? grossAmount + totalFees : grossAmount - totalFees
  */
 export function calculateOrderCostBreakdown(params: {
   quantity: number;
   price: number;
   side: "BUY" | "SELL";
+  priceUnit?: 1 | 100;
+  grossAmountOverride?: number;
   brokerFeePct?: number;
   marketFeePct?: number;
 }): {
@@ -228,20 +248,32 @@ export function calculateOrderCostBreakdown(params: {
   totalFees: number;
   netTotal: number;
 } {
-  const { quantity, price, side, brokerFeePct = 0.005, marketFeePct = 0.001 } = params;
+  const {
+    quantity,
+    price,
+    side,
+    priceUnit = 1,
+    grossAmountOverride,
+    brokerFeePct = 0.005,
+    marketFeePct = 0.001,
+  } = params;
   const q = Math.max(0, quantity);
   const p = Math.max(0, price);
+  const unit = priceUnit === 100 ? 100 : 1;
 
-  const grossAmount = Number((q * p).toFixed(2));
-  const brokerFee = Number((grossAmount * brokerFeePct).toFixed(2));
-  const brokerFeeVat = Number((brokerFee * 0.21).toFixed(2));
-  const marketFee = Number((grossAmount * marketFeePct).toFixed(2));
-  const totalFees = Number((brokerFee + brokerFeeVat + marketFee).toFixed(2));
+  const grossAmount =
+    grossAmountOverride !== undefined && Number.isFinite(grossAmountOverride)
+      ? roundHalfUp2(Math.max(0, grossAmountOverride))
+      : roundHalfUp2((q / unit) * p);
+  const brokerFee = roundHalfUp2(grossAmount * brokerFeePct);
+  const brokerFeeVat = roundHalfUp2(brokerFee * 0.21);
+  const marketFee = roundHalfUp2(grossAmount * marketFeePct);
+  const totalFees = roundHalfUp2(brokerFee + brokerFeeVat + marketFee);
 
   const netTotal =
     side === "BUY"
-      ? Number((grossAmount + totalFees).toFixed(2))
-      : Number(Math.max(0, grossAmount - totalFees).toFixed(2));
+      ? roundHalfUp2(grossAmount + totalFees)
+      : roundHalfUp2(Math.max(0, grossAmount - totalFees));
 
   return {
     grossAmount,

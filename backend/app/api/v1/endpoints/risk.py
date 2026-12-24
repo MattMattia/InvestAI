@@ -1,7 +1,7 @@
 from decimal import Decimal
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,20 +10,23 @@ from app.domain.rules.concentration import (
     MaxAssetConcentrationRule,
     MaxSectorConcentrationRule,
 )
+from app.domain.rules.data_freshness import DataFreshnessRiskRule
 from app.domain.rules.engine import RiskEngine
 from app.domain.rules.fixed_income import MinFixedIncomeAllocationRule
 from app.domain.rules.fx_ccl import ImplicitFXDivergenceRule
 from app.domain.rules.valuation import ValuationAnomalyRule
 from app.models.risk_audit import RiskAuditSnapshotModel
 from app.models.user import UserModel
+from app.schemas.decimal_types import PositivePrice
 from app.schemas.risk import (
     RiskAssessmentReportResponse,
     RiskAuditSnapshotResponse,
     RuleResultResponse,
 )
 from app.services.portfolio_service import (
+    FX_UNAVAILABLE_DETAIL,
     get_user_portfolio_or_404,
-    orm_to_domain_portfolio,
+    valuate_portfolio_model,
 )
 
 router = APIRouter()
@@ -49,7 +52,10 @@ async def evaluate_portfolio_risk(
     id: str,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-    fx_ccl: float = Query(default=1300.0, gt=0.0, description="Dólar CCL de referencia"),
+    fx_ccl: Annotated[
+        PositivePrice | None,
+        Query(description="Override diagnóstico opcional de dólar CCL"),
+    ] = None,
 ) -> RiskAssessmentReportResponse:
     """
     Evaluates a portfolio against the full suite of deterministic risk rules:
@@ -57,12 +63,18 @@ async def evaluate_portfolio_risk(
     - Fixed income allocation minimum
     - Valuation anomalies (PEG > 2.0, loss-making companies)
     - Implicit FX (CCL/MEP) divergence
+    - Data freshness (quotes and FX)
 
     Persists an immutable audit snapshot into the database.
     Enforces authentication and anti-IDOR/BOLA tenant isolation.
     """
     portfolio_model = await get_user_portfolio_or_404(id, current_user, db)
-    domain_portfolio = orm_to_domain_portfolio(portfolio_model, fx_ccl=fx_ccl)
+    valuation = valuate_portfolio_model(portfolio_model, fx_ccl_override=fx_ccl)
+    if valuation.valuation_status == "FX_UNAVAILABLE":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=FX_UNAVAILABLE_DETAIL,
+        )
 
     engine = RiskEngine(
         rules=[
@@ -71,12 +83,22 @@ async def evaluate_portfolio_risk(
             MinFixedIncomeAllocationRule(),
             ValuationAnomalyRule(),
             ImplicitFXDivergenceRule(),
+            DataFreshnessRiskRule(),
         ]
     )
 
+    # Omit fx_ccl on single-currency portfolios without FX so _to_dec never sees None.
+    eval_context: dict[str, Any] = {
+        "stale_tickers": list(valuation.stale_tickers),
+        "fx_data_freshness": valuation.fx_data_freshness,
+        "fx_used_for_consolidation": valuation.fx_used_for_consolidation,
+    }
+    if valuation.fx_ccl_used is not None:
+        eval_context["fx_ccl"] = valuation.fx_ccl_used
+
     report = engine.evaluate(
-        portfolio=domain_portfolio,
-        context={"fx_ccl": fx_ccl},
+        portfolio=valuation.valued_portfolio,
+        context=eval_context,
     )
 
     results_payload = [
@@ -91,6 +113,12 @@ async def evaluate_portfolio_risk(
         }
         for r in report.results
     ]
+
+    valuation_context_payload = {
+        "fx_ccl_used": float(valuation.fx_ccl_used) if valuation.fx_ccl_used is not None else None,
+        "fx_data_freshness": valuation.fx_data_freshness,
+        "stale_tickers": list(valuation.stale_tickers),
+    }
 
     snapshot = RiskAuditSnapshotModel(
         portfolio_id=portfolio_model.id,
@@ -109,6 +137,7 @@ async def evaluate_portfolio_risk(
             "critical_alerts_count": report.critical_alerts_count,
             "warning_alerts_count": report.warning_alerts_count,
             "evaluated_at": report.evaluated_at.isoformat(),
+            "valuation_context": valuation_context_payload,
             "results": results_payload,
         },
     )

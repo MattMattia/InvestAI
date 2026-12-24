@@ -7,11 +7,13 @@ aislamiento anti-IDOR/BOLA). Corren sobre el harness compartido de tests/conftes
 import io
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
 import pytest
 from app.core.security import create_access_token, get_password_hash
+from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.models.portfolio import PortfolioModel
 from app.models.user import UserModel
 from app.schemas.user import UserRole
@@ -136,7 +138,10 @@ async def test_semantic_health_probes(
 async def test_portfolio_crud_lifecycle(
     async_client: httpx.AsyncClient,
     actors: Actors,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(PublicMarket10YProvider, "_FX_STATE", (1750.0, 1700.0))
+    monkeypatch.setattr(PublicMarket10YProvider, "_FX_LAST_UPDATE_AT", datetime.now(UTC))
     # 1. Create Portfolio with initial holdings
     payload = {
         "name": "Cartera Crecimiento 2026",
@@ -330,7 +335,26 @@ async def test_risk_evaluation_endpoint(
 async def test_rebalancing_endpoint(
     async_client: httpx.AsyncClient,
     actors: Actors,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    now_utc = datetime(2026, 12, 22, 17, 0, tzinfo=UTC)
+    monkeypatch.setattr(PublicMarket10YProvider, "_CLOCK", staticmethod(lambda: now_utc))
+    monkeypatch.setattr(PublicMarket10YProvider, "_FX_STATE", (1750.0, 1700.0))
+    monkeypatch.setattr(PublicMarket10YProvider, "_FX_LAST_UPDATE_AT", now_utc)
+    monkeypatch.setattr(
+        PublicMarket10YProvider,
+        "_REAL_PRICES",
+        {
+            "TSLA": {
+                "price": 1000.0,
+                "previous_close": 1000.0,
+                "source": "YAHOO_LIVE",
+                "observed_at": now_utc.isoformat(),
+                "market_time": now_utc.isoformat(),
+            }
+        },
+    )
+
     # Create portfolio with TSLA holding
     p_res = await async_client.post(
         "/api/v1/portfolios",
@@ -361,7 +385,6 @@ async def test_rebalancing_endpoint(
                 "tolerance_band": 5.0,
             }
         ],
-        "fx_ccl": 1300.0,
     }
     res_rebalance = await async_client.post(
         f"/api/v1/portfolios/{port_id}/rebalance",
@@ -377,6 +400,8 @@ async def test_rebalancing_endpoint(
     assert order["ticker"] == "TSLA"
     assert order["side"] == "SELL"
     assert order["estimated_shares"] > 0
+    assert order["is_executable"] is True
+    assert order["price_freshness"] == "LIVE"
     assert plan_data["is_liquidity_sufficient"]
 
 

@@ -7,13 +7,13 @@ import { ArrowDownRight, ArrowUpRight, Inbox, Layers, Minus } from "lucide-react
 import type React from "react";
 import { useMemo } from "react";
 import { DataFreshnessBanner } from "@/components/market/DataFreshnessBanner";
+import { PriceFreshnessBadge } from "@/components/market/PriceFreshnessBadge";
 import { useMarketFreshness } from "@/hooks/useMarketFreshness";
 import {
   calculateHoldingMetrics,
   formatMoney,
   formatNumber,
   formatSignedPercent,
-  parseDecimalSafe,
 } from "@/lib/formatters";
 import type { Holding, HoldingWithMetrics, Portfolio } from "@/types/api";
 
@@ -25,21 +25,9 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
   const holdings: Holding[] = portfolio.holdings || [];
   const { data: freshness, dataUpdatedAt } = useMarketFreshness();
 
-  // Compute total valuation across portfolio for accurate weights
-  const totalValuation = useMemo(() => {
-    const totalArs = parseDecimalSafe(portfolio.total_market_value_ars);
-    if (totalArs > 0) return totalArs;
-
-    return holdings.reduce((sum, h) => {
-      const qty = parseDecimalSafe(h.quantity);
-      const price = parseDecimalSafe(h.current_price);
-      return sum + qty * price;
-    }, 0);
-  }, [portfolio, holdings]);
-
   const computedHoldings: HoldingWithMetrics[] = useMemo(() => {
-    return holdings.map((h) => calculateHoldingMetrics(h, totalValuation));
-  }, [holdings, totalValuation]);
+    return holdings.map((h) => calculateHoldingMetrics(h));
+  }, [holdings]);
 
   if (computedHoldings.length === 0) {
     return (
@@ -109,13 +97,27 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
                 >
                   {/* Ticker & Name */}
                   <td className="py-3.5 px-4">
-                    <div className="flex flex-col">
-                      <span className="font-bold text-slate-100 text-sm tracking-tight">
-                        {h.asset_ticker}
-                      </span>
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-bold text-slate-100 text-sm tracking-tight">
+                          {h.asset_ticker}
+                        </span>
+                        <PriceFreshnessBadge
+                          dataFreshness={h.price_freshness}
+                          priceIsReal={h.price_is_real}
+                        />
+                      </div>
                       <span className="text-[10px] text-slate-400 font-sans truncate max-w-[150px]">
                         {h.asset?.name || h.asset?.asset_type || "Bursátil BYMA"}
                       </span>
+                      {h.scale_warning && (
+                        <p
+                          role="status"
+                          className="text-[10px] font-sans text-amber-200 leading-snug"
+                        >
+                          Revisar escala de precio: este bono cotiza cada 100 VN en BYMA.
+                        </p>
+                      )}
                     </div>
                   </td>
 
@@ -143,8 +145,9 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
                   </td>
 
                   {/* Current Market Price */}
-                  <td className="py-3.5 px-4 text-right tabular-nums font-semibold text-slate-100">
+                  <td className="py-3.5 px-4 text-right tabular-nums font-semibold text-slate-100 whitespace-nowrap">
                     {formatMoney(h.current_price, h.currency)}
+                    {h.price_unit === 100 ? " c/100 VN" : ""}
                   </td>
 
                   {/* Total Market Value */}
@@ -185,19 +188,23 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
 
                   {/* Weight Progress Bar */}
                   <td className="py-3.5 px-4 text-right">
-                    <div className="flex flex-col items-end gap-1">
-                      <span className="font-semibold text-slate-300 tabular-nums">
-                        {h.weight_pct.toFixed(2)}%
-                      </span>
-                      <div className="w-16 h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-sky-500 rounded-full transition-all duration-300"
-                          style={{
-                            width: `${Math.min(100, Math.max(0, h.weight_pct))}%`,
-                          }}
-                        />
+                    {h.weight_pct === null ? (
+                      <span className="font-semibold text-slate-400 tabular-nums">—</span>
+                    ) : (
+                      <div className="flex flex-col items-end gap-1">
+                        <span className="font-semibold text-slate-300 tabular-nums">
+                          {h.weight_pct.toFixed(2)}%
+                        </span>
+                        <div className="w-16 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-sky-500 rounded-full transition-all duration-300"
+                            style={{
+                              width: `${Math.min(100, Math.max(0, h.weight_pct))}%`,
+                            }}
+                          />
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </td>
                 </tr>
               );
