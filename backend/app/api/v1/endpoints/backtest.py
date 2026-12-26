@@ -24,7 +24,7 @@ router = APIRouter()
 async def run_backtest_simulation(
     request: BacktestRunRequest,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> BacktestResult:
     """
     Ejecuta una simulación completa de backtesting histórico sobre el universo y parámetros dados.

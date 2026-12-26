@@ -169,6 +169,10 @@ class AssetModel(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    price_observed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     holdings: Mapped[list["HoldingModel"]] = relationship(
         "HoldingModel",

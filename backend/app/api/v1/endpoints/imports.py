@@ -1,7 +1,7 @@
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -63,8 +63,15 @@ def _prices_in_stored_unit(
 async def upload_portfolio_file(
     id: str,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     file: UploadFile = File(...),
+    expected_version: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            description="Versión esperada de la cartera para control optimista (L-08c, OBS-G1-08a).",
+        ),
+    ] = None,
 ) -> IngestionUploadResponse:
     """
     Broker-agnostic universal file ingestion endpoint.
@@ -100,8 +107,23 @@ async def upload_portfolio_file(
 
     # Persist successfully parsed positions; the lock is taken only after parsing
     portfolio = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
+    if expected_version is not None and portfolio.version != expected_version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Conflicto de versión en la cartera: esperada {expected_version}, "
+                f"actual {portfolio.version}."
+            ),
+        )
+
+    # Ensure all assets in alphabetical ticker order before mutating rows (L-08c §2.2)
+    assets_by_ticker: dict[str, AssetModel] = {}
+    first_holding_by_ticker: dict[str, Holding] = {}
     for domain_h in report.holdings:
-        asset = await ensure_asset(
+        first_holding_by_ticker.setdefault(domain_h.asset.ticker.strip().upper(), domain_h)
+    for norm_ticker in sorted(first_holding_by_ticker):
+        domain_h = first_holding_by_ticker[norm_ticker]
+        assets_by_ticker[norm_ticker] = await ensure_asset(
             db=db,
             ticker=domain_h.asset.ticker,
             asset_type=domain_h.asset.asset_type.value,
@@ -109,6 +131,9 @@ async def upload_portfolio_file(
             market="BYMA",
             sector=domain_h.asset.sector.value,
         )
+
+    for domain_h in report.holdings:
+        asset = assets_by_ticker[domain_h.asset.ticker.strip().upper()]
 
         try:
             buy_price, market_price, scale_verified = _prices_in_stored_unit(
@@ -123,6 +148,7 @@ async def upload_portfolio_file(
         file_currency = domain_h.currency.value
         asset_currency = resolve_settlement_currency(asset.ticker, asset.currency)
         price_usable = True
+        currency_changed = False
         if file_currency != asset_currency and asset.ticker not in report.tickers_without_currency:
             if await tickers_held_elsewhere(db, {asset.ticker}, portfolio.id):
                 price_usable = False
@@ -133,6 +159,12 @@ async def upload_portfolio_file(
                 )
             else:
                 asset.currency = file_currency
+                asset.price_observed_at = None
+                currency_changed = True
+
+        # The parser reports a missing price as zero: never overwrite a stored value with it
+        has_buy_price = price_usable and buy_price > _ZERO
+        has_market_price = price_usable and market_price > _ZERO
 
         stmt = select(HoldingModel).where(
             HoldingModel.portfolio_id == portfolio.id,
@@ -143,11 +175,15 @@ async def upload_portfolio_file(
 
         if existing_holding:
             existing_holding.quantity = domain_h.quantity
-            if price_usable:
+            existing_holding.version += 1
+            if has_buy_price:
                 existing_holding.average_buy_price = buy_price
-                existing_holding.current_price = market_price
                 if scale_verified:
                     existing_holding.price_scale_unverified = False
+            if has_market_price:
+                existing_holding.current_price = market_price
+            if has_market_price or currency_changed:
+                existing_holding.price_observed_at = None
         else:
             new_holding = HoldingModel(
                 portfolio_id=portfolio.id,
@@ -156,9 +192,13 @@ async def upload_portfolio_file(
                 average_buy_price=buy_price if price_usable else _ZERO,
                 current_price=market_price if price_usable else _ZERO,
                 price_scale_unverified=False,
+                price_observed_at=None,
+                version=1,
             )
             db.add(new_holding)
 
+    if report.holdings:
+        portfolio.version += 1
     await db.flush()
 
     return IngestionUploadResponse(

@@ -569,8 +569,18 @@ async def test_market_price_sync_double_cycle_100_1_and_skips_inf_only(
 
     sync = MarketPriceSync(session_factory)
     prices = {
-        t_ok: {"price": 100.1, "previous_close": 95.0, "source": "YAHOO_LIVE"},
-        t_inf: {"price": float("inf"), "previous_close": 95.0, "source": "YAHOO_LIVE"},
+        t_ok: {
+            "price": 100.1,
+            "previous_close": 95.0,
+            "source": "YAHOO_LIVE",
+            "observed_at": _OPEN_SESSION_UTC.isoformat(),
+        },
+        t_inf: {
+            "price": float("inf"),
+            "previous_close": 95.0,
+            "source": "YAHOO_LIVE",
+            "observed_at": _OPEN_SESSION_UTC.isoformat(),
+        },
     }
     written_1 = await sync.persist(prices)
     assert written_1 == 1

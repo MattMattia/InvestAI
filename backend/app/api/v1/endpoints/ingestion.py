@@ -210,7 +210,7 @@ def _sanitize_and_validate_filename(raw_filename: str | None) -> str:
 async def upload_broker_report(
     request: Request,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_db, scope="function")],
     file: UploadFile = File(...),
     portfolio_id: str | None = Form(default=None),
     mode: str | None = Form(default=None),

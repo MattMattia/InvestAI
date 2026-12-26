@@ -4,6 +4,7 @@ from app.infrastructure.db.models.market_data import MarketBarModel
 from app.models.asset import AssetModel
 from app.models.cash_movement import CashMovementModel
 from app.models.holding import HoldingModel
+from app.models.idempotency import IdempotencyRecordModel
 from app.models.organization import (
     MembershipStatus,
     OrganizationModel,
@@ -29,6 +30,7 @@ __all__ = [
     "PortfolioModel",
     "HoldingModel",
     "CashMovementModel",
+    "IdempotencyRecordModel",
     "RiskAuditSnapshotModel",
     "AuditLogModel",
     "RebalanceOrderModel",

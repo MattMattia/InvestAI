@@ -36,7 +36,11 @@ class TestAlembicMigrations(unittest.TestCase):
         cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
         script_dir = ScriptDirectory.from_config(cfg)
         head_rev = script_dir.get_current_head()
-        self.assertEqual(head_rev, "006_normalize_asset_taxonomy")
+        self.assertEqual(head_rev, "007_idempotency_version_obs_at")
+
+        rev_007 = script_dir.get_revision("007_idempotency_version_obs_at")
+        self.assertIsNotNone(rev_007)
+        self.assertEqual(rev_007.down_revision, "006_normalize_asset_taxonomy")
 
         rev_006 = script_dir.get_revision("006_normalize_asset_taxonomy")
         self.assertIsNotNone(rev_006)
@@ -188,6 +192,7 @@ class TestAlembicMigrations(unittest.TestCase):
                         "holdings",
                         "rebalance_orders",
                         "risk_audit_snapshots",
+                        "idempotency_records",
                     }
                     self.assertTrue(expected_tables.issubset(set(table_names)))
 
@@ -254,6 +259,7 @@ class TestAlembicMigrations(unittest.TestCase):
                         "holdings",
                         "rebalance_orders",
                         "risk_audit_snapshots",
+                        "idempotency_records",
                     ]
                     for table_name in domain_tables:
                         orm_table = Base.metadata.tables[table_name]
@@ -316,6 +322,7 @@ class TestAlembicMigrations(unittest.TestCase):
                 "holdings",
                 "rebalance_orders",
                 "risk_audit_snapshots",
+                "idempotency_records",
             }
 
             # 1. Initial Upgrade
@@ -372,6 +379,7 @@ class TestAlembicMigrations(unittest.TestCase):
             "holdings",
             "rebalance_orders",
             "risk_audit_snapshots",
+            "idempotency_records",
         ]
         for tbl in domain_tables:
             self.assertIn(f"CREATE TABLE {tbl}", sql_script, f"Missing CREATE TABLE for {tbl}")

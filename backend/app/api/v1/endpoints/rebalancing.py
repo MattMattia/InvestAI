@@ -3,7 +3,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any
 
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +31,11 @@ from app.schemas.risk import (
     RebalanceOrderResponse,
     RebalancePlanResponse,
     RebalanceRequest,
+)
+from app.services.idempotency_service import (
+    claim_idempotency_key,
+    finalize_idempotency_record,
+    hash_rebalance_request,
 )
 from app.services.portfolio_service import (
     FX_UNAVAILABLE_DETAIL,
@@ -163,18 +168,38 @@ async def generate_portfolio_rebalance(
     id: str,
     payload: RebalanceRequest,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     dry_run: bool = Query(
         default=False,
         description="Si es True, simula el plan de rebalanceo sin persistir órdenes pendientes en la base de datos.",
     ),
+    idempotency_key: Annotated[
+        str | None, Header(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    ] = None,
 ) -> RebalancePlanResponse:
     """
     Executes the deterministic Tolerance-Band Rebalancer against target allocations
     or computes 10-year quantitative optimal target weights (Min-Variance, Risk Parity,
     Max-Sharpe, or Equal-Weight) when a strategy is specified.
     """
-    portfolio_model = await get_user_portfolio_or_404(id, current_user, db)
+    claim_record_id: str | None = None
+    if not dry_run:
+        await PublicMarket10YProvider.sync_shared_state_if_stale()
+        portfolio_model = await get_user_portfolio_or_404(id, current_user, db, for_update=True)
+        if idempotency_key is not None:
+            claim = await claim_idempotency_key(
+                db,
+                user_id=str(current_user.id),
+                organization_id=portfolio_model.organization_id,
+                scope="portfolios.rebalance",
+                idempotency_key=idempotency_key,
+                request_hash=hash_rebalance_request(portfolio_model.id, payload),
+            )
+            if claim.is_replay:
+                return RebalancePlanResponse.model_validate(claim.replayed_payload)
+            claim_record_id = claim.record_id
+    else:
+        portfolio_model = await get_user_portfolio_or_404(id, current_user, db)
     if not dry_run and (payload.custom_prices is not None or payload.fx_ccl is not None):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -283,7 +308,7 @@ async def generate_portfolio_rebalance(
             )
 
     if not domain_targets:
-        return RebalancePlanResponse(
+        empty_response = RebalancePlanResponse(
             portfolio_id=portfolio_model.id,
             strategy_used=strategy_used,
             asset_metrics=[],
@@ -295,6 +320,14 @@ async def generate_portfolio_rebalance(
             is_liquidity_sufficient=True,
             liquidity_warning=None,
         )
+        if claim_record_id is not None:
+            await finalize_idempotency_record(
+                db,
+                record_id=claim_record_id,
+                status_code=status.HTTP_200_OK,
+                payload=empty_response,
+            )
+        return empty_response
 
     real_quotes = PublicMarket10YProvider.real_quotes_for_valuation()
     scale_warning_tickers = {hv.ticker for hv in valuation.holdings if hv.scale_warning}
@@ -359,7 +392,7 @@ async def generate_portfolio_rebalance(
 
         await db.flush()
 
-    return RebalancePlanResponse(
+    response_dto = RebalancePlanResponse(
         portfolio_id=portfolio_model.id,
         strategy_used=strategy_used,
         asset_metrics=enriched_metrics,
@@ -390,3 +423,13 @@ async def generate_portfolio_rebalance(
         is_liquidity_sufficient=plan.is_liquidity_sufficient,
         liquidity_warning=plan.liquidity_warning,
     )
+
+    if claim_record_id is not None:
+        await finalize_idempotency_record(
+            db,
+            record_id=claim_record_id,
+            status_code=status.HTTP_200_OK,
+            payload=response_dto,
+        )
+
+    return response_dto

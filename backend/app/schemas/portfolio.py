@@ -51,12 +51,23 @@ class HoldingCreate(BaseModel):
         return v.strip().upper()
 
 
+class HoldingUpsert(HoldingCreate):
+    """Input schema for POST /portfolios/{id}/holdings with optimistic locking (L-08c, OBS-G1-08a)."""
+
+    expected_version: int | None = Field(
+        default=None,
+        ge=1,
+        description="Versión esperada de la posición al actualizar una tenencia existente.",
+    )
+
+
 class HoldingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
     portfolio_id: str
     asset_ticker: str
+    version: int
     quantity: Decimal
     average_buy_price: Decimal
     current_price: Decimal
@@ -147,6 +158,7 @@ class PortfolioListItemResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     valuation_status: Literal["OK", "PARTIAL_STALE", "FX_UNAVAILABLE"] = "OK"
     holdings_count: int
+    version: int
     updated_at: datetime
 
 
@@ -173,4 +185,5 @@ class PortfolioResponse(BaseModel):
     valuation_status: Literal["OK", "PARTIAL_STALE", "FX_UNAVAILABLE"] = "OK"
     holdings_count: int
     holdings: list[HoldingResponse]
+    version: int
     updated_at: datetime

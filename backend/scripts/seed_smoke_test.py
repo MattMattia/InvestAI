@@ -386,6 +386,7 @@ async def seed_demo_data() -> None:
             asset_obj.modified_duration = meta.get("modified_duration")
             asset_obj.parity_pct = meta.get("parity_pct")
             asset_obj.metrics_payload = meta
+            asset_obj.price_observed_at = None
 
         await session.commit()
         if new_count:
@@ -461,12 +462,14 @@ async def seed_demo_data() -> None:
                         quantity=holding_data["quantity"],
                         average_buy_price=holding_data["average_buy_price"],
                         current_price=holding_data["current_price"],
+                        price_observed_at=None,
                     )
                 )
             else:
                 # Calibrar precio actual de mercado si quedó con valor viejo
                 existing_h = existing_holdings_map[ticker]
                 existing_h.current_price = holding_data["current_price"]
+                existing_h.price_observed_at = None
                 if ticker == "AL30" and existing_h.average_buy_price < Decimal("700"):
                     existing_h.average_buy_price = holding_data["average_buy_price"]
 

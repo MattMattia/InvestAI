@@ -12,7 +12,7 @@ from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,6 +56,12 @@ from app.schemas.decimal_types import (
 )
 from app.schemas.envelope import BaseSchema
 from app.schemas.user import UserRole
+from app.services.idempotency_service import (
+    claim_idempotency_key,
+    finalize_idempotency_record,
+    hash_order_create,
+)
+from app.services.market_price_sync import _as_utc
 from app.services.portfolio_service import (
     ensure_asset,
     get_user_portfolio_or_404,
@@ -236,22 +242,26 @@ async def _settle_order_on_portfolio(
             existing_holding = h
             break
 
-    # Step (4): resolve asset metadata (price_unit, currency) under lock using DB only.
+    # Step (4): resolve asset metadata (price_unit, currency, price_observed_at) under lock.
     price_unit = classify_byma_instrument(ticker).price_unit
     asset_currency = order_currency
+    asset_price_observed_at: datetime | None = None
     if existing_holding is not None and existing_holding.asset is not None:
         price_unit = existing_holding.asset.price_unit
         asset_currency = existing_holding.asset.currency
+        asset_price_observed_at = existing_holding.asset.price_observed_at
     else:
         stored_asset = (
             await db.execute(
-                select(AssetModel.price_unit, AssetModel.currency).where(
-                    AssetModel.ticker == ticker
-                )
+                select(
+                    AssetModel.price_unit,
+                    AssetModel.currency,
+                    AssetModel.price_observed_at,
+                ).where(AssetModel.ticker == ticker)
             )
         ).one_or_none()
         if stored_asset is not None:
-            price_unit, asset_currency = stored_asset
+            price_unit, asset_currency, asset_price_observed_at = stored_asset
 
     # An import may have corrected the asset currency after the order was created
     if resolve_settlement_currency(ticker, asset_currency) != order_currency:
@@ -396,11 +406,31 @@ async def _settle_order_on_portfolio(
     else:
         portfolio.cash_balance_ars = settlement.new_cash
 
+    quote_obs = _as_utc(quote.observed_at)
+    asset_obs = _as_utc(asset_price_observed_at)
+    holding_obs = (
+        _as_utc(existing_holding.price_observed_at) if existing_holding is not None else None
+    )
+
+    def _can_advance_market_price(
+        q_obs: datetime | None, h_obs: datetime | None, a_obs: datetime | None
+    ) -> bool:
+        if q_obs is None:
+            return False
+        if h_obs is not None and q_obs < h_obs:
+            return False
+        if a_obs is not None and q_obs < a_obs:
+            return False
+        return True
+
     if side == OrderSide.BUY.value:
         if existing_holding is not None:
             existing_holding.average_buy_price = settlement.new_average_price
             existing_holding.quantity = settlement.new_quantity
-            existing_holding.current_price = fill_price
+            if _can_advance_market_price(quote_obs, holding_obs, asset_obs):
+                existing_holding.current_price = fill_price
+                existing_holding.price_observed_at = quote_obs
+            existing_holding.version += 1
         else:
             asset = await ensure_asset(
                 db=db,
@@ -408,27 +438,38 @@ async def _settle_order_on_portfolio(
                 currency="USD" if is_usd else "ARS",
                 market="BYMA",
             )
+            ensured_asset_obs = _as_utc(asset.price_observed_at)
+            new_obs = (
+                quote_obs if _can_advance_market_price(quote_obs, None, ensured_asset_obs) else None
+            )
             new_holding = HoldingModel(
                 portfolio_id=portfolio.id,
                 asset_ticker=asset.ticker,
                 quantity=settlement.new_quantity,
                 average_buy_price=settlement.new_average_price,
                 current_price=fill_price,
+                price_observed_at=new_obs,
+                version=1,
             )
             db.add(new_holding)
+        portfolio.version += 1
 
     elif side == OrderSide.SELL.value and existing_holding is not None:
         if settlement.new_quantity == _ZERO:
             await db.delete(existing_holding)
         else:
             existing_holding.quantity = settlement.new_quantity
-            existing_holding.current_price = fill_price
+            if _can_advance_market_price(quote_obs, holding_obs, asset_obs):
+                existing_holding.current_price = fill_price
+                existing_holding.price_observed_at = quote_obs
+            existing_holding.version += 1
+        portfolio.version += 1
 
 
 @router.get("", response_model=list[OrderResponseDTO], status_code=status.HTTP_200_OK)
 async def list_orders(
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     portfolio_id: str | None = Query(default=None, description="Filtrar órdenes por ID de cartera"),
 ) -> list[OrderResponseDTO]:
     """
@@ -461,13 +502,33 @@ async def list_orders(
 async def create_order(
     payload: OrderCreateRequest,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
+    idempotency_key: Annotated[
+        str | None, Header(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    ] = None,
 ) -> OrderResponseDTO:
     """
     Crea y registra una nueva orden de mercado sobre una cartera existente.
     Exige rol TRADER o ADMIN y verifica propiedad estricta sobre portfolio_id (anti-IDOR/BOLA).
     """
-    portfolio = await get_user_portfolio_or_404(payload.portfolio_id, current_user, db)
+    await PublicMarket10YProvider.sync_shared_state_if_stale()
+    portfolio = await get_user_portfolio_or_404(
+        payload.portfolio_id, current_user, db, for_update=True
+    )
+
+    claim_record_id: str | None = None
+    if idempotency_key is not None:
+        claim = await claim_idempotency_key(
+            db,
+            user_id=str(current_user.id),
+            organization_id=portfolio.organization_id,
+            scope="orders.create",
+            idempotency_key=idempotency_key,
+            request_hash=hash_order_create(payload),
+        )
+        if claim.is_replay:
+            return OrderResponseDTO.model_validate(claim.replayed_payload)
+        claim_record_id = claim.record_id
 
     normalized_ticker = payload.ticker.strip().upper()
     if not normalized_ticker:
@@ -552,14 +613,23 @@ async def create_order(
     await db.flush()
     await db.refresh(order_model)
 
-    return OrderResponseDTO.model_validate(order_model)
+    response_dto = OrderResponseDTO.model_validate(order_model)
+    if claim_record_id is not None:
+        await finalize_idempotency_record(
+            db,
+            record_id=claim_record_id,
+            status_code=status.HTTP_201_CREATED,
+            payload=response_dto,
+        )
+
+    return response_dto
 
 
 @router.get("/{order_id}", response_model=OrderResponseDTO, status_code=status.HTTP_200_OK)
 async def get_order(
     order_id: str,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> OrderResponseDTO:
     """
     Recupera el detalle de una orden específica verificando que la cartera asociada
@@ -596,7 +666,7 @@ async def transition_order_state(
     order_id: str,
     payload: OrderTransitionRequest,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> OrderResponseDTO:
     """
     Ejecuta una transición de estado gobernada por la FSM de órdenes.
@@ -655,7 +725,7 @@ async def transition_order_state(
 async def execute_order(
     order_id: str,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> OrderResponseDTO:
     """
     Liquida y ejecuta de forma asistida una orden en estado PENDING, CREATED, VALIDATED o ROUTED:
@@ -687,7 +757,7 @@ async def execute_order(
 async def cancel_order(
     order_id: str,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     payload: OrderCancelRequest | None = None,
 ) -> OrderResponseDTO:
     """

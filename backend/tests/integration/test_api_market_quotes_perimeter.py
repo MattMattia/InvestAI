@@ -87,7 +87,7 @@ async def env(
     connector = RecordingConnector()
 
     def _override_get_market_service(
-        db: AsyncSession = Depends(get_db_session),
+        db: AsyncSession = Depends(get_db_session, scope="function"),
     ) -> MarketHistoryService:
         return MarketHistoryService(connector=connector, session=db)
 

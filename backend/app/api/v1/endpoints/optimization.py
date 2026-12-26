@@ -213,7 +213,7 @@ def _compute_tail_metrics(
 async def optimize_minimum_variance(
     id: str,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     request: OptimizationRequest | None = Body(default=None),
 ) -> OptimizationResult:
     """
@@ -282,7 +282,7 @@ async def optimize_minimum_variance(
 async def optimize_risk_parity(
     id: str,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     request: OptimizationRequest | None = Body(default=None),
 ) -> OptimizationResult:
     """
@@ -351,7 +351,7 @@ async def optimize_risk_parity(
 async def evaluate_tail_risk(
     id: str,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     request: OptimizationRequest | None = Body(default=None),
 ) -> TailRiskMetrics:
     """

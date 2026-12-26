@@ -94,7 +94,7 @@ async def get_current_token_payload(
 
 async def get_current_user(
     payload: Annotated[TokenPayload, Depends(get_current_token_payload)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_db, scope="function")],
 ) -> UserModel:
     """
     Resuelve la entidad UserModel en la base de datos a partir del payload del Access Token verificado.
@@ -137,7 +137,7 @@ async def get_current_active_user(
 
 async def get_optional_active_user(
     token: Annotated[str | None, Depends(optional_oauth2_scheme)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: Annotated[AsyncSession, Depends(get_db, scope="function")],
 ) -> UserModel | None:
     """
     Resolves the user on public endpoints that unlock extra behaviour when authenticated.
@@ -272,7 +272,7 @@ async def check_register_rate_limit(request: Request) -> None:
 
 
 def get_market_service(
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
 ) -> MarketHistoryService:
     """
     Proveedor de dependencias para el servicio unificado de datos de mercado.

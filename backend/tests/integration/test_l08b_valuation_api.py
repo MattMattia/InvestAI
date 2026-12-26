@@ -376,6 +376,7 @@ async def test_api_holdings_unknown_ticker_422_unverified_clear_and_backtest_sou
             "average_buy_price": "1250.00",
             "current_price": "1250.00",
             "currency": "ARS",
+            "expected_version": before["holdings"][0]["version"],
         },
     )
     assert fix_res.status_code == 201

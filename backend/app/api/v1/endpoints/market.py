@@ -159,7 +159,7 @@ async def get_live_market_quotes(
         description="Forzar actualización en vivo sin usar la caché TTL (requiere autenticación)",
     ),
     token: str | None = Depends(optional_oauth2_scheme),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """
     Endpoint de solo lectura para cotizaciones de mercado en tiempo real multi-fuente.
@@ -620,6 +620,7 @@ async def _upsert_asset_metrics_in_db(
     asset.parity_pct = meta.get("parity_pct")
     asset.metrics_payload = meta
     asset.metrics_updated_at = now_utc
+    asset.price_observed_at = None
     return asset
 
 
@@ -646,7 +647,7 @@ async def get_asset_10y_metrics(
         description="Enriquecer desde Yahoo Finance v8 en vivo sin persistir (solo ADMIN)",
     ),
     current_user: UserModel = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     # T-1.0.1: el acceso a proveedores externos disparado por el cliente queda reservado a ADMIN
     if live:
@@ -719,7 +720,7 @@ def _without_partial_provenance(overlay: dict[str, Any]) -> dict[str, Any]:
 )
 async def sync_all_market_metrics(
     live: bool = Query(default=False, description="Intentar conexión a Yahoo Finance v8 en vivo"),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
 ):
     res = await db.execute(select(AssetModel.ticker))
     existing_tickers = {row[0] for row in res.all() if row[0]}

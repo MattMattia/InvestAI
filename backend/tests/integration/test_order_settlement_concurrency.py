@@ -46,7 +46,7 @@ from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
 from app.models.rebalance_order import RebalanceOrderModel
 from app.models.user import UserModel
-from app.schemas.portfolio import CashMovementCreate, HoldingCreate, PortfolioUpdate
+from app.schemas.portfolio import CashMovementCreate, HoldingUpsert, PortfolioUpdate
 from app.schemas.user import UserRole
 from app.services.portfolio_reconciliation_service import PortfolioReconciliationService
 from app.services.portfolio_service import get_user_portfolio_or_404
@@ -503,19 +503,21 @@ class TestOtherWriters:
         assert outcome.cash_balance_ars == _cash_after_buys(3)
         assert await account.cash() == _cash_after_buys(3)
 
-    async def test_holding_edit_does_not_duplicate_a_settled_position(
+    async def test_holding_edit_does_not_overwrite_a_settled_position(
         self, account: Account
     ) -> None:
+        """An edit that never saw the settled position is rejected instead of replacing it."""
         order_id = await account.add_order(3)
-        payload = HoldingCreate(ticker=account.ticker, quantity=Decimal("7"))
+        payload = HoldingUpsert(ticker=account.ticker, quantity=Decimal("7"))
 
-        await _overlap(
+        outcome = await _overlap(
             account,
             account.execute(order_id),
             lambda db: add_or_update_holding(account.portfolio_id, payload, account.user, db),
         )
 
-        assert await account.quantities() == [Decimal("7")]
+        _assert_http_error(outcome, 409)
+        assert await account.quantities() == [Decimal("3")]
 
     async def test_holding_delete_does_not_erase_a_concurrent_buy(self, account: Account) -> None:
         holding_id = await account.add_holding(10)

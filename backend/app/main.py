@@ -275,7 +275,7 @@ async def liveness_probe() -> dict:
 
 @app.get("/health/readiness", tags=["Health"])
 async def readiness_probe(
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
 ) -> JSONResponse:
     """Readiness probe evaluating database dependency connectivity with strict timeout (OBS-02)."""
     t0 = time.perf_counter()
@@ -314,7 +314,7 @@ async def readiness_probe(
 
 @app.get("/health", tags=["Health"])
 async def health_check(
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession = Depends(get_db_session, scope="function"),
 ) -> JSONResponse:
     """Health check endpoint preserving backward compatibility with readiness validation."""
     t0 = time.perf_counter()

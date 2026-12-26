@@ -5,6 +5,8 @@ from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import ColumnElement, Select, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -174,17 +176,21 @@ async def ensure_asset(
             else classified.sector
         )
 
-        asset = AssetModel(
-            ticker=t,
-            name=name or t,
-            asset_type=classified.asset_type.value,
-            currency=resolved_currency,
-            sector=resolved_sector.value,
-            market=market.strip().upper() if market else "BYMA",
-            price_unit=classified.price_unit,
+        insert_fn = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        await db.execute(
+            insert_fn(AssetModel)
+            .values(
+                ticker=t,
+                name=name or t,
+                asset_type=classified.asset_type.value,
+                currency=resolved_currency,
+                sector=resolved_sector.value,
+                market=market.strip().upper() if market else "BYMA",
+                price_unit=classified.price_unit,
+            )
+            .on_conflict_do_nothing(index_elements=["ticker"])
         )
-        db.add(asset)
-        await db.flush()
+        asset = (await db.execute(select(AssetModel).where(AssetModel.ticker == t))).scalar_one()
 
     return asset
 
@@ -288,6 +294,7 @@ def _holding_model_to_response(
         id=h_model.id,
         portfolio_id=h_model.portfolio_id,
         asset_ticker=h_model.asset_ticker,
+        version=h_model.version,
         quantity=hv.quantity,
         average_buy_price=hv.average_buy_price,
         current_price=hv.current_price,
@@ -336,6 +343,7 @@ def build_portfolio_list_item(
         warnings=list(val.warnings),
         valuation_status=val.valuation_status,
         holdings_count=len(p_model.holdings),
+        version=p_model.version,
         updated_at=p_model.updated_at,
     )
 
@@ -375,5 +383,6 @@ def build_portfolio_response(
         valuation_status=val.valuation_status,
         holdings_count=len(holding_dtos),
         holdings=holding_dtos,
+        version=p_model.version,
         updated_at=p_model.updated_at,
     )

@@ -15,6 +15,8 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -91,16 +93,21 @@ class PortfolioReconciliationService:
         result = await db.execute(select(AssetModel).where(AssetModel.ticker == normalized_ticker))
         asset = result.scalar_one_or_none()
         if asset is None:
-            asset = AssetModel(
-                **self._planner.build_asset_attributes(
-                    normalized_ticker,
-                    currency,
-                    meta,
-                    classify_broker_record(normalized_ticker, currency, raw_fields),
-                )
+            attrs = self._planner.build_asset_attributes(
+                normalized_ticker,
+                currency,
+                meta,
+                classify_broker_record(normalized_ticker, currency, raw_fields),
             )
-            db.add(asset)
-            await db.flush()
+            insert_fn = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+            await db.execute(
+                insert_fn(AssetModel)
+                .values(**attrs)
+                .on_conflict_do_nothing(index_elements=["ticker"])
+            )
+            asset = (
+                await db.execute(select(AssetModel).where(AssetModel.ticker == normalized_ticker))
+            ).scalar_one()
         return asset
 
     @staticmethod
@@ -173,14 +180,24 @@ class PortfolioReconciliationService:
         holdings_by_ticker: dict[str, HoldingModel],
         plan: ReconciliationPlan,
     ) -> None:
+        # Ensure all new assets in alphabetical ticker order before mutating rows (L-08c §2.2)
+        assets_by_ticker: dict[str, AssetModel] = {}
+        first_addition_by_ticker: dict[str, Any] = {}
+        for addition in plan.additions:
+            norm_ticker = addition.record.ticker.strip().upper()
+            first_addition_by_ticker.setdefault(norm_ticker, addition.record)
+        for norm_ticker in sorted(first_addition_by_ticker):
+            rec = first_addition_by_ticker[norm_ticker]
+            assets_by_ticker[norm_ticker] = await self._ensure_asset_model(
+                db=db,
+                ticker=rec.ticker,
+                currency=rec.currency,
+                raw_fields=rec.raw_fields,
+            )
+
         for addition in plan.additions:
             record = addition.record
-            asset = await self._ensure_asset_model(
-                db=db,
-                ticker=record.ticker,
-                currency=record.currency,
-                raw_fields=record.raw_fields,
-            )
+            asset = assets_by_ticker[record.ticker.strip().upper()]
             new_holding = HoldingModel(
                 portfolio_id=portfolio.id,
                 asset_ticker=record.ticker,
@@ -188,10 +205,13 @@ class PortfolioReconciliationService:
                 average_buy_price=addition.average_buy_price,
                 current_price=addition.current_price,
                 price_scale_unverified=False,
+                price_observed_at=None,
+                version=1,
             )
             # Alignment only lets a different currency through when no other portfolio holds it
             if asset.currency != record.currency:
                 asset.currency = record.currency
+                asset.price_observed_at = None
             new_holding.asset = asset
             portfolio.holdings.append(new_holding)
 
@@ -199,17 +219,25 @@ class PortfolioReconciliationService:
             holding = holdings_by_ticker[update.ticker]
             holding.quantity = update.quantity
             holding.average_buy_price = update.average_buy_price
+            holding.version += 1
             if update.current_price is not None:
                 holding.current_price = update.current_price
+                holding.price_observed_at = None
             if update.clear_scale_unverified:
                 holding.price_scale_unverified = False
             if update.asset_currency is not None and holding.asset is not None:
-                holding.asset.currency = update.asset_currency
+                if holding.asset.currency != update.asset_currency:
+                    holding.asset.currency = update.asset_currency
+                    holding.asset.price_observed_at = None
+                    holding.price_observed_at = None
 
         for ticker in plan.removals:
             holding = holdings_by_ticker[ticker]
             portfolio.holdings.remove(holding)
             await db.delete(holding)
+
+        if plan.additions or plan.updates or plan.removals:
+            portfolio.version += 1
 
     async def reconcile_portfolio(
         self,

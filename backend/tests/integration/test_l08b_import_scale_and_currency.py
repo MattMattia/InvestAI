@@ -316,3 +316,32 @@ async def test_file_without_currency_keeps_the_stored_one(
     assert detail["holdings"][0]["asset"]["currency"] == "USD"
     assert Decimal(str(detail["holdings"][0]["total_cost_native"])) == Decimal("260.00")
     assert Decimal(str(detail["subtotal_ars"])) == Decimal("0.00")
+
+
+@pytest.mark.parametrize(
+    ("row", "expected_cost", "expected_price"),
+    [
+        ("Ticker,Cantidad,Moneda\nPNDCO,500,ARS\n", "140000", "140000"),
+        ("Ticker,Cantidad,Valor Actual,Moneda\nPNDCO,500,700000,ARS\n", "140000", "140000"),
+        ("Ticker,Cantidad,Precio Actual,Moneda\nPNDCO,500,150000,ARS\n", "140000", "150000"),
+    ],
+)
+async def test_upload_only_replaces_the_prices_the_file_reports(
+    async_client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    row: str,
+    expected_cost: str,
+    expected_price: str,
+) -> None:
+    """A missing price column must never reset the stored cost or price to zero (L-08c)."""
+    headers = await _trader(session_factory)
+    pid = await _portfolio(async_client, headers)
+    await _seed_position(session_factory, pid, "PNDCO", asset_type="BOND_CORPORATE", price="140000")
+
+    res = await _import(async_client, headers, pid, "upload", row)
+    assert res.status_code == 200, res.text
+
+    holding = await _holding(async_client, headers, pid, "PNDCO")
+    assert Decimal(str(holding["quantity"])) == Decimal("500")
+    assert Decimal(str(holding["average_buy_price"])) == Decimal(expected_cost)
+    assert Decimal(str(holding["current_price"])) == Decimal(expected_price)

@@ -70,7 +70,7 @@ BASELINE_REVISION: str = "001_initial_schema"
 # Tables and columns added by revisions after BASELINE_REVISION so unversioned 001 databases can
 # still be adopted. Each new revision adding tables or columns must extend these sets.
 LEGACY_POST_BASELINE_TABLES: frozenset[str] = frozenset(
-    {"organizations", "org_memberships", "cash_movements"}
+    {"organizations", "org_memberships", "cash_movements", "idempotency_records"}
 )
 LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -78,8 +78,12 @@ LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
         ("rebalance_orders", "order_type"),
         ("rebalance_orders", "limit_price"),
         ("assets", "price_unit"),
+        ("assets", "price_observed_at"),
         ("holdings", "price_scale_unverified"),
+        ("holdings", "version"),
+        ("holdings", "price_observed_at"),
         ("portfolios", "organization_id"),
+        ("portfolios", "version"),
         ("risk_audit_snapshots", "organization_id"),
     }
 )

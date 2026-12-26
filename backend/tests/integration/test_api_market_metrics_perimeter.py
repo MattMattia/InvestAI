@@ -190,7 +190,14 @@ async def test_get_metrics_after_background_price_sync(env) -> None:
     headers = await _auth_headers(session_factory, UserRole.VIEWER)
     await _seed_asset(session_factory, None)
     await MarketPriceSync(session_factory).persist(
-        {"NVDA": {"price": 15000.0, "previous_close": 14500.0, "source": "YAHOO_FINANCE"}}
+        {
+            "NVDA": {
+                "price": 15000.0,
+                "previous_close": 14500.0,
+                "source": "YAHOO_FINANCE",
+                "observed_at": "2026-12-23T15:00:00+00:00",
+            }
+        }
     )
 
     response = await client.get(METRICS_URL, headers=headers)

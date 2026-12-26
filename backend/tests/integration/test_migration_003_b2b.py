@@ -29,7 +29,7 @@ _BACKEND_DIR = Path(__file__).resolve().parents[2]
 REV_001 = "001_initial_schema"
 REV_002 = "002_monetary_numeric_20_8"
 REV_003 = "003_b2b_organizations"
-HEAD_REVISION = "006_normalize_asset_taxonomy"
+HEAD_REVISION = "007_idempotency_version_obs_at"
 
 
 def _sqlite_alembic_cfg(db_path: Path) -> Config:

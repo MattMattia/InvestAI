@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    Integer,
     String,
     UniqueConstraint,
 )
@@ -76,6 +77,12 @@ class PortfolioModel(Base):
         ExactNumeric(),
         default=Decimal("0"),
         server_default="0",
+        nullable=False,
+    )
+    version: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        server_default="1",
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(

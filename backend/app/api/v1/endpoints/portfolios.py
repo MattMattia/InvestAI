@@ -1,3 +1,4 @@
+import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
@@ -26,6 +27,11 @@ from app.schemas.portfolio import (
     PortfolioUpdate,
 )
 from app.schemas.user import UserRole
+from app.services.idempotency_service import (
+    claim_idempotency_key,
+    finalize_idempotency_record,
+    hash_portfolio_create,
+)
 from app.services.portfolio_service import (
     build_portfolio_list_item,
     build_portfolio_response,
@@ -40,7 +46,7 @@ router = APIRouter()
 @router.get("", response_model=list[PortfolioListItemResponse])
 async def list_portfolios(
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> list[PortfolioListItemResponse]:
     """
     Retrieves investment portfolios belonging to the current authenticated user.
@@ -70,13 +76,49 @@ async def list_portfolios(
 async def create_portfolio(
     payload: PortfolioCreate,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
+    idempotency_key: Annotated[
+        str | None, Header(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    ] = None,
 ) -> PortfolioResponse:
     """
     Creates a new investment portfolio with optional initial holdings.
     Enforces RBAC (TRADER or ADMIN) and strictly binds user_id from the authenticated token.
     """
+    claim_record_id: str | None = None
+    if idempotency_key is not None:
+        claim = await claim_idempotency_key(
+            db,
+            user_id=str(current_user.id),
+            organization_id=None,
+            scope="portfolios.create",
+            idempotency_key=idempotency_key,
+            request_hash=hash_portfolio_create(payload),
+        )
+        if claim.is_replay:
+            return PortfolioResponse.model_validate(claim.replayed_payload)
+        claim_record_id = claim.record_id
+
+    # Ensure all referenced assets in alphabetical ticker order before creating rows (L-08c §2.2)
+    assets_by_ticker = {}
+    if payload.holdings:
+        first_item_by_ticker = {}
+        for item in payload.holdings:
+            first_item_by_ticker.setdefault(item.ticker.strip().upper(), item)
+        for ticker in sorted(first_item_by_ticker):
+            item = first_item_by_ticker[ticker]
+            assets_by_ticker[ticker] = await ensure_asset(
+                db=db,
+                ticker=item.ticker,
+                asset_type=item.asset_type,
+                currency=item.currency,
+                market=item.market or "BYMA",
+                sector=item.sector or "OTHER",
+                strict_unknown=True,
+            )
+
     new_portfolio = PortfolioModel(
+        id=str(uuid.uuid4()),
         user_id=str(current_user.id),
         name=payload.name,
         investor_profile=payload.investor_profile.upper()
@@ -86,40 +128,42 @@ async def create_portfolio(
         cash_balance_usd=payload.cash_balance_usd,
     )
     db.add(new_portfolio)
-    await db.flush()
 
     if payload.holdings:
         for item in payload.holdings:
-            asset = await ensure_asset(
-                db=db,
-                ticker=item.ticker,
-                asset_type=item.asset_type,
-                currency=item.currency,
-                market=item.market or "BYMA",
-                sector=item.sector or "OTHER",
-                strict_unknown=True,
-            )
+            asset = assets_by_ticker[item.ticker.strip().upper()]
             holding = HoldingModel(
                 portfolio_id=new_portfolio.id,
                 asset_ticker=asset.ticker,
                 quantity=item.quantity,
                 average_buy_price=item.average_buy_price,
                 current_price=item.current_price,
+                price_observed_at=None,
             )
             db.add(holding)
 
-        await db.flush()
+    await db.flush()
 
     # Re-fetch with eager loaded relationships
     portfolio = await get_user_portfolio_or_404(new_portfolio.id, current_user, db)
-    return build_portfolio_response(portfolio)
+    response_dto = build_portfolio_response(portfolio)
+
+    if claim_record_id is not None:
+        await finalize_idempotency_record(
+            db,
+            record_id=claim_record_id,
+            status_code=status.HTTP_201_CREATED,
+            payload=response_dto,
+        )
+
+    return response_dto
 
 
 @router.get("/{id}", response_model=PortfolioResponse)
 async def get_portfolio(
     id: str,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> PortfolioResponse:
     """
     Retrieves full details, positions and market valuations of a specific portfolio.
@@ -135,7 +179,7 @@ async def update_portfolio(
     id: str,
     payload: PortfolioUpdate,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> PortfolioResponse:
     """
     Updates portfolio metadata or investor profile.
@@ -159,7 +203,7 @@ async def create_cash_movement(
     id: str,
     payload: CashMovementCreate,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     idempotency_key: Annotated[
         str, Header(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     ],
@@ -223,7 +267,7 @@ async def create_cash_movement(
 async def delete_portfolio(
     id: str,
     current_user: Annotated[UserModel, Depends(require_trader_or_admin)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> dict:
     """
     Deletes an investment portfolio and all associated holdings and audit snapshots.

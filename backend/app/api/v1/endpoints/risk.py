@@ -51,7 +51,7 @@ def _to_json_primitives(obj: Any) -> Any:
 async def evaluate_portfolio_risk(
     id: str,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     fx_ccl: Annotated[
         PositivePrice | None,
         Query(description="Override diagnóstico opcional de dólar CCL"),
@@ -178,7 +178,7 @@ async def evaluate_portfolio_risk(
 async def list_portfolio_risk_snapshots(
     id: str,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> list[RiskAuditSnapshotResponse]:
     """
     Retrieves immutable historical risk audit snapshots for a given portfolio.

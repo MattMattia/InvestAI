@@ -58,7 +58,7 @@ _DUMMY_PASSWORD_HASH: str = get_password_hash("investai_dummy_timing_defense_sec
 )
 async def register_user(
     payload: RegisterRequest,
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     _rate_limit: None = Depends(check_register_rate_limit),
 ) -> APIResponse[UserResponse]:
     """
@@ -115,7 +115,7 @@ async def register_user(
 )
 async def login_user(
     payload: LoginRequest,
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     _rate_limit: None = Depends(check_login_rate_limit),
 ) -> APIResponse[TokenResponse]:
     """
@@ -171,7 +171,7 @@ async def login_user(
 )
 async def refresh_tokens(
     payload: RefreshTokenRequest,
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> APIResponse[TokenResponse]:
     """
     Endpoint de renovación y rotación criptográfica de sesión mediante Refresh Token.
@@ -276,7 +276,7 @@ def _role_value(role: UserRole | str) -> str:
 async def update_current_user_profile(
     payload: UserUpdateRequest,
     current_user: Annotated[UserModel, Depends(get_current_active_user)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+    db: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> APIResponse[UserResponse]:
     """
     Actualiza los atributos de perfil y rol en caliente del usuario autenticado.
