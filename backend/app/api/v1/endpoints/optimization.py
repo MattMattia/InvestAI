@@ -1,6 +1,6 @@
 import math
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 import numpy as np
 from fastapi import APIRouter, Body, Depends, HTTPException, status
@@ -25,6 +25,9 @@ from app.domain.services.quantitative_risk import (
 from app.models.portfolio import PortfolioModel
 from app.models.user import UserModel
 from app.schemas.optimization import (
+    OPTIMIZATION_PARTIAL_NOTICE,
+    OPTIMIZATION_SYNTHETIC_NOTICE,
+    TAIL_RISK_SIMULATION_NOTICE,
     OptimizationMethod,
     OptimizationRequest,
     OptimizationResult,
@@ -181,10 +184,48 @@ def _prepare_quantitative_inputs(
     return tickers, current_weights, returns, cov
 
 
+TailReturnsSource = Literal["USER_SUPPLIED", "SYNTHETIC_RETURNS", "NONE"]
+OptimizationReturnsSource = Literal[
+    "USER_SUPPLIED", "SYNTHETIC_RETURNS", "PARTIAL_SYNTHETIC_TAIL", "NONE"
+]
+
+
+def _resolve_tail_provenance(
+    n_assets: int,
+    *,
+    has_user_returns: bool,
+) -> tuple[TailReturnsSource, bool, str | None]:
+    """Provenance flags for TailRiskMetrics (OBS-G1-05)."""
+    if n_assets == 0:
+        return "NONE", False, None
+    if has_user_returns:
+        return "USER_SUPPLIED", False, None
+    return "SYNTHETIC_RETURNS", True, TAIL_RISK_SIMULATION_NOTICE
+
+
+def _resolve_optimization_provenance(
+    n_assets: int,
+    *,
+    has_user_returns: bool,
+    has_user_cov: bool,
+) -> tuple[OptimizationReturnsSource, bool, str | None]:
+    """Provenance flags for OptimizationResult (OBS-G1-05)."""
+    if n_assets == 0:
+        return "NONE", False, None
+    if has_user_returns:
+        return "USER_SUPPLIED", False, None
+    if has_user_cov:
+        return "PARTIAL_SYNTHETIC_TAIL", True, OPTIMIZATION_PARTIAL_NOTICE
+    return "SYNTHETIC_RETURNS", True, OPTIMIZATION_SYNTHETIC_NOTICE
+
+
 def _compute_tail_metrics(
     portfolio_returns: np.ndarray,
     confidence_level: float = 0.95,
     *,
+    returns_source: TailReturnsSource,
+    is_simulated_data: bool,
+    simulation_notice: str | None,
     fx_ccl_used: Decimal | None = None,
     stale_tickers: list[str] | None = None,
 ) -> TailRiskMetrics:
@@ -202,6 +243,9 @@ def _compute_tail_metrics(
         confidence_level=confidence_level,
         fx_ccl_used=fx_ccl_used,
         stale_tickers=list(stale_tickers or []),
+        returns_source=returns_source,
+        is_simulated_data=is_simulated_data,
+        simulation_notice=simulation_notice,
     )
 
 
@@ -224,6 +268,14 @@ async def optimize_minimum_variance(
     req = request or OptimizationRequest()
 
     tickers, _, returns, cov = _prepare_quantitative_inputs(portfolio, req)
+    has_user_returns = req.returns is not None
+    has_user_cov = req.covariance_matrix is not None
+    opt_source, opt_simulated, opt_notice = _resolve_optimization_provenance(
+        len(tickers), has_user_returns=has_user_returns, has_user_cov=has_user_cov
+    )
+    tail_source, tail_simulated, tail_notice = _resolve_tail_provenance(
+        len(tickers), has_user_returns=has_user_returns
+    )
 
     # Edge cases: 0 or 1 holding
     if len(tickers) == 0:
@@ -234,7 +286,16 @@ async def optimize_minimum_variance(
             expected_annual_volatility=0.0,
             risk_contributions={},
             diversification_ratio=1.0,
-            tail_metrics=_compute_tail_metrics(np.array([0.0]), req.confidence_level),
+            tail_metrics=_compute_tail_metrics(
+                np.array([0.0]),
+                req.confidence_level,
+                returns_source=tail_source,
+                is_simulated_data=tail_simulated,
+                simulation_notice=tail_notice,
+            ),
+            returns_source=opt_source,
+            is_simulated_data=opt_simulated,
+            simulation_notice=opt_notice,
         )
 
     if len(tickers) == 1:
@@ -248,7 +309,16 @@ async def optimize_minimum_variance(
             expected_annual_volatility=round(vol, 6),
             risk_contributions={single_ticker: 1.0},
             diversification_ratio=1.0,
-            tail_metrics=_compute_tail_metrics(port_returns, req.confidence_level),
+            tail_metrics=_compute_tail_metrics(
+                port_returns,
+                req.confidence_level,
+                returns_source=tail_source,
+                is_simulated_data=tail_simulated,
+                simulation_notice=tail_notice,
+            ),
+            returns_source=opt_source,
+            is_simulated_data=opt_simulated,
+            simulation_notice=opt_notice,
         )
 
     # Optimize Long-Only Minimum Variance
@@ -261,7 +331,13 @@ async def optimize_minimum_variance(
     div_ratio = calculate_diversification_ratio(opt_weights, cov)
 
     port_returns = returns @ opt_weights
-    tail_metrics = _compute_tail_metrics(port_returns, req.confidence_level)
+    tail_metrics = _compute_tail_metrics(
+        port_returns,
+        req.confidence_level,
+        returns_source=tail_source,
+        is_simulated_data=tail_simulated,
+        simulation_notice=tail_notice,
+    )
 
     return OptimizationResult(
         portfolio_id=id,
@@ -271,6 +347,9 @@ async def optimize_minimum_variance(
         risk_contributions=risk_contrib_dict,
         diversification_ratio=div_ratio,
         tail_metrics=tail_metrics,
+        returns_source=opt_source,
+        is_simulated_data=opt_simulated,
+        simulation_notice=opt_notice,
     )
 
 
@@ -293,6 +372,14 @@ async def optimize_risk_parity(
     req = request or OptimizationRequest()
 
     tickers, _, returns, cov = _prepare_quantitative_inputs(portfolio, req)
+    has_user_returns = req.returns is not None
+    has_user_cov = req.covariance_matrix is not None
+    opt_source, opt_simulated, opt_notice = _resolve_optimization_provenance(
+        len(tickers), has_user_returns=has_user_returns, has_user_cov=has_user_cov
+    )
+    tail_source, tail_simulated, tail_notice = _resolve_tail_provenance(
+        len(tickers), has_user_returns=has_user_returns
+    )
 
     # Edge cases: 0 or 1 holding
     if len(tickers) == 0:
@@ -303,7 +390,16 @@ async def optimize_risk_parity(
             expected_annual_volatility=0.0,
             risk_contributions={},
             diversification_ratio=1.0,
-            tail_metrics=_compute_tail_metrics(np.array([0.0]), req.confidence_level),
+            tail_metrics=_compute_tail_metrics(
+                np.array([0.0]),
+                req.confidence_level,
+                returns_source=tail_source,
+                is_simulated_data=tail_simulated,
+                simulation_notice=tail_notice,
+            ),
+            returns_source=opt_source,
+            is_simulated_data=opt_simulated,
+            simulation_notice=opt_notice,
         )
 
     if len(tickers) == 1:
@@ -317,7 +413,16 @@ async def optimize_risk_parity(
             expected_annual_volatility=round(vol, 6),
             risk_contributions={single_ticker: 1.0},
             diversification_ratio=1.0,
-            tail_metrics=_compute_tail_metrics(port_returns, req.confidence_level),
+            tail_metrics=_compute_tail_metrics(
+                port_returns,
+                req.confidence_level,
+                returns_source=tail_source,
+                is_simulated_data=tail_simulated,
+                simulation_notice=tail_notice,
+            ),
+            returns_source=opt_source,
+            is_simulated_data=opt_simulated,
+            simulation_notice=opt_notice,
         )
 
     # Optimize Risk Parity (Equal Risk Contribution)
@@ -330,7 +435,13 @@ async def optimize_risk_parity(
     div_ratio = calculate_diversification_ratio(opt_weights, cov)
 
     port_returns = returns @ opt_weights
-    tail_metrics = _compute_tail_metrics(port_returns, req.confidence_level)
+    tail_metrics = _compute_tail_metrics(
+        port_returns,
+        req.confidence_level,
+        returns_source=tail_source,
+        is_simulated_data=tail_simulated,
+        simulation_notice=tail_notice,
+    )
 
     return OptimizationResult(
         portfolio_id=id,
@@ -340,6 +451,9 @@ async def optimize_risk_parity(
         risk_contributions=risk_contrib_dict,
         diversification_ratio=div_ratio,
         tail_metrics=tail_metrics,
+        returns_source=opt_source,
+        is_simulated_data=opt_simulated,
+        simulation_notice=opt_notice,
     )
 
 
@@ -379,11 +493,17 @@ async def evaluate_tail_risk(
         req,
         valued_amounts_by_ticker=valued_amounts,
     )
+    tail_source, tail_simulated, tail_notice = _resolve_tail_provenance(
+        len(tickers), has_user_returns=req.returns is not None
+    )
 
     if len(tickers) == 0:
         return _compute_tail_metrics(
             np.array([0.0]),
             req.confidence_level,
+            returns_source=tail_source,
+            is_simulated_data=tail_simulated,
+            simulation_notice=tail_notice,
             fx_ccl_used=valuation.fx_ccl_used,
             stale_tickers=valuation.stale_tickers,
         )
@@ -392,6 +512,9 @@ async def evaluate_tail_risk(
     return _compute_tail_metrics(
         port_returns,
         req.confidence_level,
+        returns_source=tail_source,
+        is_simulated_data=tail_simulated,
+        simulation_notice=tail_notice,
         fx_ccl_used=valuation.fx_ccl_used,
         stale_tickers=valuation.stale_tickers,
     )

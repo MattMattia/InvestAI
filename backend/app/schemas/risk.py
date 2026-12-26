@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -110,6 +110,12 @@ class RebalanceOrderResponse(BaseModel):
     justification: str
 
 
+REBALANCE_SIMULATION_NOTICE = (
+    "Los pesos objetivo se calcularon con retornos simulados "
+    "(modelo factorial calibrado), no con historia real de mercado."
+)
+
+
 class RebalancePlanResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -123,3 +129,11 @@ class RebalancePlanResponse(BaseModel):
     available_cash: Decimal
     is_liquidity_sufficient: bool
     liquidity_warning: str | None = None
+    returns_source: Literal[
+        "SIMULATED_10Y_FACTOR_MODEL",
+        "CUSTOM_TARGETS",
+        "EQUAL_WEIGHT",
+        "SINGLE_ASSET",
+    ] = "CUSTOM_TARGETS"
+    is_simulated_data: bool = False
+    simulation_notice: str | None = None

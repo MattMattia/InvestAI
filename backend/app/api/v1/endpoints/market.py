@@ -142,7 +142,7 @@ def _error_response(
     summary="Obtener cotizaciones en vivo del universo BYMA (solo lectura)",
     description=(
         "Cotizaciones multi-fuente en tiempo real (Yahoo Finance .BA, Google Finance :BCBA y "
-        "DolarApi) con micro-ticks de 5s. Endpoint público y de solo lectura: el Mark-To-Market "
+        "DolarApi). Endpoint público y de solo lectura: el Mark-To-Market "
         "de las tenencias lo persiste exclusivamente la sincronización de fondo del backend con "
         "el último precio real descargado. refresh=true solo aplica a usuarios autenticados; "
         "para llamadas anónimas se ignora. Con un token vencido o inválido responde 401 y con "
@@ -190,7 +190,7 @@ async def get_live_market_quotes(
         "quotes": filtered_quotes,
         "ccl_rate": batch.get("ccl_rate", 1668.0),
         "mep_rate": batch.get("mep_rate", 1581.0),
-        "data_source": batch.get("data_source", "YAHOO_LIVE"),
+        "data_source": PublicMarket10YProvider.resolve_batch_data_source(filtered_quotes),
         "updated_at": batch.get("updated_at"),
         "is_market_open": batch.get("is_market_open", False),
         "market_open_time": batch.get("market_open_time", "10:30"),

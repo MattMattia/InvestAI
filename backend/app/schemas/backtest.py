@@ -162,6 +162,12 @@ class BacktestPerformanceMetrics(BaseModel):
     )
 
 
+BACKTEST_SIMULATION_NOTICE = (
+    "Simulación calculada con trayectorias de precios generadas (GBM), "
+    "no con historia real de mercado."
+)
+
+
 class BacktestResult(BaseModel):
     """Resultado canónico consolidado de la simulación de backtesting."""
 
@@ -180,4 +186,12 @@ class BacktestResult(BaseModel):
     price_series_source: Literal["CUSTOM_PRICES", "GBM_SIMULATION"] = Field(
         default="CUSTOM_PRICES",
         description="Origen de la serie de precios utilizada: CUSTOM_PRICES o GBM_SIMULATION",
+    )
+    is_simulated_data: bool = Field(
+        default=False,
+        description="Indica si la simulación utilizó trayectorias sintéticas de precios (GBM)",
+    )
+    simulation_notice: str | None = Field(
+        default=None,
+        description="Aviso explícito cuando la simulación usa trayectorias generadas (GBM)",
     )

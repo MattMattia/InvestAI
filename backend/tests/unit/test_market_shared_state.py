@@ -316,7 +316,7 @@ class TestSeries:
         result = await Provider.fetch_live_historical_bars("GGAL", "1M")
 
         assert forbidden_http.created == 0
-        assert result, "the deterministic fallback still answers"
+        assert result == [], "no fabricated bars when prewarm series is missing (OBS-G1-05)"
 
     async def test_on_demand_series_loser_of_single_flight_does_not_download(
         self, follower: RedisMarketStateStore, forbidden_http: ForbiddenHttp
@@ -328,7 +328,7 @@ class TestSeries:
         result = await Provider.fetch_live_historical_bars("KO", "1M")
 
         assert forbidden_http.created == 0
-        assert result
+        assert result == []
 
     async def test_on_demand_series_winner_downloads_and_shares(
         self, follower: RedisMarketStateStore, monkeypatch: pytest.MonkeyPatch

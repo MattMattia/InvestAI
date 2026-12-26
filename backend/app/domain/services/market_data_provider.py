@@ -1508,85 +1508,6 @@ BYMA_CURATED_UNIVERSE_MAP: dict[str, dict[str, Any]] = {
 }
 
 
-def generate_deterministic_historical_bars(
-    ticker: str,
-    timeframe: str = "1M",
-    anchor_price: float | None = None,
-) -> list[dict[str, Any]]:
-    """
-    Genera serie OHLCV determinista idéntica a la del frontend, anclada al precio
-    de cierre actual para cuando Yahoo Finance o la red externa no estén disponibles.
-    """
-    clean = (ticker or "GGAL").strip().upper()
-    seed = BYMA_CURATED_UNIVERSE_MAP.get(clean, {})
-    anchor = float(anchor_price or seed.get("target_price", 1000.0))
-    base_vol = max(25000, int(seed.get("volume_shares", 1200000) / 18))
-
-    points_count = (
-        24 if timeframe == "1D" else 14 if timeframe == "1W" else 30 if timeframe == "1M" else 52
-    )
-    step_vol = (
-        0.0045
-        if timeframe == "1D"
-        else 0.009
-        if timeframe == "1W"
-        else 0.014
-        if timeframe == "1M"
-        else 0.022
-    )
-
-    key = f"{clean}:{timeframe}"
-    seed_hash = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
-    phase = (seed_hash % 360) * (math.pi / 180.0)
-    drift = ((seed_hash % 100) - 38) * 0.00012
-
-    closes = [0.0] * (points_count + 1)
-    closes[points_count] = round(anchor, 2)
-    for idx in range(points_count - 1, -1, -1):
-        wave = (
-            math.sin(idx * 0.65 + phase) * step_vol
-            + math.cos(idx * 0.27 - phase * 0.5) * (step_vol * 0.55)
-            + drift
-        )
-        prev = closes[idx + 1] / (1.0 + wave)
-        closes[idx] = round(max(0.05, prev), 2)
-
-    bars: list[dict[str, Any]] = []
-    now_ts = int(datetime.now(UTC).timestamp())
-    delta_sec = (
-        300
-        if timeframe == "1D"
-        else 3600
-        if timeframe == "1W"
-        else 86400
-        if timeframe == "1M"
-        else 604800
-    )
-
-    for idx in range(points_count):
-        bar_close = closes[idx + 1]
-        bar_open = closes[idx]
-        spread = max(abs(bar_close - bar_open) * 0.35, bar_close * 0.005)
-        bar_high = round(max(bar_open, bar_close) + spread, 2)
-        bar_low = round(max(0.01, min(bar_open, bar_close) - spread), 2)
-        vol_noise = 1.0 + math.sin(idx * 1.35 + phase) * 0.28
-        vol = int(max(1000, base_vol * vol_noise))
-        bar_time = datetime.fromtimestamp(now_ts - (points_count - 1 - idx) * delta_sec, tz=UTC)
-        bars.append(
-            {
-                "timestamp": bar_time.isoformat(),
-                "open": bar_open,
-                "high": bar_high,
-                "low": bar_low,
-                "close": bar_close,
-                "volume": vol,
-                "vwap": round((bar_open + bar_high + bar_low + bar_close) / 4.0, 2),
-                "is_market_open": True,
-            }
-        )
-    return bars
-
-
 class PublicMarket10YProvider:
     """
     Proveedor asíncrono sin credenciales que combina consulta en vivo a endpoints
@@ -2133,8 +2054,43 @@ class PublicMarket10YProvider:
         )
 
     @classmethod
+    def _quote_data_source(
+        cls,
+        ticker: str,
+        real_prices: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> str:
+        """True provenance for a single quote: real source when downloaded, else CACHE_FALLBACK."""
+        prices = cls._REAL_PRICES if real_prices is None else real_prices
+        entry = prices.get(ticker)
+        if entry is not None:
+            src = entry.get("source")
+            if isinstance(src, str) and src:
+                return src
+        return "CACHE_FALLBACK"
+
+    @staticmethod
+    def resolve_batch_data_source(quotes: list[Mapping[str, Any]]) -> str:
+        """Aggregate root data_source over a list of quotes (OBS-G1-06)."""
+        real_sources = {
+            src
+            for q in quotes
+            if isinstance((src := q.get("data_source")), str) and src and src != "CACHE_FALLBACK"
+        }
+        if not real_sources:
+            return "CACHE_FALLBACK"
+        if len(real_sources) == 1:
+            return next(iter(real_sources))
+        return "MULTI_SOURCE_LIVE"
+
+    @classmethod
     def _quote_from_snapshot(
-        cls, ticker: str, real: Any, fx: tuple[float, float], now_iso: str
+        cls,
+        ticker: str,
+        real: Any,
+        fx: tuple[float, float],
+        now_iso: str,
+        *,
+        data_source: str = "CACHE_FALLBACK",
     ) -> dict[str, Any]:
         base = float(real["base_price"])
         open_p = float(real["open_price"])
@@ -2155,7 +2111,7 @@ class PublicMarket10YProvider:
             "change_nominal": chg_nom,
             "volume_shares": 0,
             "updated_at": now_iso,
-            "data_source": "YAHOO_BCBA_LIVE_5S",
+            "data_source": data_source,
             "ccl_rate": fx[0],
             "mep_rate": fx[1],
         }
@@ -2184,10 +2140,11 @@ class PublicMarket10YProvider:
             prev = float(real["previous_close"])
             chg_nom = round(base - prev, 2)
             chg_pct = round(chg_nom / prev * 100.0, 2) if prev > 0 else 0.0
+            source = cls._quote_data_source(ticker, snapshot.real_prices)
             live = cls._LIVE_STATE.get(ticker)
             if live is None:
                 cls._LIVE_STATE[ticker] = cls._quote_from_snapshot(
-                    ticker, real, snapshot.fx, now_iso
+                    ticker, real, snapshot.fx, now_iso, data_source=source
                 )
                 continue
             live.update({f: real[f] for f in cls._SNAPSHOT_QUOTE_TEXT_FIELDS})
@@ -2198,6 +2155,7 @@ class PublicMarket10YProvider:
             live["high_price"] = round(max(base, open_p), 2)
             live["low_price"] = round(min(base, open_p), 2)
             live["updated_at"] = now_iso
+            live["data_source"] = source
             live["ccl_rate"], live["mep_rate"] = snapshot.fx
 
         # Sync marks for smooth leader takeover (strictly newer timestamps only).
@@ -2769,7 +2727,7 @@ class PublicMarket10YProvider:
                     "change_nominal": 0.0,
                     "volume_shares": 0,
                     "updated_at": now_iso,
-                    "data_source": "YAHOO_BCBA_LIVE_5S",
+                    "data_source": cls._quote_data_source(t),
                     "ccl_rate": cls._FX_STATE[0],
                     "mep_rate": cls._FX_STATE[1],
                 }
@@ -2785,7 +2743,7 @@ class PublicMarket10YProvider:
             q["change_nominal"] = chg_nom
             q["change_pct"] = chg_pct
             q["updated_at"] = now_iso
-            q["data_source"] = "YAHOO_BCBA_LIVE_5S"
+            q["data_source"] = cls._quote_data_source(q["ticker"])
             q["ccl_rate"] = cls._FX_STATE[0]
             q["mep_rate"] = cls._FX_STATE[1]
 
@@ -2814,7 +2772,7 @@ class PublicMarket10YProvider:
         result_dict["quotes"] = quotes_list
         result_dict["ccl_rate"] = cls._FX_STATE[0]
         result_dict["mep_rate"] = cls._FX_STATE[1]
-        result_dict["data_source"] = "YAHOO_BCBA_LIVE_5S"
+        result_dict["data_source"] = cls.resolve_batch_data_source(quotes_list)
         result_dict["updated_at"] = now_iso
         schedule = cls.get_market_schedule_status()
         result_dict["is_market_open"] = schedule["is_market_open"]
@@ -2860,6 +2818,7 @@ class PublicMarket10YProvider:
                     "volume": int(v),
                     "vwap": round((float(o) + float(h) + float(low_v) + float(c)) / 4.0, 2),
                     "is_market_open": True,
+                    "data_source": "YAHOO_LIVE",
                 }
             )
         return chart_data.get("meta") or {}, raw_bars
@@ -3087,7 +3046,12 @@ class PublicMarket10YProvider:
                         UTC,
                         on_connector_attempt=on_connector_attempt,
                     )
-                    fresh = bars if len(bars) >= 5 else []
+                    # Accept any non-empty real series; keep a longer cached series when
+                    # Yahoo returns a partial response (< 5 bars) (OBS-G1-05).
+                    if bars and not (
+                        len(bars) < 5 and cached is not None and len(cached[2]) > len(bars)
+                    ):
+                        fresh = bars
         except Exception as exc:
             logger.debug("Market data step failed, falling back: %s", exc)
 
@@ -3178,88 +3142,6 @@ class PublicMarket10YProvider:
         return bars
 
     @classmethod
-    def _build_synthetic_intraday_session(
-        cls,
-        clean: str,
-        live_quote: dict[str, Any],
-        real_price: float,
-        is_now_open: bool,
-        now_local: datetime,
-        cal: MarketCalendarId,
-    ) -> list[dict[str, Any]]:
-        """
-        Deterministic offline 1D fallback when the ticker HAS a real price: linear ramp
-        without sinusoidal noise, respecting trading days and open/close hours from the
-        session manager. Returns [] when no real price exists.
-        """
-        if clean not in cls._REAL_PRICES:
-            return []
-        mgr = cls._session_manager()
-        tz = cls._calendar_tz(cal)
-        session_day = now_local.date()
-        bounds = cls._session_open_close_hm(mgr, cal, now_local)
-        if bounds is None:
-            return []
-        (oh, om), (ch, cm) = bounds
-        open_mins = oh * 60 + om
-        close_mins = ch * 60 + cm
-        now_mins = now_local.hour * 60 + now_local.minute
-
-        if not mgr.is_trading_day(cal, session_day) or now_mins < open_mins:
-            session_day -= timedelta(days=1)
-            while not mgr.is_trading_day(cal, session_day):
-                session_day -= timedelta(days=1)
-            prev_midday = datetime(
-                session_day.year, session_day.month, session_day.day, 12, 0, tzinfo=tz
-            )
-            prev_bounds = cls._session_open_close_hm(mgr, cal, prev_midday)
-            if prev_bounds is not None:
-                (oh, om), (ch, cm) = prev_bounds
-                open_mins = oh * 60 + om
-                close_mins = ch * 60 + cm
-
-        step_minutes = list(range(open_mins, close_mins + 1, 15))
-        if is_now_open:
-            step_minutes = [m for m in step_minutes if m <= now_mins] or [open_mins]
-
-        open_ref = float(
-            live_quote.get("open_price") or live_quote.get("previous_close") or real_price
-        )
-        n_pts = len(step_minutes)
-        closes = [open_ref] * n_pts
-        for i in range(1, n_pts):
-            alpha = i / (n_pts - 1) if n_pts > 1 else 1.0
-            closes[i] = round(max(0.01, open_ref + (real_price - open_ref) * alpha), 2)
-
-        bars: list[dict[str, Any]] = []
-        for i, minute_of_day in enumerate(step_minutes):
-            c_val = closes[i]
-            o_val = closes[i - 1] if i > 0 else open_ref
-            h_val = round(max(o_val, c_val), 2)
-            l_val = round(min(o_val, c_val), 2)
-            bar_dt = datetime(
-                session_day.year,
-                session_day.month,
-                session_day.day,
-                minute_of_day // 60,
-                minute_of_day % 60,
-                tzinfo=tz,
-            )
-            bars.append(
-                {
-                    "timestamp": bar_dt.isoformat(),
-                    "open": o_val,
-                    "high": h_val,
-                    "low": l_val,
-                    "close": c_val,
-                    "volume": 0,
-                    "vwap": round((o_val + h_val + l_val + c_val) / 4.0, 2),
-                    "is_market_open": True,
-                }
-            )
-        return bars
-
-    @classmethod
     async def fetch_live_historical_bars(
         cls,
         ticker: str,
@@ -3270,7 +3152,7 @@ class PublicMarket10YProvider:
     ) -> list[dict[str, Any]]:
         """
         Download real OHLCV bars and anchor the final bar only when a real price exists.
-        Seeds never overwrite real bars and never fabricate a 1D session.
+        Never fabricates bars when no real series is available (OBS-G1-05).
         """
         clean = (ticker or "GGAL").strip().upper()
         tf = (timeframe or "1M").upper()
@@ -3291,10 +3173,11 @@ class PublicMarket10YProvider:
             on_connector_attempt=on_connector_attempt,
             as_leader=as_leader,
         )
+        if not real_bars:
+            return []
 
         has_real_price = clean in cls._REAL_PRICES
         real_price = float(cls._REAL_PRICES[clean]["price"]) if has_real_price else None
-        live_quote = cls._LIVE_STATE.get(clean) or {}
 
         if tf == "1D":
             if not has_real_price or real_price is None:
@@ -3306,31 +3189,12 @@ class PublicMarket10YProvider:
                 SessionState.CORE,
                 SessionState.CONTINUOUS_24X7,
             )
-            session = real_bars or cls._build_synthetic_intraday_session(
-                clean, live_quote, real_price, is_now_open, now_local, cal
-            )
-            if not session:
-                return []
-            return cls._finalize_intraday_bars(session, real_price, is_now_open, now_local, cal)
+            return cls._finalize_intraday_bars(real_bars, real_price, is_now_open, now_local, cal)
 
         # '1W', '1M', '1Y': anchor only when a real price exists; never overwrite real bars with seed
-        if real_bars:
-            if has_real_price and real_price is not None:
-                cls._anchor_last_bar(real_bars[-1], real_price)
-            return real_bars
-
-        anchor = (
-            real_price
-            if real_price is not None
-            else float(live_quote.get("last_price") or inst.get("target_price", 1000.0))
-        )
-        det_bars = generate_deterministic_historical_bars(
-            clean, timeframe=timeframe, anchor_price=anchor
-        )
-        if det_bars:
-            det_bars[-1]["close"] = anchor
-            det_bars[-1]["is_market_open"] = True
-        return det_bars
+        if has_real_price and real_price is not None:
+            cls._anchor_last_bar(real_bars[-1], real_price)
+        return real_bars
 
     @classmethod
     async def _refresh_prewarm_set(

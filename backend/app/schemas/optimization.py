@@ -1,7 +1,20 @@
 from decimal import Decimal
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+TAIL_RISK_SIMULATION_NOTICE = (
+    "Métricas calculadas con retornos simulados (semilla fija), no con series históricas reales."
+)
+OPTIMIZATION_SYNTHETIC_NOTICE = (
+    "Optimización y riesgo de cola calculados con retornos simulados "
+    "(semilla fija), no con historia real de mercado."
+)
+OPTIMIZATION_PARTIAL_NOTICE = (
+    "Pesos calculados con matriz de covarianza provista; "
+    "riesgo de cola estimado con retornos simulados."
+)
 
 
 class OptimizationMethod(str, Enum):
@@ -34,6 +47,18 @@ class TailRiskMetrics(BaseModel):
     stale_tickers: list[str] = Field(
         default_factory=list,
         description="Tickers valuados sin cotización real vigente",
+    )
+    returns_source: Literal["USER_SUPPLIED", "SYNTHETIC_RETURNS", "NONE"] = Field(
+        default="SYNTHETIC_RETURNS",
+        description="Origen de los retornos utilizados para calcular riesgo de cola",
+    )
+    is_simulated_data: bool = Field(
+        default=True,
+        description="Indica si las métricas de cola fueron calculadas con retornos simulados",
+    )
+    simulation_notice: str | None = Field(
+        default=TAIL_RISK_SIMULATION_NOTICE,
+        description="Aviso explícito cuando los retornos son simulados",
     )
 
 
@@ -93,4 +118,21 @@ class OptimizationResult(BaseModel):
     tail_metrics: TailRiskMetrics | None = Field(
         default=None,
         description="Evaluación de riesgo de cola de la cartera con las nuevas ponderaciones",
+    )
+    returns_source: Literal[
+        "USER_SUPPLIED",
+        "SYNTHETIC_RETURNS",
+        "PARTIAL_SYNTHETIC_TAIL",
+        "NONE",
+    ] = Field(
+        default="SYNTHETIC_RETURNS",
+        description="Origen de los insumos cuantitativos utilizados en la optimización",
+    )
+    is_simulated_data: bool = Field(
+        default=True,
+        description="Indica si los pesos o el riesgo de cola dependen de retornos simulados",
+    )
+    simulation_notice: str | None = Field(
+        default=OPTIMIZATION_SYNTHETIC_NOTICE,
+        description="Aviso explícito cuando la optimización utiliza retornos simulados",
     )

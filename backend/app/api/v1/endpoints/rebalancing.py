@@ -1,6 +1,6 @@
 import math
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
@@ -28,6 +28,7 @@ from app.models.rebalance_order import RebalanceOrderModel
 from app.models.user import UserModel
 from app.schemas.decimal_types import MAX_EXACT_ABS
 from app.schemas.risk import (
+    REBALANCE_SIMULATION_NOTICE,
     RebalanceOrderResponse,
     RebalancePlanResponse,
     RebalanceRequest,
@@ -48,6 +49,32 @@ router = APIRouter()
 _TWO_DP = Decimal("0.01")
 _HUNDRED = Decimal("100")
 _ZERO = Decimal("0")
+_SIMULATED_QUANT_STRATEGIES = frozenset(
+    {"CONSERVATIVE_MIN_VARIANCE", "MODERATE_RISK_PARITY", "AGGRESSIVE_MAX_SHARPE"}
+)
+
+RebalanceReturnsSource = Literal[
+    "SIMULATED_10Y_FACTOR_MODEL",
+    "CUSTOM_TARGETS",
+    "EQUAL_WEIGHT",
+    "SINGLE_ASSET",
+]
+
+
+def _rebalance_simulation_provenance(
+    *,
+    use_quant_strategy: bool,
+    strategy_used: str,
+    holdings_count: int,
+) -> tuple[RebalanceReturnsSource, bool, str | None]:
+    """Classify whether rebalance target weights depend on simulated factor-model returns (OBS-G1-05)."""
+    if not use_quant_strategy:
+        return "CUSTOM_TARGETS", False, None
+    if strategy_used in _SIMULATED_QUANT_STRATEGIES and holdings_count >= 2:
+        return "SIMULATED_10Y_FACTOR_MODEL", True, REBALANCE_SIMULATION_NOTICE
+    if strategy_used == "SINGLE_ASSET":
+        return "SINGLE_ASSET", False, None
+    return "EQUAL_WEIGHT", False, None
 
 
 def compute_10y_optimal_strategy_weights(
@@ -264,6 +291,12 @@ async def generate_portfolio_rebalance(
             for t in (payload.targets or [])
         ]
 
+    returns_source, is_simulated_data, simulation_notice = _rebalance_simulation_provenance(
+        use_quant_strategy=use_quant_strategy,
+        strategy_used=strategy_used,
+        holdings_count=len(holdings_tickers),
+    )
+
     # Resolve DB metadata (currency, price_unit) for targets not currently held
     asset_metadata: dict[str, tuple[str, int]] = {}
     held_tickers = {hv.ticker for hv in valuation.holdings}
@@ -319,6 +352,9 @@ async def generate_portfolio_rebalance(
             available_cash=domain_portfolio.cash_balance_ars,
             is_liquidity_sufficient=True,
             liquidity_warning=None,
+            returns_source=returns_source,
+            is_simulated_data=is_simulated_data,
+            simulation_notice=simulation_notice,
         )
         if claim_record_id is not None:
             await finalize_idempotency_record(
@@ -422,6 +458,9 @@ async def generate_portfolio_rebalance(
         available_cash=plan.available_cash,
         is_liquidity_sufficient=plan.is_liquidity_sufficient,
         liquidity_warning=plan.liquidity_warning,
+        returns_source=returns_source,
+        is_simulated_data=is_simulated_data,
+        simulation_notice=simulation_notice,
     )
 
     if claim_record_id is not None:

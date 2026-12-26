@@ -8,7 +8,12 @@ from app.api.deps import get_current_active_user, get_db_session
 from app.domain.services.backtest_engine import BacktestEngine
 from app.domain.services.market_simulation import generate_gbm_market_prices
 from app.models.user import UserModel
-from app.schemas.backtest import BacktestConfig, BacktestResult, BacktestRunRequest
+from app.schemas.backtest import (
+    BACKTEST_SIMULATION_NOTICE,
+    BacktestConfig,
+    BacktestResult,
+    BacktestRunRequest,
+)
 from app.services.portfolio_service import get_user_portfolio_or_404
 
 router = APIRouter()
@@ -77,7 +82,14 @@ async def run_backtest_simulation(
 
         engine = BacktestEngine(config=base_config)
         result = engine.run(prices_data=prices_data)
-        return result.model_copy(update={"price_series_source": price_series_source})
+        is_simulated_data = price_series_source == "GBM_SIMULATION"
+        return result.model_copy(
+            update={
+                "price_series_source": price_series_source,
+                "is_simulated_data": is_simulated_data,
+                "simulation_notice": BACKTEST_SIMULATION_NOTICE if is_simulated_data else None,
+            }
+        )
 
     except HTTPException:
         raise

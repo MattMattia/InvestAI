@@ -120,7 +120,7 @@ async def test_live_quotes_is_public_and_never_writes_prices(
         "change_pct": 1.5,
         "change_nominal": 1.8,
         "updated_at": "2026-11-12T15:00:00+00:00",
-        "data_source": "YAHOO_BCBA_LIVE_5S",
+        "data_source": "YAHOO_LIVE",
     }
 
     async def fake_batch(*_args: Any, **_kwargs: Any) -> dict[str, Any]:

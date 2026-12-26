@@ -293,19 +293,12 @@ async def test_intraday_falls_back_to_last_real_series_then_synthetic_session(
     # No real price and no real bars: never fabricate a 1D session from a seed.
     assert await Provider.fetch_live_historical_bars("NVDA", "1D") == []
 
-    # With a real price but no real 1D bars: linear deterministic session (no future points).
+    # Even with a real price, no real 1D bars returns [] (never fabricates a synthetic session, OBS-G1-05).
     feed.routes["NVDA.BA?range=5d&interval=1d"] = FakeResponse(
         200, _daily_quote_payload(NVDA_REAL_PRICE, NVDA_REAL_OPEN, previous_close=12400.0)
     )
     await Provider.fetch_live_quotes_batch(force_refresh=True)
-    synthetic = await Provider.fetch_live_historical_bars("NVDA", "1D")
-    assert synthetic[0]["timestamp"].startswith("2026-11-17T10:30:00")
-    assert synthetic[-1]["timestamp"].startswith("2026-11-17T12:00:00")
-    assert all(b["is_market_open"] for b in synthetic)
-    assert synthetic[-1]["close"] == NVDA_REAL_PRICE
-    # Linear ramp (monotonic non-increasing from 12270.0 to 12180.0, no sinusoidal oscillation).
-    closes_syn = [b["close"] for b in synthetic]
-    assert all(a >= b for a, b in zip(closes_syn, closes_syn[1:], strict=False))
+    assert await Provider.fetch_live_historical_bars("NVDA", "1D") == []
 
     # Once a real series was seen, a later outage keeps serving it.
     closes = [12260.0, 12240.0, 12215.0]
@@ -329,20 +322,23 @@ async def test_daily_timeframes_never_flag_after_hours(
 ):
     first_ts = int((SESSION_DAY - timedelta(days=10)).astimezone(UTC).timestamp())
     closes = [12000.0 + i * 20.0 for i in range(8)]
-    feed.routes["NVDA.BA?range=1mo&interval=1d"] = FakeResponse(
-        200,
-        {
-            "chart": {
-                "result": [
-                    {
-                        "meta": {},
-                        "timestamp": [first_ts + i * 86400 for i in range(len(closes))],
-                        "indicators": {"quote": [{"close": closes}]},
-                    }
-                ]
-            }
-        },
-    )
+    chart_payload = {
+        "chart": {
+            "result": [
+                {
+                    "meta": {},
+                    "timestamp": [first_ts + i * 86400 for i in range(len(closes))],
+                    "indicators": {"quote": [{"close": closes}]},
+                }
+            ]
+        }
+    }
+    for route in (
+        "NVDA.BA?range=1mo&interval=1d",
+        "NVDA.BA?range=5d&interval=1h",
+        "NVDA.BA?range=1y&interval=1d",
+    ):
+        feed.routes[route] = FakeResponse(200, chart_payload)
     _freeze_time(monkeypatch, SESSION_DAY.replace(hour=21, minute=0))  # market closed
 
     for timeframe in ("1M", "1W", "1Y"):
