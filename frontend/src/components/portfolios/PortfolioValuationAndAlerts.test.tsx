@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,7 @@ import { PortfoliosView } from "@/components/portfolios/PortfoliosView";
 import { RebalancePanel } from "@/components/portfolios/RebalancePanel";
 import { apiClient } from "@/lib/apiClient";
 import { inferAssetNativeCurrency } from "@/lib/formatters";
+import { marketKeys } from "@/lib/queryKeys";
 import { marketService } from "@/services/marketService";
 import { orderService } from "@/services/orderService";
 import { portfolioService } from "@/services/portfolioService";
@@ -55,6 +57,7 @@ const mockedGetSnapshots = vi.mocked(portfolioService.getPortfolioSnapshots);
 const mockedSimulate = vi.mocked(portfolioService.simulateRebalance);
 const mockedCreateOrder = vi.mocked(orderService.createOrder);
 const mockedExecuteOrder = vi.mocked(orderService.executeOrder);
+const mockedCancelOrder = vi.mocked(orderService.cancelOrder);
 
 // Criterion 1 from docs/designs/L-08b/02-valuacion.md
 const mixedPortfolio: Portfolio = {
@@ -169,7 +172,7 @@ describe("L-08b T-08b.4 portfolio valuation, alerts, rebalance, risk, and orders
       ],
       ccl_rate: 1750,
       mep_rate: 1700,
-      data_source: "YAHOO_BCBA_LIVE_5S",
+      data_source: "YAHOO_LIVE",
       updated_at: "2026-12-23T15:00:00Z",
       is_market_open: true,
     });
@@ -278,9 +281,21 @@ describe("L-08b T-08b.4 portfolio valuation, alerts, rebalance, risk, and orders
       </>,
     );
 
-    expect(await screen.findByRole("alert", {}, { timeout: 3000 })).toHaveTextContent(
-      "No se pudo verificar la frescura de precios con el servidor. Las valuaciones pueden estar desactualizadas.",
-    );
+    const alerts = await screen.findAllByRole("alert", {}, { timeout: 3000 });
+    expect(
+      alerts.some((el) =>
+        el.textContent?.includes(
+          "No se pudo verificar la frescura de precios con el servidor. Las valuaciones pueden estar desactualizadas.",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      alerts.some((el) =>
+        el.textContent?.includes(
+          "No se pudo verificar la frescura de precios con el servidor. Las cotizaciones pueden estar desactualizadas.",
+        ),
+      ),
+    ).toBe(true);
     expect(screen.getByRole("status")).toHaveTextContent(
       "Revisar escala de precio: este bono cotiza cada 100 VN en BYMA.",
     );
@@ -579,5 +594,275 @@ describe("L-08b T-08b.4 portfolio valuation, alerts, rebalance, risk, and orders
     expect(screen.getByText("USD")).toBeInTheDocument();
     // Gross 684.50 -> broker 3.42, VAT 0.72, market 0.68 -> totalFees 4.82 -> net BUY 689.32
     expect(screen.getByText("US$ 689,32")).toBeInTheDocument();
+  });
+
+  it("Criterion 5: HoldingsTable renders alert and hides LIVE banner when useMarketFreshness fails even with prior LIVE cache", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(
+      marketKeys.freshness(),
+      {
+        data_freshness: "LIVE",
+        last_real_update_at: "2026-12-26T15:00:00Z",
+        stale_after_seconds: 600,
+        delayed_after_seconds: 60,
+        age_seconds: 5,
+        fx_data_freshness: "LIVE",
+        fx_last_real_update_at: "2026-12-26T15:00:00Z",
+      },
+      { updatedAt: Date.now() - 60_000 },
+    );
+    mockedGetFreshness.mockRejectedValue(new Error("freshness down"));
+
+    const livePortfolio: Portfolio = {
+      ...mixedPortfolio,
+      valuation_status: "OK",
+      stale_tickers: [],
+      holdings: mixedPortfolio.holdings?.slice(0, 1),
+    };
+
+    renderWithProviders(<HoldingsTable portfolio={livePortfolio} />, { queryClient });
+
+    const alert = await screen.findByRole("alert", {}, { timeout: 3000 });
+    expect(alert).toHaveTextContent(
+      "No se pudo verificar la frescura de precios con el servidor. Las cotizaciones pueden estar desactualizadas.",
+    );
+    expect(screen.queryByText(/Precios MTM/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/EN VIVO/i)).not.toBeInTheDocument();
+  });
+
+  it("Criterion 6: RebalancePanel shows simulated notice for MODERATE and hides it for EQUAL_WEIGHT", async () => {
+    const user = userEvent.setup();
+    const simNotice =
+      "Los pesos objetivo se calcularon con retornos simulados (modelo factorial calibrado), no con historia real de mercado.";
+
+    mockedSimulate
+      .mockResolvedValueOnce({
+        portfolio_id: mixedPortfolio.id,
+        needs_rebalancing: false,
+        total_portfolio_value: 1712875,
+        base_currency: "ARS",
+        breached_tickers: [],
+        orders: [],
+        generated_at: "2026-12-26T15:00:00Z",
+        strategy_used: "MODERATE",
+        returns_source: "SIMULATED_10Y_FACTOR_MODEL",
+        is_simulated_data: true,
+        simulation_notice: simNotice,
+      })
+      .mockResolvedValueOnce({
+        portfolio_id: mixedPortfolio.id,
+        needs_rebalancing: false,
+        total_portfolio_value: 1712875,
+        base_currency: "ARS",
+        breached_tickers: [],
+        orders: [],
+        generated_at: "2026-12-26T15:00:00Z",
+        strategy_used: "EQUAL_WEIGHT",
+        returns_source: "EQUAL_WEIGHT",
+        is_simulated_data: false,
+        simulation_notice: null,
+      });
+
+    renderWithProviders(<RebalancePanel portfolio={mixedPortfolio} />);
+    expect(
+      screen.getByText("Parámetros calibrados de referencia (no historia real)"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Moderado \(Risk Parity 10Y\)/ }));
+    expect(
+      screen
+        .getByText(
+          "Los pesos objetivo se calculan con retornos simulados (modelo factorial calibrado), no con historia real de mercado.",
+        )
+        .closest('[role="status"]'),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Simular Rebalanceo 10Y/ }));
+    expect(await screen.findByText(simNotice)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Equiponderado \(1\/N\)/ }));
+    expect(screen.queryByText(/retornos simulados/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Simular Rebalanceo 10Y/ }));
+    await waitFor(() => expect(mockedSimulate).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(/retornos simulados/)).not.toBeInTheDocument();
+  });
+
+  it("Criterion 8: RebalancePanel skips executed lines, reuses key on network failure, and rotates key after cancel", async () => {
+    const user = userEvent.setup();
+    const twoLineOrders: RebalanceOrder[] = [
+      {
+        portfolio_id: mixedPortfolio.id,
+        ticker: "GGAL",
+        side: "BUY",
+        currency: "ARS",
+        price_unit: 1,
+        is_executable: true,
+        price_freshness: "LIVE",
+        current_weight: 10,
+        target_weight: 50,
+        delta_weight: 40,
+        delta_amount: 65000,
+        estimated_shares: 10,
+        price_used: 6500,
+        status: "PENDING",
+      },
+      {
+        portfolio_id: mixedPortfolio.id,
+        ticker: "YPFD",
+        side: "BUY",
+        currency: "ARS",
+        price_unit: 1,
+        is_executable: true,
+        price_freshness: "LIVE",
+        current_weight: 10,
+        target_weight: 50,
+        delta_weight: 40,
+        delta_amount: 60000,
+        estimated_shares: 2,
+        price_used: 30000,
+        status: "PENDING",
+      },
+    ];
+
+    mockedSimulate.mockResolvedValueOnce({
+      portfolio_id: mixedPortfolio.id,
+      needs_rebalancing: true,
+      total_portfolio_value: 1712875,
+      base_currency: "ARS",
+      breached_tickers: ["GGAL", "YPFD"],
+      orders: twoLineOrders,
+      generated_at: "2026-12-26T15:00:00Z",
+    });
+
+    // Attempt 1: line 1 (GGAL) executes, line 2 (YPFD) fails createOrder (network error)
+    mockedCreateOrder
+      .mockResolvedValueOnce({
+        id: "ord-1",
+        portfolio_id: mixedPortfolio.id,
+        ticker: "GGAL",
+        side: "BUY",
+        order_type: "MARKET",
+        currency: "ARS",
+        quantity: 10,
+        price: 6500,
+        gross_amount: 65000,
+        total_fees: 458.25,
+        net_amount: 65458.25,
+        status: "CREATED",
+        created_at: "2026-12-26T15:00:00Z",
+      })
+      .mockRejectedValueOnce(new Error("Network error on YPFD"))
+      // Attempt 2: line 2 (YPFD) creates order, execute fails, cancel succeeds
+      .mockResolvedValueOnce({
+        id: "ord-2-cancelled",
+        portfolio_id: mixedPortfolio.id,
+        ticker: "YPFD",
+        side: "BUY",
+        order_type: "MARKET",
+        currency: "ARS",
+        quantity: 2,
+        price: 30000,
+        gross_amount: 60000,
+        total_fees: 423,
+        net_amount: 60423,
+        status: "CREATED",
+        created_at: "2026-12-26T15:00:00Z",
+      })
+      // Attempt 3: line 2 (YPFD) succeeds with a new key
+      .mockResolvedValueOnce({
+        id: "ord-2-final",
+        portfolio_id: mixedPortfolio.id,
+        ticker: "YPFD",
+        side: "BUY",
+        order_type: "MARKET",
+        currency: "ARS",
+        quantity: 2,
+        price: 30000,
+        gross_amount: 60000,
+        total_fees: 423,
+        net_amount: 60423,
+        status: "CREATED",
+        created_at: "2026-12-26T15:00:00Z",
+      });
+
+    mockedExecuteOrder
+      .mockResolvedValueOnce({
+        id: "ord-1",
+        portfolio_id: mixedPortfolio.id,
+        ticker: "GGAL",
+        side: "BUY",
+        order_type: "MARKET",
+        currency: "ARS",
+        quantity: 10,
+        price: 6500,
+        gross_amount: 65000,
+        total_fees: 458.25,
+        net_amount: 65458.25,
+        status: "EXECUTED",
+        created_at: "2026-12-26T15:00:00Z",
+      })
+      .mockRejectedValueOnce(new Error("Execute failed"))
+      .mockResolvedValueOnce({
+        id: "ord-2-final",
+        portfolio_id: mixedPortfolio.id,
+        ticker: "YPFD",
+        side: "BUY",
+        order_type: "MARKET",
+        currency: "ARS",
+        quantity: 2,
+        price: 30000,
+        gross_amount: 60000,
+        total_fees: 423,
+        net_amount: 60423,
+        status: "EXECUTED",
+        created_at: "2026-12-26T15:00:00Z",
+      });
+
+    mockedCancelOrder.mockResolvedValueOnce({
+      id: "ord-2-cancelled",
+      portfolio_id: mixedPortfolio.id,
+      ticker: "YPFD",
+      side: "BUY",
+      order_type: "MARKET",
+      currency: "ARS",
+      quantity: 2,
+      price: 30000,
+      gross_amount: 60000,
+      total_fees: 423,
+      net_amount: 60423,
+      status: "CANCELLED",
+      created_at: "2026-12-26T15:00:00Z",
+    });
+
+    renderWithProviders(<RebalancePanel portfolio={mixedPortfolio} />);
+    await user.click(screen.getByRole("button", { name: /Simular Rebalanceo 10Y/ }));
+    await user.click(await screen.findByRole("button", { name: /Ejecutar Órdenes de Rebalanceo/ }));
+
+    expect(await screen.findByText(/Falló YPFD/)).toBeInTheDocument();
+    expect(mockedCreateOrder).toHaveBeenCalledTimes(2);
+    const ypfdKeyAttempt1 = mockedCreateOrder.mock.calls[1]?.[0].idempotency_key;
+    expect(ypfdKeyAttempt1).toBeTruthy();
+
+    // Retry 1: GGAL (line 1) must NOT be resent; YPFD (line 2) reuses same key
+    await user.click(screen.getByRole("button", { name: /Ejecutar Órdenes de Rebalanceo \(1\)/ }));
+    await waitFor(() =>
+      expect(mockedCancelOrder).toHaveBeenCalledWith("ord-2-cancelled", "Rebalanceo detenido"),
+    );
+    expect(mockedCreateOrder).toHaveBeenCalledTimes(3);
+    expect(mockedCreateOrder.mock.calls[2]?.[0].ticker).toBe("YPFD");
+    const ypfdKeyAttempt2 = mockedCreateOrder.mock.calls[2]?.[0].idempotency_key;
+    expect(ypfdKeyAttempt2).toBe(ypfdKeyAttempt1);
+
+    // Retry 2 after cancelOrder succeeded: YPFD must get a NEW key
+    await user.click(screen.getByRole("button", { name: /Ejecutar Órdenes de Rebalanceo \(1\)/ }));
+    expect(await screen.findByText(/Se ejecutaron y liquidaron 1 órdenes/)).toBeInTheDocument();
+    expect(mockedCreateOrder).toHaveBeenCalledTimes(4);
+    expect(mockedCreateOrder.mock.calls[3]?.[0].ticker).toBe("YPFD");
+    const ypfdKeyAttempt3 = mockedCreateOrder.mock.calls[3]?.[0].idempotency_key;
+    expect(ypfdKeyAttempt3).toBeTruthy();
+    expect(ypfdKeyAttempt3).not.toBe(ypfdKeyAttempt2);
   });
 });

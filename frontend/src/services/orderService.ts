@@ -10,6 +10,7 @@ import {
   inferAssetNativeCurrency,
   parseDecimalSafe,
 } from "@/lib/formatters";
+import { createIdempotencyKey } from "@/lib/idempotency";
 import type { CreateOrderPayload, OrderRecord, OrderStatus } from "@/types/api";
 
 interface BackendOrderDTO {
@@ -79,11 +80,7 @@ export const orderService = {
    * Dispatches a validated market or limit order with an idempotency key header.
    */
   async createOrder(payload: CreateOrderPayload): Promise<OrderRecord> {
-    const idempotencyKey =
-      payload.idempotency_key ||
-      (typeof crypto !== "undefined" && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `ord-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`);
+    const idempotencyKey = payload.idempotency_key || createIdempotencyKey();
 
     const cleanTicker = payload.ticker.trim().toUpperCase();
     const nativeCurrency = inferAssetNativeCurrency(cleanTicker, payload.currency);

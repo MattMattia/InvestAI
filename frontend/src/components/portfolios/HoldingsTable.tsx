@@ -3,7 +3,7 @@
  * Displays positions, mark-to-market valuations, unrealized P&L chips, and weight progress bars.
  */
 
-import { ArrowDownRight, ArrowUpRight, Inbox, Layers, Minus } from "lucide-react";
+import { AlertTriangle, ArrowDownRight, ArrowUpRight, Inbox, Layers, Minus } from "lucide-react";
 import type React from "react";
 import { useMemo } from "react";
 import { DataFreshnessBanner } from "@/components/market/DataFreshnessBanner";
@@ -23,7 +23,8 @@ interface HoldingsTableProps {
 
 export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
   const holdings: Holding[] = portfolio.holdings || [];
-  const { data: freshness, dataUpdatedAt } = useMarketFreshness();
+  const { data: freshness, dataUpdatedAt, isError, errorUpdateCount } = useMarketFreshness();
+  const isFreshnessError = isError || (freshness === undefined && errorUpdateCount > 0);
 
   const computedHoldings: HoldingWithMetrics[] = useMemo(() => {
     return holdings.map((h) => calculateHoldingMetrics(h));
@@ -53,15 +54,28 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({ portfolio }) => {
           <h3 className="font-semibold text-sm text-slate-100">
             Detalle de Tenencias y Rendimiento MTM
           </h3>
-          <DataFreshnessBanner
-            dataFreshness={freshness?.data_freshness}
-            lastRealUpdateAt={freshness?.last_real_update_at}
-            ageSeconds={freshness?.age_seconds}
-            receivedAt={dataUpdatedAt}
-            fxDataFreshness={freshness?.fx_data_freshness}
-            fxLastRealUpdateAt={freshness?.fx_last_real_update_at}
-            variant="compact"
-          />
+          {isFreshnessError ? (
+            <div
+              role="alert"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-950 border border-rose-500/70 px-2.5 py-1 text-xs font-medium text-rose-50"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 text-rose-200 shrink-0" aria-hidden="true" />
+              <span>
+                No se pudo verificar la frescura de precios con el servidor. Las cotizaciones pueden
+                estar desactualizadas.
+              </span>
+            </div>
+          ) : (
+            <DataFreshnessBanner
+              dataFreshness={freshness?.data_freshness}
+              lastRealUpdateAt={freshness?.last_real_update_at}
+              ageSeconds={freshness?.age_seconds}
+              receivedAt={dataUpdatedAt}
+              fxDataFreshness={freshness?.fx_data_freshness}
+              fxLastRealUpdateAt={freshness?.fx_last_real_update_at}
+              variant="compact"
+            />
+          )}
         </div>
         <span className="text-xs font-mono text-slate-400">
           {computedHoldings.length}{" "}

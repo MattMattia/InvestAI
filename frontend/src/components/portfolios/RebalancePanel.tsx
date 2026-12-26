@@ -23,11 +23,13 @@ import {
   Zap,
 } from "lucide-react";
 import type React from "react";
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { PriceFreshnessBadge } from "@/components/market/PriceFreshnessBadge";
 import { useAuth } from "@/hooks/useAuth";
 import { extractErrorMessage } from "@/lib/apiClient";
 import { inferAssetNativeCurrency, parseDecimalSafe } from "@/lib/formatters";
+import { createIdempotencyKey } from "@/lib/idempotency";
+import { fetchMarketFeed } from "@/lib/marketFeed";
 import { marketKeys, orderKeys, portfolioKeys } from "@/lib/queryKeys";
 import { marketService } from "@/services/marketService";
 import { orderService } from "@/services/orderService";
@@ -166,6 +168,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
   const [simulationResult, setSimulationResult] = useState<RebalanceSimulationResult | null>(null);
   const [simulationError, setSimulationError] = useState<string | null>(null);
   const [executionSuccessMsg, setExecutionSuccessMsg] = useState<string | null>(null);
+  const pendingBatchKeysRef = useRef<Map<number, string>>(new Map());
 
   const holdings = portfolio.holdings || [];
   const holdingsCount = holdings.length;
@@ -179,7 +182,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
 
   const { data: liveFeed } = useQuery({
     queryKey: marketKeys.quotes("ALL"),
-    queryFn: () => marketService.getLiveMarketFeed("ALL", false),
+    queryFn: () => fetchMarketFeed(queryClient, false),
     enabled: holdingsCount > 0,
     staleTime: 15_000,
   });
@@ -276,6 +279,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
     () =>
       (simulationResult?.orders || []).filter(
         (order) =>
+          order.status !== "EXECUTED" &&
           order.is_executable === true &&
           (order.side === "BUY" || order.side === "SELL") &&
           Number.isInteger(parseDecimalSafe(order.estimated_shares)) &&
@@ -308,6 +312,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
         base_currency: baseCurrency,
         strategy: selectedStrategy,
       });
+      pendingBatchKeysRef.current.clear();
       setSimulationResult(result);
     } catch (err: unknown) {
       setSimulationError(
@@ -342,9 +347,10 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
       index,
       shares: parseDecimalSafe(order.estimated_shares),
     }));
-    // Execute only lines the server marked as executable with valid integer shares.
+    // Execute only lines the server marked as executable with valid integer shares and not yet executed.
     const executable = proposals.filter(
       (p) =>
+        p.order.status !== "EXECUTED" &&
         p.order.is_executable === true &&
         (p.order.side === "BUY" || p.order.side === "SELL") &&
         Number.isInteger(p.shares) &&
@@ -359,6 +365,12 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
     let failure: { index: number; ticker: string; reason: string } | null = null;
 
     for (const proposed of queue) {
+      let key = pendingBatchKeysRef.current.get(proposed.index);
+      if (!key) {
+        key = createIdempotencyKey();
+        pendingBatchKeysRef.current.set(proposed.index, key);
+      }
+
       let createdId: string | null = null;
       try {
         const created = await orderService.createOrder({
@@ -372,9 +384,11 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
           justification:
             proposed.order.justification ||
             `Rebalanceo cuantitativo 10Y (${selectedStrategy}, ±${tolerancePct.toFixed(1)}%)`,
+          idempotency_key: key,
         });
         createdId = created.id;
         await orderService.executeOrder(created.id);
+        pendingBatchKeysRef.current.delete(proposed.index);
         executedIndexes.add(proposed.index);
       } catch (err: unknown) {
         failure = {
@@ -384,7 +398,12 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
         };
         if (createdId) {
           // Best effort: do not leave the rejected line as an active order.
-          await orderService.cancelOrder(createdId, "Rebalanceo detenido").catch(() => undefined);
+          try {
+            await orderService.cancelOrder(createdId, "Rebalanceo detenido");
+            pendingBatchKeysRef.current.delete(proposed.index);
+          } catch {
+            // Keep key if cancelOrder failed so retries do not duplicate the created order.
+          }
         }
         break;
       }
@@ -533,6 +552,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
                   type="button"
                   onClick={() => {
                     setSelectedStrategy(st.id);
+                    pendingBatchKeysRef.current.clear();
                     setSimulationResult(null);
                   }}
                   aria-pressed={active}
@@ -752,6 +772,24 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
         </div>
       )}
 
+      {/* Simulated returns declaration banner (OBS-G1-05) */}
+      {((simulationResult && simulationResult.is_simulated_data === true) ||
+        (!simulationResult && selectedStrategy !== "EQUAL_WEIGHT")) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="p-4 rounded-xl bg-amber-950/70 border border-amber-500/50 text-amber-100 text-xs flex items-center gap-3"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+          <span>
+            {simulationResult
+              ? simulationResult.simulation_notice ||
+                "Los pesos objetivo se calcularon con retornos simulados (modelo factorial calibrado), no con historia real de mercado."
+              : "Los pesos objetivo se calculan con retornos simulados (modelo factorial calibrado), no con historia real de mercado."}
+          </span>
+        </div>
+      )}
+
       {/* 10-Year Quantitative & Fundamental Matrix Table */}
       <div className="rounded-xl bg-slate-900 border border-slate-800 shadow-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -761,8 +799,7 @@ export const RebalancePanel: React.FC<RebalancePanelProps> = ({ portfolio }) => 
               Matriz de Fundamentos Cuantitativos (10 Años) y Ponderaciones Óptimas
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Parámetros empíricos en moneda dura (USD/CCL) e indicadores fundamentales utilizados
-              para derivar W_target
+              Parámetros calibrados de referencia (no historia real)
             </p>
           </div>
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300">

@@ -26,6 +26,7 @@ import {
 } from "@/lib/marketStream";
 import { marketKeys } from "@/lib/queryKeys";
 import type { LiveMarketFeedPayload } from "@/services/marketService";
+import type { MarketDataFreshness } from "@/types/api";
 
 export type MarketTransport = "ws" | "polling";
 
@@ -186,11 +187,25 @@ export function useMarketStream(): UseMarketStreamResult {
 
       lastGeneratedAt = snapshot.generated_at;
       lastSnapshotRef.current = snapshot;
-      queryClient.setQueryData<LiveMarketFeedPayload>(
-        marketKeys.quotes("ALL"),
-        mergeMarketSnapshot(cached, snapshot),
-      );
-      queryClient.setQueryData(marketKeys.freshness(), snapshot.freshness);
+      const merged = mergeMarketSnapshot(cached, snapshot);
+      queryClient.setQueryData<LiveMarketFeedPayload>(marketKeys.quotes("ALL"), merged);
+      queryClient.setQueryData<MarketDataFreshness>(marketKeys.freshness(), {
+        data_freshness: merged.data_freshness ?? snapshot.freshness.data_freshness,
+        last_real_update_at:
+          merged.last_real_update_at !== undefined
+            ? merged.last_real_update_at
+            : snapshot.freshness.last_real_update_at,
+        stale_after_seconds: merged.stale_after_seconds ?? snapshot.freshness.stale_after_seconds,
+        delayed_after_seconds:
+          merged.delayed_after_seconds ?? snapshot.freshness.delayed_after_seconds,
+        age_seconds:
+          merged.age_seconds !== undefined ? merged.age_seconds : snapshot.freshness.age_seconds,
+        fx_data_freshness: merged.fx_data_freshness ?? snapshot.freshness.fx_data_freshness,
+        fx_last_real_update_at:
+          merged.fx_last_real_update_at !== undefined
+            ? merged.fx_last_real_update_at
+            : snapshot.freshness.fx_last_real_update_at,
+      });
       if (authOkReceived) {
         updateTransport("ws");
       }

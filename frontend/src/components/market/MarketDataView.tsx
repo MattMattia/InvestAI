@@ -10,10 +10,15 @@ import { Search, X } from "lucide-react";
 import React, { useMemo, useState } from "react";
 import { OrderExecutionModal } from "@/components/orders/OrderExecutionModal";
 import { useMarketStream } from "@/hooks/useMarketStream";
+import { fetchMarketFeed } from "@/lib/marketFeed";
 import { isRealFeedPayload, mergeMarketSnapshot } from "@/lib/marketStream";
 import { useHashRoute } from "@/lib/navigation";
 import { marketKeys, portfolioKeys } from "@/lib/queryKeys";
-import { type LiveMarketFeedPayload, marketService } from "@/services/marketService";
+import {
+  type HistoricalBarExtended,
+  type LiveMarketFeedPayload,
+  marketService,
+} from "@/services/marketService";
 import type { MarketQuote } from "@/types/api";
 import { DataFreshnessBanner } from "./DataFreshnessBanner";
 import { type ChartTimeframe, FinancialTimeSeriesChart } from "./FinancialTimeSeriesChart";
@@ -139,13 +144,20 @@ export const MarketDataView: React.FC = () => {
   const feedQuery = useQuery({
     queryKey: marketKeys.quotes("ALL"),
     queryFn: async (): Promise<LiveMarketFeedPayload> => {
-      const next = await marketService.getLiveMarketFeed("ALL", isRefreshingManual);
-      const prev = queryClient.getQueryData<LiveMarketFeedPayload>(marketKeys.quotes("ALL"));
-      if (next.data_source === "CACHE_FALLBACK" && isRealFeedPayload(prev)) {
-        return { ...prev, data_freshness: "STALE", fx_data_freshness: "STALE" };
-      }
+      const next = await fetchMarketFeed(queryClient, isRefreshingManual);
+      const cached = queryClient.getQueryData<LiveMarketFeedPayload>(marketKeys.quotes("ALL"));
       const latestSnapshot = getLastSnapshot();
-      if (getTransport() === "ws" && latestSnapshot && isRealFeedPayload(next)) {
+      // The cache already includes every snapshot: merging again would undo the STALE mark.
+      const isDegradedFallback =
+        cached !== undefined &&
+        next.data_freshness === "STALE" &&
+        cached.last_real_update_at === next.last_real_update_at;
+      if (
+        getTransport() === "ws" &&
+        latestSnapshot &&
+        isRealFeedPayload(next) &&
+        !isDegradedFallback
+      ) {
         return mergeMarketSnapshot(next, latestSnapshot);
       }
       return next;
@@ -155,17 +167,32 @@ export const MarketDataView: React.FC = () => {
     refetchIntervalInBackground: true,
   });
 
-  // 3. Query historical series with 5s auto-sync. Bars from another ticker or timeframe are
-  // never reused as placeholder: until the real series arrives a skeleton is rendered.
+  // 3. Query historical series with 5s auto-sync. Keeps the last real series for the same
+  // (ticker, timeframe) if a worker responds with an empty array while another is fetching.
   const historyQuery = useQuery({
     queryKey: marketKeys.history(activeTicker, timeframe),
-    queryFn: () => marketService.getHistoricalBars(activeTicker, timeframe),
+    queryFn: async () => {
+      const bars = await marketService.getHistoricalBars(activeTicker, timeframe);
+      if (bars.length === 0) {
+        const prev = queryClient.getQueryData<HistoricalBarExtended[]>(
+          marketKeys.history(activeTicker, timeframe),
+        );
+        if (prev && prev.length > 0) {
+          return prev;
+        }
+      }
+      return bars;
+    },
     refetchInterval: 5000,
     staleTime: 0,
   });
 
   const resolvedBars = historyQuery.data ?? [];
   const hasRealBars = resolvedBars.length > 0;
+  const isHistoryError =
+    historyQuery.isError || (historyQuery.data === undefined && historyQuery.errorUpdateCount > 0);
+  const isOffline =
+    feedQuery.data?.quotes.length === 0 && feedQuery.data.data_source === "CACHE_FALLBACK";
 
   // The backend schedule (single source of truth) overrides the client-side clock estimate
   const marketStatus = useMemo(() => {
@@ -253,8 +280,8 @@ export const MarketDataView: React.FC = () => {
             <span>Actualizando 5s...</span>
           </div>
         )}
-        {/* After a failed load the chart renders empty, keeping its timeframe selector. */}
-        {hasRealBars || historyQuery.errorUpdateCount > 0 ? (
+        {/* After a completed or failed load the chart renders empty, keeping its timeframe selector. */}
+        {hasRealBars || historyQuery.isSuccess || historyQuery.errorUpdateCount > 0 ? (
           <ChartErrorBoundary key={`${activeTicker}-${timeframe}`}>
             <FinancialTimeSeriesChart
               bars={resolvedBars}
@@ -265,6 +292,7 @@ export const MarketDataView: React.FC = () => {
               cclRate={feedQuery.data?.ccl_rate}
               marketOpenTime={marketOpenTime}
               marketCloseTime={marketCloseTime}
+              isHistoryError={isHistoryError}
             />
           </ChartErrorBoundary>
         ) : (
@@ -288,6 +316,9 @@ export const MarketDataView: React.FC = () => {
               ({activeMetrics10Y.data_points_count} ruedas desde{" "}
               <span className="font-mono">{activeMetrics10Y.history_start_date}</span>) en moneda
               dura (USD/CCL)
+            </p>
+            <p className="text-[11px] text-amber-300/90 mt-1">
+              Métricas de referencia calibradas (no descargadas en vivo)
             </p>
           </div>
           <span className="text-[11px] font-mono px-2.5 py-1 rounded-md bg-slate-950 border border-slate-800 text-emerald-400">
@@ -433,6 +464,7 @@ export const MarketDataView: React.FC = () => {
         onSelectTicker={handleSelectTicker}
         onTradeTicker={(q) => setTradeModalQuote(q)}
         isLoading={feedQuery.isLoading}
+        isOffline={isOffline}
         dataFreshness={feedQuery.data?.data_freshness}
       />
 

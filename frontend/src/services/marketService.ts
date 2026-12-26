@@ -15,16 +15,14 @@ import type {
   MarketStatusInfo,
 } from "@/types/api";
 
-export const CCL_REFERENCE_RATE = 1668.8;
-
 export interface HistoricalBarExtended extends HistoricalBar {
   is_market_open?: boolean;
 }
 
 export interface LiveMarketFeedPayload {
   quotes: MarketQuote[];
-  ccl_rate: number;
-  mep_rate: number;
+  ccl_rate: number | null;
+  mep_rate: number | null;
   data_source: string;
   updated_at: string;
   is_market_open?: boolean;
@@ -81,6 +79,9 @@ function sanitizeQuote(raw: RawQuote): MarketQuote {
       Number(raw.volume_amount) ||
       Number((lastPrice * (Number(raw.volume_shares) || 0)).toFixed(2)),
     updated_at: String(raw.updated_at || new Date().toISOString()),
+    ...(typeof raw.data_source === "string" && raw.data_source.trim()
+      ? { data_source: raw.data_source.trim() }
+      : {}),
     ...(freshness ? { data_freshness: freshness } : {}),
     ...(raw.last_real_update_at !== undefined
       ? {
@@ -476,14 +477,23 @@ export const marketService = {
         },
       );
       const data = response.data?.data;
-      if (data && Array.isArray(data.quotes) && data.quotes.length > 0) {
+      if (data && Array.isArray(data.quotes)) {
         const dataFreshness = parseDataFreshness(data.data_freshness);
         const fxDataFreshness = parseDataFreshness(data.fx_data_freshness);
+        const hasRealFx = data.fx_last_real_update_at !== null;
+        const parsedCcl = Number(data.ccl_rate);
+        const parsedMep = Number(data.mep_rate);
+        const cclRate = hasRealFx && Number.isFinite(parsedCcl) && parsedCcl > 0 ? parsedCcl : null;
+        const mepRate = hasRealFx && Number.isFinite(parsedMep) && parsedMep > 0 ? parsedMep : null;
+
         return {
           quotes: data.quotes.map(sanitizeQuote),
-          ccl_rate: Number(data.ccl_rate) > 0 ? Number(data.ccl_rate) : CCL_REFERENCE_RATE,
-          mep_rate: Number(data.mep_rate) > 0 ? Number(data.mep_rate) : 1581.1,
-          data_source: data.data_source || "YAHOO_LIVE",
+          ccl_rate: cclRate,
+          mep_rate: mepRate,
+          data_source:
+            typeof data.data_source === "string" && data.data_source.trim()
+              ? data.data_source
+              : "CACHE_FALLBACK",
           updated_at: data.updated_at || new Date().toISOString(),
           received_at: Date.now(),
           is_market_open:
@@ -525,14 +535,13 @@ export const marketService = {
         };
       }
     } catch {
-      // Offline fallback
+      // Offline fallback: return empty quotes and null FX rates, never curated seeds.
     }
 
-    const fallbackQuotes = this.getCuratedQuotesSync(category).map(sanitizeQuote);
     return {
-      quotes: fallbackQuotes,
-      ccl_rate: CCL_REFERENCE_RATE,
-      mep_rate: 1581.1,
+      quotes: [],
+      ccl_rate: null,
+      mep_rate: null,
       data_source: "CACHE_FALLBACK",
       updated_at: new Date().toISOString(),
       data_freshness: "STALE",
@@ -594,8 +603,7 @@ export const marketService = {
   /**
    * Retrieves historical OHLCV bars for any BYMA asset across selectable timeframes:
    * '1D' (intradiary), '1W' (1 week), '1M' (1 month), '1Y' (1 year).
-   * Throws when FastAPI /api/v1/market/history has no bars: seed history is never
-   * presented as real, and TanStack Query keeps the last real series.
+   * Returns [] on 200 OK with empty data; throws only on HTTP/network failure or non-array payload.
    */
   async getHistoricalBars(
     ticker: string,
@@ -609,8 +617,8 @@ export const marketService = {
       },
     );
     const bars = response.data?.data;
-    if (!Array.isArray(bars) || bars.length === 0) {
-      throw new Error(`No historical bars available for ${clean}.`);
+    if (!Array.isArray(bars)) {
+      throw new Error(`Invalid historical bars payload for ${clean}.`);
     }
     return bars.map(sanitizeBar);
   },

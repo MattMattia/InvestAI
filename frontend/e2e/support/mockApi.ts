@@ -136,7 +136,7 @@ export async function mockApi(page: Page): Promise<void> {
           quotes: [quote("GGAL", "Grupo Financiero Galicia"), quote("YPFD", "YPF S.A.")],
           ccl_rate: 1600,
           mep_rate: 1550,
-          data_source: "YAHOO_BCBA_LIVE_5S",
+          data_source: "YAHOO_LIVE",
           updated_at: "2026-01-02T15:00:00Z",
           data_freshness: "LIVE",
           last_real_update_at: "2026-01-02T15:00:00Z",

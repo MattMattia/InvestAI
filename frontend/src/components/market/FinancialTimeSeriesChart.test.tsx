@@ -6,7 +6,6 @@ import {
   FinancialTimeSeriesChart,
 } from "@/components/market/FinancialTimeSeriesChart";
 import { formatMoney } from "@/lib/formatters";
-import { CCL_REFERENCE_RATE } from "@/services/marketService";
 import type { HistoricalBar, MarketQuote } from "@/types/api";
 
 const makeQuote = (overrides: Partial<MarketQuote> = {}): MarketQuote => ({
@@ -49,7 +48,7 @@ const SAMPLE_BARS: HistoricalBar[] = [
 ];
 
 describe("FinancialTimeSeriesChart", () => {
-  it("renders empty message when there are no bars", () => {
+  it("renders empty status message when there are no bars and no error", () => {
     render(
       <FinancialTimeSeriesChart
         bars={[]}
@@ -59,9 +58,67 @@ describe("FinancialTimeSeriesChart", () => {
       />,
     );
 
-    expect(
-      screen.getByText("No existen registros de cotizaciones históricas para GGAL."),
-    ).toBeInTheDocument();
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(
+      "Sin datos históricos reales disponibles para GGAL en el período 1M. No se muestran series simuladas.",
+    );
+    expect(document.querySelector("svg")).not.toBeInTheDocument();
+  });
+
+  it("renders error alert when isHistoryError is true and bars are empty", () => {
+    render(
+      <FinancialTimeSeriesChart
+        bars={[]}
+        activeTicker="AL30"
+        timeframe="1M"
+        onTimeframeChange={vi.fn()}
+        isHistoryError
+      />,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(
+      "No se pudo cargar el historial de AL30. Verifique la conexión con el servidor.",
+    );
+    expect(document.querySelector("svg")).not.toBeInTheDocument();
+  });
+
+  it("hides seed quote price in header when quote data_source is CACHE_FALLBACK", () => {
+    render(
+      <FinancialTimeSeriesChart
+        bars={[]}
+        activeTicker="AL30"
+        timeframe="1M"
+        onTimeframeChange={vi.fn()}
+        quote={makeQuote({
+          ticker: "AL30",
+          asset_type: "BOND",
+          last_price: 83870,
+          data_source: "CACHE_FALLBACK",
+        })}
+      />,
+    );
+
+    expect(screen.queryByText(formatMoney(83870, "ARS"))).not.toBeInTheDocument();
+  });
+
+  it("never renders 5s text in intraday legend or after-hours marker", () => {
+    const intradayBars: HistoricalBar[] = [
+      { ...SAMPLE_BARS[0], is_market_open: true } as HistoricalBar,
+      { ...SAMPLE_BARS[1], is_market_open: false } as HistoricalBar,
+    ];
+    const { container } = render(
+      <FinancialTimeSeriesChart
+        bars={intradayBars}
+        activeTicker="GGAL"
+        timeframe="1D"
+        onTimeframeChange={vi.fn()}
+        quote={makeQuote()}
+      />,
+    );
+
+    expect(container.textContent).not.toContain("5s");
+    expect(screen.getAllByText("Mercado cerrado / After-hours").length).toBeGreaterThanOrEqual(1);
   });
 
   it("renders a single-point series without NaN or zero-division errors", () => {
@@ -123,24 +180,38 @@ describe("FinancialTimeSeriesChart", () => {
     expect(screen.getByText(/TC CCL Ref:.*1\.000.*ARS\/USD/)).toBeInTheDocument();
   });
 
-  it("falls back to CCL_REFERENCE_RATE when cclRate is invalid or missing", async () => {
-    const user = userEvent.setup();
-    render(
+  it("disables non-native currency toggle without valid cclRate", () => {
+    const { rerender } = render(
       <FinancialTimeSeriesChart
         bars={SAMPLE_BARS}
         activeTicker="GGAL"
         timeframe="1M"
         onTimeframeChange={vi.fn()}
-        quote={makeQuote()}
+        quote={makeQuote({ currency: "ARS" })}
         cclRate={0}
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "USD (CCL)" }));
+    const usdBtn = screen.getByRole("button", { name: "USD (CCL)" });
+    expect(usdBtn).toBeDisabled();
+    expect(usdBtn).toHaveAttribute("title", "Sin tipo de cambio CCL real disponible");
+    expect(screen.getByText("$ 5.200,00")).toBeInTheDocument();
 
-    const expectedUsd = (5200 / CCL_REFERENCE_RATE).toFixed(2).replace(".", ",");
-    expect(screen.getByText(`US$ ${expectedUsd}`)).toBeInTheDocument();
-    expect(screen.getByText(/TC CCL Ref:.*1\.668,8.*ARS\/USD/)).toBeInTheDocument();
+    rerender(
+      <FinancialTimeSeriesChart
+        bars={SAMPLE_BARS}
+        activeTicker="AL30D"
+        timeframe="1M"
+        onTimeframeChange={vi.fn()}
+        quote={makeQuote({ ticker: "AL30D", currency: "USD" })}
+        cclRate={null}
+      />,
+    );
+
+    const arsBtn = screen.getByRole("button", { name: "ARS ($)" });
+    expect(arsBtn).toBeDisabled();
+    expect(arsBtn).toHaveAttribute("title", "Sin tipo de cambio CCL real disponible");
+    expect(screen.getByText("US$ 5.200,00")).toBeInTheDocument();
   });
 
   it("shows crosshair tooltip on mouseMove and hides it on mouseLeave", () => {

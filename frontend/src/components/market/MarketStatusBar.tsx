@@ -16,8 +16,8 @@ interface MarketStatusBarProps {
   isRefreshing?: boolean;
   dataFreshness?: DataFreshness;
   fxDataFreshness?: DataFreshness;
-  cclRate?: number;
-  mepRate?: number;
+  cclRate?: number | null;
+  mepRate?: number | null;
   marketOpenTime?: string;
   marketCloseTime?: string;
 }
@@ -28,8 +28,8 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
   isRefreshing = false,
   dataFreshness,
   fxDataFreshness,
-  cclRate = 1668.0,
-  mepRate = 1581.0,
+  cclRate,
+  mepRate,
   marketOpenTime = "10:30",
   marketCloseTime = "18:00",
 }) => {
@@ -58,8 +58,10 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
   const isDelayed = dataFreshness === "DELAYED";
   const isStale = dataFreshness === "STALE";
   const isFxStale = fxDataFreshness === "STALE";
-  const safeCcl = Number(cclRate) > 0 ? Number(cclRate) : 1668.8;
-  const safeMep = Number(mepRate) > 0 ? Number(mepRate) : 1581.1;
+  const parsedCcl = cclRate !== null && cclRate !== undefined ? Number(cclRate) : Number.NaN;
+  const parsedMep = mepRate !== null && mepRate !== undefined ? Number(mepRate) : Number.NaN;
+  const safeCcl = Number.isFinite(parsedCcl) && parsedCcl > 0 ? parsedCcl : null;
+  const safeMep = Number.isFinite(parsedMep) && parsedMep > 0 ? parsedMep : null;
 
   const feedBadgeStyle = isLive
     ? "bg-slate-950 border-emerald-500/40 text-emerald-300"
@@ -127,22 +129,24 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
         <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs text-slate-300 flex-wrap">
           <span className="text-slate-400">CCL:</span>
           <span className="font-bold text-sky-300">
-            $
-            {safeCcl.toLocaleString("es-AR", {
-              minimumFractionDigits: 1,
-              maximumFractionDigits: 1,
-            })}
+            {safeCcl !== null
+              ? `$${safeCcl.toLocaleString("es-AR", {
+                  minimumFractionDigits: 1,
+                  maximumFractionDigits: 1,
+                })}`
+              : "—"}
           </span>
           <span className="text-slate-600" aria-hidden="true">
             |
           </span>
           <span className="text-slate-400">MEP:</span>
           <span className="font-bold text-emerald-300">
-            $
-            {safeMep.toLocaleString("es-AR", {
-              minimumFractionDigits: 1,
-              maximumFractionDigits: 1,
-            })}
+            {safeMep !== null
+              ? `$${safeMep.toLocaleString("es-AR", {
+                  minimumFractionDigits: 1,
+                  maximumFractionDigits: 1,
+                })}`
+              : "—"}
           </span>
           {isFxStale && (
             <span className="inline-flex items-center gap-1 rounded bg-rose-950 border border-rose-500/60 px-1.5 py-0.5 text-[11px] font-semibold text-rose-100">

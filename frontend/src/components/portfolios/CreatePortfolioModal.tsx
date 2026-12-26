@@ -5,9 +5,11 @@
 
 import { AlertCircle, Briefcase, Coins, DollarSign, Plus, RefreshCw, X } from "lucide-react";
 import type React from "react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useCreatePortfolio } from "@/hooks/usePortfolios";
 import { ApiError, type ValidationErrorDetail } from "@/lib/apiClient";
+import { parseDecimalSafe } from "@/lib/formatters";
+import { createIdempotencyKey } from "@/lib/idempotency";
 import type { InvestorProfile } from "@/types/api";
 
 interface CreatePortfolioModalProps {
@@ -26,6 +28,7 @@ export const CreatePortfolioModal: React.FC<CreatePortfolioModalProps> = ({ isOp
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<ValidationErrorDetail[]>([]);
+  const pendingCreation = useRef<{ signature: string; key: string } | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -62,13 +65,27 @@ export const CreatePortfolioModal: React.FC<CreatePortfolioModalProps> = ({ isOp
       return;
     }
 
+    const signature = [
+      name.trim(),
+      investorProfile,
+      parseDecimalSafe(cashArs),
+      parseDecimalSafe(cashUsd),
+    ].join("|");
+    if (pendingCreation.current?.signature !== signature) {
+      pendingCreation.current = { signature, key: createIdempotencyKey() };
+    }
+
     try {
       await createMutation.mutateAsync({
-        name: name.trim(),
-        investor_profile: investorProfile,
-        cash_balance_ars: cashArs,
-        cash_balance_usd: cashUsd,
+        data: {
+          name: name.trim(),
+          investor_profile: investorProfile,
+          cash_balance_ars: cashArs,
+          cash_balance_usd: cashUsd,
+        },
+        idempotencyKey: pendingCreation.current.key,
       });
+      pendingCreation.current = null;
       onClose();
     } catch (err: unknown) {
       if (err instanceof ApiError) {

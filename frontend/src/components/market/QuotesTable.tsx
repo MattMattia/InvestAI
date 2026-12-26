@@ -17,6 +17,7 @@ interface QuotesTableProps {
   onSelectTicker: (ticker: string) => void;
   onTradeTicker?: (quote: MarketQuote) => void;
   isLoading?: boolean;
+  isOffline?: boolean;
   dataFreshness?: DataFreshness;
 }
 
@@ -26,6 +27,7 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
   onSelectTicker,
   onTradeTicker,
   isLoading = false,
+  isOffline = false,
   dataFreshness,
 }) => {
   const footerFreshnessLabel =
@@ -63,7 +65,7 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
                   </div>
                 </td>
               </tr>
-            ) : quotes.length === 0 ? (
+            ) : isOffline ? null : quotes.length === 0 ? (
               <tr>
                 <td colSpan={8} className="py-12 text-center text-slate-400 font-sans">
                   No se encontraron especies coincidentes con el criterio de búsqueda.
@@ -100,7 +102,7 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
                         >
                           {q.ticker}
                         </button>
-                        {q.data_freshness === "STALE" && (
+                        {(q.data_freshness === "STALE" || q.data_source === "CACHE_FALLBACK") && (
                           <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-rose-950 text-rose-100 border border-rose-500/60">
                             <AlertTriangle
                               className="h-3 w-3 shrink-0 text-rose-200"
@@ -109,7 +111,7 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
                             <span>Desactualizado</span>
                           </span>
                         )}
-                        {q.data_freshness === "DELAYED" && (
+                        {q.data_freshness === "DELAYED" && q.data_source !== "CACHE_FALLBACK" && (
                           <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-950 text-amber-100 border border-amber-500/60">
                             <Clock className="h-3 w-3 shrink-0 text-amber-200" aria-hidden="true" />
                             <span>Demorado</span>
@@ -212,6 +214,20 @@ export const QuotesTable: React.FC<QuotesTableProps> = ({
           </tbody>
         </table>
       </div>
+
+      {!isLoading && isOffline && (
+        <div className="py-10 px-4 text-center">
+          <div
+            role="alert"
+            className="inline-flex items-center gap-2 rounded-xl bg-rose-950 border border-rose-500/70 px-4 py-3 text-xs text-rose-50"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-200" aria-hidden="true" />
+            <span>
+              No se pudo conectar con el servidor de cotizaciones. Sin precios disponibles.
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Table Footer info */}
       <div className="px-4 py-3 border-t border-slate-800 bg-slate-950/40 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-mono">

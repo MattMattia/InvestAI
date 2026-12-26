@@ -43,14 +43,24 @@ export function usePortfolio(id: string): UseQueryResult<Portfolio, Error> {
   });
 }
 
+export interface CreatePortfolioMutationVariables {
+  data: PortfolioCreateInput;
+  idempotencyKey?: string;
+}
+
 /**
  * Hook to create a new investment portfolio and invalidate portfolio lists upon success.
  */
-export function useCreatePortfolio(): UseMutationResult<Portfolio, Error, PortfolioCreateInput> {
+export function useCreatePortfolio(): UseMutationResult<
+  Portfolio,
+  Error,
+  CreatePortfolioMutationVariables
+> {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: (data: PortfolioCreateInput) => portfolioService.createPortfolio(data),
+    mutationFn: ({ data, idempotencyKey }: CreatePortfolioMutationVariables) =>
+      portfolioService.createPortfolio(data, idempotencyKey),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: portfolioKeys.lists() });
     },

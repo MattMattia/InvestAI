@@ -77,6 +77,7 @@ export interface Holding {
   price_unit?: 1 | 100;
   price_freshness?: DataFreshness;
   price_is_real?: boolean;
+  version?: number;
   market_value_native?: number | string;
   total_cost_native?: number | string;
   unrealized_pnl_native?: number | string;
@@ -131,6 +132,7 @@ export interface Portfolio {
   valuation_status?: "OK" | "PARTIAL_STALE" | "FX_UNAVAILABLE";
   holdings_count?: number;
   holdings?: Holding[];
+  version?: number;
   created_at?: string;
   updated_at?: string;
 }
@@ -247,6 +249,9 @@ export interface RebalanceSimulationResult {
   available_cash?: number;
   is_liquidity_sufficient?: boolean;
   liquidity_warning?: string | null;
+  is_simulated_data?: boolean;
+  returns_source?: string;
+  simulation_notice?: string | null;
 }
 
 export interface RiskAuditSnapshot {
@@ -372,6 +377,7 @@ export interface MarketQuote {
   volume_shares?: number;
   volume_amount?: number;
   updated_at: string;
+  data_source?: string;
   data_freshness?: DataFreshness;
   last_real_update_at?: string | null;
 }

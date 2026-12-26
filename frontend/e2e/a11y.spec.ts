@@ -136,7 +136,7 @@ function buildLiveQuotesPayload(overrides: Record<string, unknown>) {
       ],
       ccl_rate: 1600,
       mep_rate: 1550,
-      data_source: "YAHOO_BCBA_LIVE_5S",
+      data_source: "YAHOO_LIVE",
       updated_at: "2026-01-02T15:00:00Z",
       stale_after_seconds: 300,
       delayed_after_seconds: 60,

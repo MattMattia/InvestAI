@@ -1,7 +1,9 @@
+import { QueryClient } from "@tanstack/react-query";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { OrderExecutionModal } from "@/components/orders/OrderExecutionModal";
+import { marketKeys, orderKeys } from "@/lib/queryKeys";
 import { type LiveMarketFeedPayload, marketService } from "@/services/marketService";
 import { orderService } from "@/services/orderService";
 import { portfolioService } from "@/services/portfolioService";
@@ -71,7 +73,7 @@ function makeFeed(
     quotes,
     ccl_rate: 1750,
     mep_rate: 1700,
-    data_source: "YAHOO_BCBA_LIVE_5S",
+    data_source: "YAHOO_LIVE",
     updated_at: "2026-12-23T15:00:00Z",
     is_market_open: true,
     data_freshness: "LIVE",
@@ -655,4 +657,117 @@ describe("OrderExecutionModal", () => {
       expect(mockedCreateOrder).not.toHaveBeenCalled();
     },
   );
+
+  it("Criterion 2: marks cached quote STALE and blocks MARKET order when backend goes down", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(
+      marketKeys.quotes("ALL"),
+      makeFeed([makeQuote({ ticker: "GGAL", last_price: 5600, data_freshness: "LIVE" })]),
+    );
+    mockedGetLiveMarketFeed.mockResolvedValueOnce(
+      makeFeed([], {
+        data_source: "CACHE_FALLBACK",
+        ccl_rate: null,
+        mep_rate: null,
+        data_freshness: "STALE",
+        fx_data_freshness: "STALE",
+        last_real_update_at: null,
+        fx_last_real_update_at: null,
+      }),
+    );
+
+    renderWithProviders(
+      <OrderExecutionModal
+        isOpen
+        onClose={vi.fn()}
+        initialTicker="GGAL"
+        initialPortfolioId={basePortfolio.id}
+      />,
+      { queryClient },
+    );
+
+    expect(
+      await screen.findByText(
+        "Orden a mercado bloqueada: GGAL no tiene cotización real vigente en el servidor.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Cotización desactualizada")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Confirmar Compra/ })).toBeDisabled();
+    const updatedFeed = queryClient.getQueryData<LiveMarketFeedPayload>(marketKeys.quotes("ALL"));
+    expect(updatedFeed?.data_freshness).toBe("STALE");
+    expect(updatedFeed?.quotes[0]?.data_freshness).toBe("STALE");
+  });
+
+  it("Criterion 7: reuses idempotency_key on createOrder retry, invalidates orderKeys.all on error, and rotates on change or after success", async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const order = executedOrder("BUY");
+    mockedCreateOrder
+      .mockRejectedValueOnce(new Error("Network error"))
+      .mockResolvedValueOnce({ ...order, status: "CREATED" });
+    mockedExecuteOrder.mockResolvedValueOnce(order);
+
+    const { unmount } = renderWithProviders(
+      <OrderExecutionModal
+        isOpen
+        onClose={vi.fn()}
+        initialTicker="GGAL"
+        initialPortfolioId={basePortfolio.id}
+      />,
+      { queryClient },
+    );
+
+    const submitBtn = await screen.findByRole("button", { name: /Confirmar Compra/ });
+    await user.click(submitBtn);
+    expect(
+      await screen.findByText(/Error al despachar la orden a BYMA|Network error/),
+    ).toBeInTheDocument();
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: orderKeys.all });
+
+    // Retry without changing fields -> same idempotency_key
+    await user.click(screen.getByRole("button", { name: /Confirmar Compra/ }));
+    await waitFor(() => expect(mockedCreateOrder).toHaveBeenCalledTimes(2));
+
+    const firstKey = mockedCreateOrder.mock.calls[0]?.[0].idempotency_key;
+    const retryKey = mockedCreateOrder.mock.calls[1]?.[0].idempotency_key;
+    expect(firstKey).toBeTruthy();
+    expect(retryKey).toBe(firstKey);
+    expect(await screen.findByText("Orden Ejecutada y Liquidada en Cartera")).toBeInTheDocument();
+    unmount();
+
+    // Change a field after a failed attempt -> different idempotency_key
+    mockedCreateOrder
+      .mockRejectedValueOnce(new Error("Timeout"))
+      .mockResolvedValueOnce({ ...order, status: "CREATED" });
+    mockedExecuteOrder.mockResolvedValueOnce(order);
+
+    renderWithProviders(
+      <OrderExecutionModal
+        isOpen
+        onClose={vi.fn()}
+        initialTicker="GGAL"
+        initialPortfolioId={basePortfolio.id}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /Confirmar Compra/ }));
+    expect(await screen.findByText(/Timeout|Error al despachar/)).toBeInTheDocument();
+
+    const qtyInput = screen.getByLabelText("Cantidad (Nominal):");
+    await user.clear(qtyInput);
+    await user.type(qtyInput, "5");
+    await user.click(screen.getByRole("button", { name: /Confirmar Compra/ }));
+    await waitFor(() => expect(mockedCreateOrder).toHaveBeenCalledTimes(4));
+
+    const thirdKey = mockedCreateOrder.mock.calls[2]?.[0].idempotency_key;
+    const changedFieldKey = mockedCreateOrder.mock.calls[3]?.[0].idempotency_key;
+    expect(thirdKey).toBeTruthy();
+    expect(changedFieldKey).toBeTruthy();
+    expect(changedFieldKey).not.toBe(thirdKey);
+    expect(thirdKey).not.toBe(firstKey);
+  });
 });

@@ -22,7 +22,7 @@ import {
   X,
 } from "lucide-react";
 import type React from "react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { PriceFreshnessBadge } from "@/components/market/PriceFreshnessBadge";
 import { useAuth } from "@/hooks/useAuth";
 import { usePortfolio, usePortfolios } from "@/hooks/usePortfolios";
@@ -33,8 +33,9 @@ import {
   inferAssetNativeCurrency,
   parseDecimalSafe,
 } from "@/lib/formatters";
+import { createIdempotencyKey } from "@/lib/idempotency";
+import { fetchMarketFeed } from "@/lib/marketFeed";
 import { marketKeys, orderKeys, portfolioKeys } from "@/lib/queryKeys";
-import { marketService } from "@/services/marketService";
 import { orderService } from "@/services/orderService";
 import type { CreateOrderPayload, MarketQuote, OrderRecord, Portfolio } from "@/types/api";
 
@@ -105,7 +106,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
     isError: isFeedError,
   } = useQuery({
     queryKey: marketKeys.quotes("ALL"),
-    queryFn: () => marketService.getLiveMarketFeed("ALL", false),
+    queryFn: () => fetchMarketFeed(queryClient, false),
     enabled: isOpen,
     refetchOnMount: "always",
   });
@@ -135,6 +136,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   const [successOrder, setSuccessOrder] = useState<OrderRecord | null>(null);
   const [createdPendingOrder, setCreatedPendingOrder] = useState<OrderRecord | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const pendingOrder = useRef<{ signature: string; key: string } | null>(null);
 
   // Fetch full portfolio detail (including holdings array) for the selected portfolio
   const resolvedPortfolioId = selectedPortfolioId || initialPortfolioId || portfolios[0]?.id || "";
@@ -339,6 +341,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
       shouldExecute: boolean;
     }): Promise<{ order: OrderRecord; executeError?: unknown; createdOnly?: boolean }> => {
       const created = await orderService.createOrder(payload);
+      pendingOrder.current = null;
       if (!shouldExecute) {
         return { order: created };
       }
@@ -369,6 +372,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
       }
     },
     onError: (err: unknown) => {
+      void queryClient.invalidateQueries({ queryKey: orderKeys.all });
       setSubmitError(extractErrorMessage(err, "Error al despachar la orden a BYMA."));
     },
   });
@@ -401,6 +405,19 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
       return;
     }
 
+    const signature = [
+      activePortfolio.id,
+      selectedTicker,
+      side,
+      orderType,
+      quantity,
+      orderType === "LIMIT" ? limitPriceInput : "",
+      justification.trim(),
+    ].join("|");
+    if (pendingOrder.current?.signature !== signature) {
+      pendingOrder.current = { signature, key: createIdempotencyKey() };
+    }
+
     setSubmitError(null);
     orderMutation.mutate({
       payload: {
@@ -412,6 +429,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
         price: orderType === "MARKET" ? null : limitPriceInput,
         currency,
         justification: justification.trim() || undefined,
+        idempotency_key: pendingOrder.current.key,
       },
       shouldExecute: effectiveAutoExecute,
     });

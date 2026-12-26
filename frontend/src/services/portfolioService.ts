@@ -5,6 +5,7 @@
 
 import { apiClient } from "@/lib/apiClient";
 import { parseDecimalSafe } from "@/lib/formatters";
+import { createIdempotencyKey } from "@/lib/idempotency";
 import type {
   APIResponse,
   AssetFundamentalQuantMetrics,
@@ -49,6 +50,9 @@ interface BackendRebalancePlan {
   available_cash: DecimalField;
   is_liquidity_sufficient: boolean;
   liquidity_warning?: string | null;
+  returns_source?: string;
+  is_simulated_data?: boolean;
+  simulation_notice?: string | null;
 }
 
 export const portfolioService = {
@@ -91,7 +95,8 @@ export const portfolioService = {
    * Creates a new investment portfolio.
    * Sanitizes and parses cash balances into numeric floats expected by FastAPI PortfolioCreate.
    */
-  async createPortfolio(data: PortfolioCreateInput): Promise<Portfolio> {
+  async createPortfolio(data: PortfolioCreateInput, idempotencyKey?: string): Promise<Portfolio> {
+    const key = idempotencyKey || createIdempotencyKey();
     const payload = {
       name: data.name.trim(),
       investor_profile: (data.investor_profile || "MODERATE").toString().toUpperCase(),
@@ -112,6 +117,7 @@ export const portfolioService = {
     const response = await apiClient.post<Portfolio | APIResponse<Portfolio>>(
       "/portfolios",
       payload,
+      { headers: { "Idempotency-Key": key } },
     );
 
     const resData = response.data;
@@ -211,6 +217,13 @@ export const portfolioService = {
       available_cash: availableCash,
       is_liquidity_sufficient: plan.is_liquidity_sufficient,
       liquidity_warning: plan.liquidity_warning,
+      ...(plan.returns_source !== undefined ? { returns_source: plan.returns_source } : {}),
+      ...(typeof plan.is_simulated_data === "boolean"
+        ? { is_simulated_data: plan.is_simulated_data }
+        : {}),
+      ...(plan.simulation_notice !== undefined
+        ? { simulation_notice: plan.simulation_notice }
+        : {}),
     };
   },
 

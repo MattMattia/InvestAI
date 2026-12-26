@@ -83,7 +83,7 @@ class FakeWebSocket {
 
 function makeRestFeed(): LiveMarketFeedPayload {
   return {
-    data_source: "YAHOO_BCBA_LIVE_5S",
+    data_source: "YAHOO_LIVE",
     ccl_rate: 1650,
     mep_rate: 1580,
     updated_at: "2026-12-21T14:00:00Z",
@@ -696,5 +696,80 @@ describe("useMarketStream & close code policy", () => {
 
     expect(FakeWebSocket.instances).toHaveLength(2);
     expect(result.current.transport).toBe("polling");
+  });
+
+  it("enforces per-quote observed_at comparison against GET cache and switches to ws (OBS-G1-14b)", async () => {
+    const client = new QueryClient();
+    const restFeed = makeRestFeed();
+    restFeed.updated_at = "2026-12-26T15:02:00Z";
+    restFeed.last_real_update_at = "2026-12-26T15:01:00Z";
+    restFeed.quotes[0] = {
+      ...restFeed.quotes[0],
+      last_price: 5700,
+      data_source: "YAHOO_LIVE",
+      data_freshness: "LIVE",
+      last_real_update_at: "2026-12-26T15:01:00Z",
+    };
+    client.setQueryData(marketKeys.quotes("ALL"), restFeed);
+
+    const { result } = renderStream(client);
+    const ws = FakeWebSocket.instances[0];
+
+    await act(async () => {
+      ws.emitOpen();
+      ws.emitMessage({ v: 1, type: "auth.ok", data: { exp: "2026-12-26T16:00:00Z" } });
+      // Older observed_at (15:00:20Z) despite later generated_at (15:02:10Z) -> keeps 5700, transport -> ws
+      const olderObsFrame = makeSnapshotFrame("2026-12-26T15:02:10Z", 5650);
+      olderObsFrame.data.real_prices.GGAL.observed_at = "2026-12-26T15:00:20Z";
+      olderObsFrame.data.freshness.last_real_update_at = "2026-12-26T15:00:20Z";
+      ws.emitMessage(olderObsFrame);
+      await flushMicrotasks();
+    });
+
+    expect(result.current.transport).toBe("ws");
+    expect(
+      client
+        .getQueryData<LiveMarketFeedPayload>(marketKeys.quotes("ALL"))
+        ?.quotes.find((q) => q.ticker === "GGAL")?.last_price,
+    ).toBe(5700);
+
+    // Newer observed_at (15:01:10Z) even though generated_at (15:01:50Z) is earlier than GET updated_at (15:02:00Z)
+    //Wait: use newer generated_at than lastGeneratedAt? No, check first frame case or monotonic generated_at:
+    // Criterion 3 also tests first WS snapshot with generated_at < GET updated_at!
+  });
+
+  it("applies a WS snapshot with newer observed_at even when generated_at is earlier than GET updated_at", async () => {
+    const client = new QueryClient();
+    const restFeed = makeRestFeed();
+    restFeed.updated_at = "2026-12-26T15:02:00Z";
+    restFeed.last_real_update_at = "2026-12-26T15:01:00Z";
+    restFeed.quotes[0] = {
+      ...restFeed.quotes[0],
+      last_price: 5700,
+      data_source: "YAHOO_LIVE",
+      data_freshness: "LIVE",
+      last_real_update_at: "2026-12-26T15:01:00Z",
+    };
+    client.setQueryData(marketKeys.quotes("ALL"), restFeed);
+
+    const { result } = renderStream(client);
+    const ws = FakeWebSocket.instances[0];
+
+    await act(async () => {
+      ws.emitOpen();
+      ws.emitMessage({ v: 1, type: "auth.ok", data: { exp: "2026-12-26T16:00:00Z" } });
+      const newerObsFrame = makeSnapshotFrame("2026-12-26T15:01:50Z", 5710);
+      newerObsFrame.data.real_prices.GGAL.observed_at = "2026-12-26T15:01:10Z";
+      newerObsFrame.data.freshness.last_real_update_at = "2026-12-26T15:01:10Z";
+      ws.emitMessage(newerObsFrame);
+      await flushMicrotasks();
+    });
+
+    expect(result.current.transport).toBe("ws");
+    expect(
+      client
+        .getQueryData<LiveMarketFeedPayload>(marketKeys.quotes("ALL"))
+        ?.quotes.find((q) => q.ticker === "GGAL")?.last_price,
+    ).toBe(5710);
   });
 });

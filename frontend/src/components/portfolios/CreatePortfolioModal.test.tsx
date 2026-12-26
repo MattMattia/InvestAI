@@ -69,12 +69,15 @@ describe("CreatePortfolioModal", () => {
     await user.click(screen.getByRole("button", { name: "Crear Portafolio" }));
 
     await waitFor(() => {
-      expect(mockedCreatePortfolio).toHaveBeenCalledWith({
-        name: "Tesorería Mixta",
-        investor_profile: "MODERATE",
-        cash_balance_ars: "250000",
-        cash_balance_usd: "1200",
-      });
+      expect(mockedCreatePortfolio).toHaveBeenCalledWith(
+        {
+          name: "Tesorería Mixta",
+          investor_profile: "MODERATE",
+          cash_balance_ars: "250000",
+          cash_balance_usd: "1200",
+        },
+        expect.any(String),
+      );
     });
   });
 
@@ -94,6 +97,7 @@ describe("CreatePortfolioModal", () => {
           name: "Crecimiento",
           investor_profile: "AGGRESSIVE",
         }),
+        expect.any(String),
       );
     });
   });
@@ -158,5 +162,62 @@ describe("CreatePortfolioModal", () => {
       screen.queryByText("Por favor ingrese un nombre para la cartera."),
     ).not.toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Cerrar modal" })).toHaveLength(2);
+  });
+
+  it("Criterion 7: reuses Idempotency-Key on retry after failure, rotates on field change or after success", async () => {
+    const user = userEvent.setup();
+    mockedCreatePortfolio
+      .mockRejectedValueOnce(new ApiError("Network error", 0))
+      .mockResolvedValueOnce(createdPortfolio)
+      .mockResolvedValueOnce(createdPortfolio);
+
+    const { rerender } = renderWithProviders(<CreatePortfolioModal isOpen onClose={vi.fn()} />);
+
+    await user.type(screen.getByLabelText("Nombre de la Cartera *"), "Cartera Retry");
+    await user.click(screen.getByRole("button", { name: "Crear Portafolio" }));
+    expect(await screen.findByText("Network error")).toBeInTheDocument();
+
+    // Retry without changes -> same key
+    await user.click(screen.getByRole("button", { name: "Crear Portafolio" }));
+    await waitFor(() => expect(mockedCreatePortfolio).toHaveBeenCalledTimes(2));
+
+    const firstKey = mockedCreatePortfolio.mock.calls[0]?.[1];
+    const retryKey = mockedCreatePortfolio.mock.calls[1]?.[1];
+    expect(firstKey).toBeTruthy();
+    expect(retryKey).toBe(firstKey);
+
+    // Reopen after confirmed creation -> new key
+    rerender(<CreatePortfolioModal isOpen={false} onClose={vi.fn()} />);
+    rerender(<CreatePortfolioModal isOpen onClose={vi.fn()} />);
+    await user.type(screen.getByLabelText("Nombre de la Cartera *"), "Cartera Retry");
+    await user.click(screen.getByRole("button", { name: "Crear Portafolio" }));
+    await waitFor(() => expect(mockedCreatePortfolio).toHaveBeenCalledTimes(3));
+
+    const afterSuccessKey = mockedCreatePortfolio.mock.calls[2]?.[1];
+    expect(afterSuccessKey).toBeTruthy();
+    expect(afterSuccessKey).not.toBe(firstKey);
+  });
+
+  it("Criterion 7: rotates Idempotency-Key when a field changes after a failed attempt", async () => {
+    const user = userEvent.setup();
+    mockedCreatePortfolio
+      .mockRejectedValueOnce(new ApiError("Timeout", 0))
+      .mockResolvedValueOnce(createdPortfolio);
+
+    renderWithProviders(<CreatePortfolioModal isOpen onClose={vi.fn()} />);
+
+    await user.type(screen.getByLabelText("Nombre de la Cartera *"), "Cartera A");
+    await user.click(screen.getByRole("button", { name: "Crear Portafolio" }));
+    expect(await screen.findByText("Timeout")).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Nombre de la Cartera *"), "2");
+    await user.click(screen.getByRole("button", { name: "Crear Portafolio" }));
+    await waitFor(() => expect(mockedCreatePortfolio).toHaveBeenCalledTimes(2));
+
+    const firstKey = mockedCreatePortfolio.mock.calls[0]?.[1];
+    const modifiedKey = mockedCreatePortfolio.mock.calls[1]?.[1];
+    expect(firstKey).toBeTruthy();
+    expect(modifiedKey).toBeTruthy();
+    expect(modifiedKey).not.toBe(firstKey);
   });
 });

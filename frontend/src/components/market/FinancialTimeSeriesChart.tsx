@@ -9,7 +9,7 @@
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatMoney, formatSignedPercent } from "@/lib/formatters";
-import { CCL_REFERENCE_RATE, type HistoricalBarExtended } from "@/services/marketService";
+import type { HistoricalBarExtended } from "@/services/marketService";
 import type { HistoricalBar, MarketQuote } from "@/types/api";
 
 export type ChartTimeframe = "1D" | "1W" | "1M" | "1Y";
@@ -21,9 +21,10 @@ interface FinancialTimeSeriesChartProps {
   timeframe: ChartTimeframe;
   onTimeframeChange: (tf: ChartTimeframe) => void;
   quote?: MarketQuote;
-  cclRate?: number;
+  cclRate?: number | null;
   marketOpenTime?: string;
   marketCloseTime?: string;
+  isHistoryError?: boolean;
 }
 
 const TIMEFRAME_LABELS: { id: ChartTimeframe; label: string }[] = [
@@ -59,19 +60,17 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
   cclRate,
   marketOpenTime = "10:30",
   marketCloseTime = "18:00",
+  isHistoryError = false,
 }) => {
   const svgRef = useRef<SVGSVGElement>(null);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const nativeCurrency: ChartCurrencyMode = quote?.currency === "USD" ? "USD" : "ARS";
   const [displayCurrency, setDisplayCurrency] = useState<ChartCurrencyMode>(nativeCurrency);
 
-  // Fallback-immune CCL exchange rate
-  const safeCclRate =
-    typeof cclRate === "number" && Number.isFinite(cclRate) && cclRate > 0
-      ? cclRate
-      : Number(cclRate) > 0
-        ? Number(cclRate)
-        : CCL_REFERENCE_RATE;
+  const parsedCcl = cclRate !== null && cclRate !== undefined ? Number(cclRate) : Number.NaN;
+  const safeCclRate = Number.isFinite(parsedCcl) && parsedCcl > 0 ? parsedCcl : null;
+  const effectiveDisplayCurrency =
+    safeCclRate !== null || displayCurrency === nativeCurrency ? displayCurrency : nativeCurrency;
 
   // Sync default display currency when user selects an instrument with a different native currency
   // biome-ignore lint/correctness/useExhaustiveDependencies: activeTicker is an intentional trigger to reset hover/currency when the instrument changes
@@ -79,6 +78,12 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
     setDisplayCurrency(nativeCurrency);
     setHoverIndex(null);
   }, [activeTicker, nativeCurrency]);
+
+  useEffect(() => {
+    if (safeCclRate === null && displayCurrency !== nativeCurrency) {
+      setDisplayCurrency(nativeCurrency);
+    }
+  }, [safeCclRate, displayCurrency, nativeCurrency]);
 
   // SVG dimensions
   const viewWidth = 800;
@@ -93,12 +98,12 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
 
   // Currency conversion factor between native quote currency and selected chart currency
   const fxFactor = useMemo(() => {
-    if (displayCurrency === nativeCurrency) return 1.0;
-    if (nativeCurrency === "ARS" && displayCurrency === "USD") {
+    if (effectiveDisplayCurrency === nativeCurrency || safeCclRate === null) return 1.0;
+    if (nativeCurrency === "ARS" && effectiveDisplayCurrency === "USD") {
       return 1.0 / safeCclRate;
     }
     return safeCclRate;
-  }, [displayCurrency, nativeCurrency, safeCclRate]);
+  }, [effectiveDisplayCurrency, nativeCurrency, safeCclRate]);
 
   // Sanitize and convert bars with absolute immunity against NaN and zero division
   const convertedBars = useMemo(() => {
@@ -267,14 +272,17 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
   const activePoint = hoverIndex !== null && points[hoverIndex] ? points[hoverIndex] : null;
   const activeBar = activePoint ? activePoint.bar : convertedBars[convertedBars.length - 1] || null;
 
-  // The header shows the live quote; bar closes only while hovering or without a quote.
-  const quotePrice = Number(quote?.last_price) * fxFactor;
+  // The header shows the live quote (never a CACHE_FALLBACK seed); bar closes only while hovering or without a quote.
+  const hasRealQuotePrice = Boolean(quote && quote.data_source !== "CACHE_FALLBACK");
+  const quotePrice = hasRealQuotePrice ? Number(quote?.last_price) * fxFactor : Number.NaN;
   const headerPrice =
     !activePoint && Number.isFinite(quotePrice) && quotePrice > 0 ? quotePrice : activeBar?.close;
 
   const periodChange = firstPrice > 0 ? (lastPrice - firstPrice) / firstPrice : 0;
   const periodMetrics = formatSignedPercent(periodChange);
   const isIntradiary = timeframe === "1D";
+  const isArsDisabled = safeCclRate === null && nativeCurrency !== "ARS";
+  const isUsdDisabled = safeCclRate === null && nativeCurrency !== "USD";
 
   return (
     <div className="w-full rounded-2xl bg-slate-900 border border-slate-800 p-5 shadow-xl space-y-4">
@@ -293,7 +301,7 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
             <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
               {quote?.asset_type || "BYMA"}
             </span>
-            {displayCurrency !== nativeCurrency && (
+            {effectiveDisplayCurrency !== nativeCurrency && safeCclRate !== null && (
               <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
                 TC CCL Ref: $
                 {safeCclRate.toLocaleString("es-AR", {
@@ -308,7 +316,7 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
           {headerPrice !== undefined && (
             <div className="flex items-center gap-3 mt-1 font-mono">
               <span className="text-xl font-bold text-slate-100 tabular-nums">
-                {formatMoney(headerPrice, displayCurrency)}
+                {formatMoney(headerPrice, effectiveDisplayCurrency)}
               </span>
               {points.length > 0 && (
                 <span
@@ -335,7 +343,7 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-amber-500 inline-block" />
-                <span>Mercado Cerrado / After-Hours (Tick Continuo 5s)</span>
+                <span>Mercado cerrado / After-hours</span>
               </div>
             </div>
           )}
@@ -350,25 +358,35 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
           >
             <button
               type="button"
+              disabled={isArsDisabled}
               onClick={() => setDisplayCurrency("ARS")}
-              className={`px-2.5 py-1 rounded-lg text-xs font-mono font-semibold transition-all cursor-pointer ${
-                displayCurrency === "ARS"
-                  ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 shadow-sm"
-                  : "text-slate-400 hover:text-slate-200"
+              className={`px-2.5 py-1 rounded-lg text-xs font-mono font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
+                effectiveDisplayCurrency === "ARS"
+                  ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 shadow-sm cursor-pointer"
+                  : "text-slate-400 hover:text-slate-200 cursor-pointer"
               }`}
-              title="Visualizar serie histórica en Pesos Argentinos (ARS)"
+              title={
+                isArsDisabled
+                  ? "Sin tipo de cambio CCL real disponible"
+                  : "Visualizar serie histórica en Pesos Argentinos (ARS)"
+              }
             >
               ARS ($)
             </button>
             <button
               type="button"
+              disabled={isUsdDisabled}
               onClick={() => setDisplayCurrency("USD")}
-              className={`px-2.5 py-1 rounded-lg text-xs font-mono font-semibold transition-all cursor-pointer ${
-                displayCurrency === "USD"
-                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/30 shadow-sm"
-                  : "text-slate-400 hover:text-slate-200"
+              className={`px-2.5 py-1 rounded-lg text-xs font-mono font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
+                effectiveDisplayCurrency === "USD"
+                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/30 shadow-sm cursor-pointer"
+                  : "text-slate-400 hover:text-slate-200 cursor-pointer"
               }`}
-              title={`Visualizar serie histórica en Dólar CCL ($${safeCclRate.toFixed(1)} ARS/USD)`}
+              title={
+                isUsdDisabled
+                  ? "Sin tipo de cambio CCL real disponible"
+                  : `Visualizar serie histórica en Dólar CCL ($${safeCclRate?.toFixed(1) ?? "—"} ARS/USD)`
+              }
             >
               USD (CCL)
             </button>
@@ -396,10 +414,27 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
 
       {/* SVG Canvas Area */}
       {convertedBars.length === 0 ? (
-        <div className="h-64 flex flex-col items-center justify-center text-slate-400 text-xs font-mono space-y-2">
-          <span>No existen registros de cotizaciones históricas para {activeTicker}.</span>
-          <span className="text-slate-500">Seleccione otra especie o verifique el rango.</span>
-        </div>
+        isHistoryError ? (
+          <div
+            role="alert"
+            className="h-64 flex flex-col items-center justify-center text-rose-300 text-xs font-mono text-center px-4"
+          >
+            <span>
+              No se pudo cargar el historial de {activeTicker}. Verifique la conexión con el
+              servidor.
+            </span>
+          </div>
+        ) : (
+          <div
+            role="status"
+            className="h-64 flex flex-col items-center justify-center text-slate-400 text-xs font-mono text-center px-4"
+          >
+            <span>
+              Sin datos históricos reales disponibles para {activeTicker} en el período {timeframe}.
+              No se muestran series simuladas.
+            </span>
+          </div>
+        )
       ) : (
         <div className="relative w-full overflow-hidden select-none">
           <svg
@@ -444,7 +479,7 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
                   fontFamily="monospace"
                   textAnchor="start"
                 >
-                  {displayCurrency === "USD"
+                  {effectiveDisplayCurrency === "USD"
                     ? `US$${tick.val.toFixed(2)}`
                     : `$${tick.val.toFixed(2)}`}
                 </text>
@@ -507,7 +542,7 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
                     fontWeight="bold"
                     textAnchor="middle"
                   >
-                    CIERRE {marketCloseTime} → AFTER-HOURS (5s)
+                    Mercado cerrado / After-hours
                   </text>
                 </g>
               </g>
@@ -675,7 +710,7 @@ export const FinancialTimeSeriesChart: React.FC<FinancialTimeSeriesChartProps> =
               <div className="flex justify-between gap-4">
                 <span className="text-slate-400">Cierre:</span>
                 <span className="font-bold text-white tabular-nums">
-                  {formatMoney(activeBar.close, displayCurrency)}
+                  {formatMoney(activeBar.close, effectiveDisplayCurrency)}
                 </span>
               </div>
               <div className="flex justify-between gap-4">

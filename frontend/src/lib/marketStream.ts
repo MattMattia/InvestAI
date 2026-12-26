@@ -174,12 +174,78 @@ export function isNewerSnapshot(candidateIso: string, previousIso: string | null
 export function isRealFeedPayload(
   payload: LiveMarketFeedPayload | undefined,
 ): payload is LiveMarketFeedPayload {
-  return Boolean(payload && payload.data_source !== "CACHE_FALLBACK" && payload.quotes.length > 0);
+  return Boolean(
+    payload &&
+      payload.data_source !== "CACHE_FALLBACK" &&
+      payload.quotes.some((q) => q.data_source !== "CACHE_FALLBACK"),
+  );
+}
+
+function isAtLeastAsRecent(
+  candidateIso: string | null | undefined,
+  prevIso: string | null | undefined,
+): boolean {
+  if (!candidateIso) return false;
+  const candidateMs = Date.parse(candidateIso);
+  if (Number.isNaN(candidateMs)) return false;
+  if (!prevIso) return true;
+  const prevMs = Date.parse(prevIso);
+  if (Number.isNaN(prevMs)) return true;
+  return candidateMs >= prevMs;
+}
+
+function maxIsoTimestamp(a: string, b: string): string {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isNaN(aMs)) return b;
+  if (Number.isNaN(bMs)) return a;
+  return aMs >= bMs ? a : b;
+}
+
+function computeQuoteFreshness(
+  generatedAtIso: string,
+  observedAtIso: string,
+  delayedAfterSeconds: number,
+  staleAfterSeconds: number,
+): DataFreshness {
+  const generatedMs = Date.parse(generatedAtIso);
+  const observedMs = Date.parse(observedAtIso);
+  if (Number.isNaN(generatedMs) || Number.isNaN(observedMs)) {
+    return "STALE";
+  }
+  const ageSeconds = Math.max(0, (generatedMs - observedMs) / 1000);
+  if (ageSeconds <= delayedAfterSeconds) {
+    return "LIVE";
+  }
+  if (ageSeconds <= staleAfterSeconds) {
+    return "DELAYED";
+  }
+  return "STALE";
+}
+
+function deriveRootDataSource(quotes: MarketQuote[], prevRootSource: string): string {
+  const realSources = new Set(
+    quotes
+      .map((q) => q.data_source)
+      .filter((source): source is string => Boolean(source) && source !== "CACHE_FALLBACK"),
+  );
+  if (realSources.size > 1) {
+    return "MULTI_SOURCE_LIVE";
+  }
+  if (realSources.size === 1) {
+    return Array.from(realSources)[0];
+  }
+  // Preserve legacy mocks that omit per-quote data_source while declaring a live root source.
+  if (quotes.some((q) => q.data_source === undefined) && prevRootSource !== "CACHE_FALLBACK") {
+    return prevRootSource;
+  }
+  return "CACHE_FALLBACK";
 }
 
 /**
  * Merges a partial WebSocket market snapshot over an existing REST feed payload.
- * Never replaces the full universe: tickers absent from the snapshot stay intact.
+ * Never replaces the full universe: tickers absent from the snapshot stay intact,
+ * and per-quote / FX / root freshness updates only when observed timestamps do not regress.
  */
 export function mergeMarketSnapshot(
   prev: LiveMarketFeedPayload,
@@ -187,7 +253,11 @@ export function mergeMarketSnapshot(
 ): LiveMarketFeedPayload {
   const mergedQuotes = prev.quotes.map((quote) => {
     const snapQuote = snapshot.quotes[quote.ticker];
-    if (!snapQuote) return quote;
+    const realPrice = snapshot.real_prices[quote.ticker];
+    const observedAt = realPrice?.observed_at;
+    if (!snapQuote || !isAtLeastAsRecent(observedAt, quote.last_real_update_at)) {
+      return quote;
+    }
 
     const basePrice = Number(snapQuote.base_price);
     const lastPrice = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : quote.last_price;
@@ -204,7 +274,17 @@ export function mergeMarketSnapshot(
       quote.low_price !== undefined && quote.low_price > 0
         ? Math.min(quote.low_price, lastPrice)
         : lastPrice;
-    const observedAt = snapshot.real_prices[quote.ticker]?.observed_at;
+
+    const quoteFreshness = computeQuoteFreshness(
+      snapshot.generated_at,
+      observedAt as string,
+      snapshot.freshness.delayed_after_seconds,
+      snapshot.freshness.stale_after_seconds,
+    );
+    const nextSource =
+      typeof realPrice?.source === "string" && realPrice.source.trim()
+        ? realPrice.source.trim()
+        : quote.data_source;
 
     return {
       ...quote,
@@ -215,29 +295,55 @@ export function mergeMarketSnapshot(
       high_price: highPrice,
       low_price: lowPrice,
       updated_at: snapshot.generated_at,
-      ...(observedAt !== undefined ? { last_real_update_at: observedAt } : {}),
+      last_real_update_at: observedAt as string,
+      data_freshness: quoteFreshness,
+      ...(nextSource ? { data_source: nextSource } : {}),
     };
   });
 
-  const cclRate =
-    Number.isFinite(snapshot.fx.ccl) && snapshot.fx.ccl > 0 ? snapshot.fx.ccl : prev.ccl_rate;
-  const mepRate =
-    Number.isFinite(snapshot.fx.mep) && snapshot.fx.mep > 0 ? snapshot.fx.mep : prev.mep_rate;
+  const shouldUpdateFx = isAtLeastAsRecent(
+    snapshot.freshness.fx_last_real_update_at,
+    prev.fx_last_real_update_at,
+  );
+  const cclRate = shouldUpdateFx
+    ? Number.isFinite(snapshot.fx.ccl) && snapshot.fx.ccl > 0
+      ? snapshot.fx.ccl
+      : null
+    : prev.ccl_rate;
+  const mepRate = shouldUpdateFx
+    ? Number.isFinite(snapshot.fx.mep) && snapshot.fx.mep > 0
+      ? snapshot.fx.mep
+      : null
+    : prev.mep_rate;
+
+  const shouldUpdateRootFreshness = isAtLeastAsRecent(
+    snapshot.freshness.last_real_update_at,
+    prev.last_real_update_at,
+  );
 
   return {
     ...prev,
     quotes: mergedQuotes,
+    data_source: deriveRootDataSource(mergedQuotes, prev.data_source),
     ccl_rate: cclRate,
     mep_rate: mepRate,
-    updated_at: snapshot.generated_at,
-    data_freshness: snapshot.freshness.data_freshness,
-    last_real_update_at: snapshot.freshness.last_real_update_at,
-    stale_after_seconds: snapshot.freshness.stale_after_seconds,
-    delayed_after_seconds: snapshot.freshness.delayed_after_seconds,
-    age_seconds: snapshot.freshness.age_seconds,
-    received_at: snapshot.received_at,
-    fx_data_freshness: snapshot.freshness.fx_data_freshness,
-    fx_last_real_update_at: snapshot.freshness.fx_last_real_update_at,
+    updated_at: maxIsoTimestamp(prev.updated_at, snapshot.generated_at),
+    ...(shouldUpdateRootFreshness
+      ? {
+          data_freshness: snapshot.freshness.data_freshness,
+          last_real_update_at: snapshot.freshness.last_real_update_at,
+          stale_after_seconds: snapshot.freshness.stale_after_seconds,
+          delayed_after_seconds: snapshot.freshness.delayed_after_seconds,
+          age_seconds: snapshot.freshness.age_seconds,
+          received_at: snapshot.received_at,
+        }
+      : {}),
+    ...(shouldUpdateFx
+      ? {
+          fx_data_freshness: snapshot.freshness.fx_data_freshness,
+          fx_last_real_update_at: snapshot.freshness.fx_last_real_update_at,
+        }
+      : {}),
   };
 }
 
