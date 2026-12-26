@@ -39,6 +39,7 @@ export async function fetchMarketFeed(
   if (next.data_source === "CACHE_FALLBACK" && isRealFeedPayload(prev)) {
     return {
       ...prev,
+      is_degraded: true,
       data_freshness: "STALE",
       fx_data_freshness: "STALE",
       quotes: prev.quotes.map((quote) => ({

@@ -144,6 +144,13 @@ async def upload_portfolio_file(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
             ) from exc
 
+        stmt = select(HoldingModel).where(
+            HoldingModel.portfolio_id == portfolio.id,
+            HoldingModel.asset_ticker == asset.ticker,
+        )
+        result = await db.execute(stmt)
+        existing_holding = result.scalar_one_or_none()
+
         # Never read a price in a currency other than the one the asset is stored in
         file_currency = domain_h.currency.value
         asset_currency = resolve_settlement_currency(asset.ticker, asset.currency)
@@ -157,6 +164,14 @@ async def upload_portfolio_file(
                     f"está registrado en {asset_currency}; se importó la cantidad y se descartó "
                     "el precio."
                 )
+            elif existing_holding is not None and not (buy_price > _ZERO and market_price > _ZERO):
+                # Stored values cannot be relabelled into another currency
+                price_usable = False
+                report.warnings.append(
+                    f"{asset.ticker}: el archivo cambia la moneda de {asset_currency} a "
+                    f"{file_currency} sin informar el precio de compra; se importó la cantidad y "
+                    "se conservaron la moneda y los precios registrados."
+                )
             else:
                 asset.currency = file_currency
                 asset.price_observed_at = None
@@ -165,24 +180,27 @@ async def upload_portfolio_file(
         # The parser reports a missing price as zero: never overwrite a stored value with it
         has_buy_price = price_usable and buy_price > _ZERO
         has_market_price = price_usable and market_price > _ZERO
-
-        stmt = select(HoldingModel).where(
-            HoldingModel.portfolio_id == portfolio.id,
-            HoldingModel.asset_ticker == asset.ticker,
-        )
-        result = await db.execute(stmt)
-        existing_holding = result.scalar_one_or_none()
+        # Without a market price the parser repeats the purchase price: use it only as a fallback
+        evidence = report.scale_evidence_by_ticker.get(asset.ticker)
+        file_reports_market_price = evidence is not None and evidence.current_price is not None
 
         if existing_holding:
             existing_holding.quantity = domain_h.quantity
             existing_holding.version += 1
+            stored_price_usable = (
+                existing_holding.current_price > _ZERO
+                and not currency_changed
+                and not (existing_holding.price_scale_unverified and scale_verified)
+            )
+            replaces_market_price = has_market_price and (
+                file_reports_market_price or not stored_price_usable
+            )
             if has_buy_price:
                 existing_holding.average_buy_price = buy_price
                 if scale_verified:
                     existing_holding.price_scale_unverified = False
-            if has_market_price:
+            if replaces_market_price:
                 existing_holding.current_price = market_price
-            if has_market_price or currency_changed:
                 existing_holding.price_observed_at = None
         else:
             new_holding = HoldingModel(

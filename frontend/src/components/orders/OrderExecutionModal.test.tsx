@@ -700,6 +700,43 @@ describe("OrderExecutionModal", () => {
     expect(updatedFeed?.quotes[0]?.data_freshness).toBe("STALE");
   });
 
+  it("Criterion 2: blocks MARKET order when the backend goes down with the market closed", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(
+      marketKeys.quotes("ALL"),
+      makeFeed([
+        makeQuote({
+          ticker: "GGAL",
+          last_price: 5600,
+          market_open: false,
+          price_in_session: false,
+          data_freshness: "STALE",
+          last_real_update_at: "2026-12-22T20:59:00Z",
+        }),
+      ]),
+    );
+    mockedGetLiveMarketFeed.mockRejectedValueOnce(new Error("offline"));
+
+    renderWithProviders(
+      <OrderExecutionModal
+        isOpen
+        onClose={vi.fn()}
+        initialTicker="GGAL"
+        initialPortfolioId={basePortfolio.id}
+      />,
+      { queryClient },
+    );
+
+    expect(
+      await screen.findByText(
+        "Orden a mercado bloqueada: GGAL no tiene cotización real vigente en el servidor.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Confirmar Compra/ })).toBeDisabled();
+  });
+
   it("Criterion 7: reuses idempotency_key on createOrder retry, invalidates orderKeys.all on error, and rotates on change or after success", async () => {
     const user = userEvent.setup();
     const queryClient = new QueryClient({

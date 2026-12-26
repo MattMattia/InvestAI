@@ -142,3 +142,19 @@ def test_ensure_snapshot_allowed_rejects_empty_snapshot_without_override(
 
     planner.ensure_snapshot_allowed(ReconciliationMode.SNAPSHOT, 0, allow_empty_snapshot=True)
     planner.ensure_snapshot_allowed(ReconciliationMode.MERGE, 0, allow_empty_snapshot=False)
+
+
+def test_plan_keeps_stored_currency_when_report_changes_it_without_a_price(
+    planner: PortfolioReconciliationPlanner,
+) -> None:
+    """A stored ARS cost must never be relabelled as USD (L-08c)."""
+    existing = {"GGAL": _snapshot("GGAL", "100", "5000", "5500")}
+
+    plan = planner.plan(existing, [_record("GGAL", "120", None, "USD")], ReconciliationMode.MERGE)
+
+    update = plan.updates[0]
+    assert update.quantity == Decimal("120")
+    assert update.average_buy_price == Decimal("5000")
+    assert update.asset_currency is None
+    assert update.current_price is None
+    assert plan.events[0].currency == "ARS"

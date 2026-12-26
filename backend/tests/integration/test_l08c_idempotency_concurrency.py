@@ -2069,7 +2069,29 @@ async def test_criterion_9_manual_import_and_sync_metrics_reset_price_observed_a
         session.add(h_cc)
         await session.commit()
         cc_hid = h_cc.id
-    csv_cc = f"Ticker,Cantidad,Moneda\n{custom_ticker},12,USD\n".encode()
+    # Without both prices in the new currency, currency and stored prices are kept
+    for row in (
+        f"Ticker,Cantidad,Moneda\n{custom_ticker},11,USD\n",
+        f"Ticker,Cantidad,Precio Actual,Moneda\n{custom_ticker},11,4,USD\n",
+    ):
+        kept_res = await async_client.post(
+            f"/api/v1/portfolios/{pid}/upload",
+            headers=trader_headers,
+            files={"file": ("cc.csv", row.encode(), "text/csv")},
+        )
+        assert kept_res.status_code == 200
+        assert any("se conservaron" in w for w in kept_res.json()["warnings"])
+        async with session_factory() as session:
+            h_kept = await session.get(HoldingModel, cc_hid)
+            a_kept = await session.get(AssetModel, custom_ticker)
+            assert h_kept is not None and a_kept is not None
+            assert a_kept.currency == "ARS"
+            assert h_kept.quantity == Decimal("11")
+            assert h_kept.average_buy_price == Decimal("5000")
+            assert h_kept.current_price == Decimal("5500")
+            assert _as_utc(h_kept.price_observed_at) == t_1505
+
+    csv_cc = f"Ticker,Cantidad,Precio Compra,Moneda\n{custom_ticker},12,4,USD\n".encode()
     cc_res = await async_client.post(
         f"/api/v1/portfolios/{pid}/upload",
         headers=trader_headers,
@@ -2081,6 +2103,8 @@ async def test_criterion_9_manual_import_and_sync_metrics_reset_price_observed_a
         a_cc_after = await session.get(AssetModel, custom_ticker)
         assert h_cc_after is not None and a_cc_after is not None
         assert a_cc_after.currency == "USD"
+        assert h_cc_after.average_buy_price == Decimal("4")
+        assert h_cc_after.current_price == Decimal("4")
         assert a_cc_after.price_observed_at is None
         assert h_cc_after.price_observed_at is None
 

@@ -507,6 +507,14 @@ class PortfolioReconciliationPlanner:
         else:
             effective_new_avg_price = None
 
+        # A stored price cannot be relabelled into another currency without a reported price
+        currency_changes = snapshot.has_asset and snapshot.asset_currency != record.currency
+        event_currency = record.currency
+        if currency_changes and record.avg_price is None and prev_avg_price is not None:
+            currency_changes = False
+            event_currency = snapshot.asset_currency or record.currency
+            warning = f"{warning} Kept the stored currency {event_currency}."
+
         qty_changed = abs(record.quantity - prev_qty) >= RECONCILIATION_QUANTIZE
         if effective_new_avg_price is None and prev_avg_price is None:
             price_changed = False
@@ -524,7 +532,7 @@ class PortfolioReconciliationPlanner:
                 quantity_delta=Decimal("0.00000000"),
                 previous_avg_price=prev_avg_price,
                 new_avg_price=effective_new_avg_price,
-                currency=record.currency,
+                currency=event_currency,
             )
             if record.scale_verified and snapshot.price_scale_unverified:
                 clear_only = HoldingUpdate(
@@ -540,7 +548,6 @@ class PortfolioReconciliationPlanner:
                 return clear_only, unchanged, warning
             return None, unchanged, warning
 
-        currency_changes = snapshot.has_asset and snapshot.asset_currency != record.currency
         # The stored price is unusable if it is missing, in another currency or, once the row
         # proves the c/100 VN scale, still in the unknown scale it was marked for
         refresh_current_price = effective_new_avg_price is not None and (
@@ -566,7 +573,7 @@ class PortfolioReconciliationPlanner:
             quantity_delta=record.quantity - prev_qty,
             previous_avg_price=prev_avg_price,
             new_avg_price=effective_new_avg_price,
-            currency=record.currency,
+            currency=event_currency,
         )
         return update, updated, warning
 

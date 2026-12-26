@@ -324,6 +324,7 @@ async def test_file_without_currency_keeps_the_stored_one(
         ("Ticker,Cantidad,Moneda\nPNDCO,500,ARS\n", "140000", "140000"),
         ("Ticker,Cantidad,Valor Actual,Moneda\nPNDCO,500,700000,ARS\n", "140000", "140000"),
         ("Ticker,Cantidad,Precio Actual,Moneda\nPNDCO,500,150000,ARS\n", "140000", "150000"),
+        ("Ticker,Cantidad,Precio Compra,Moneda\nPNDCO,500,130000,ARS\n", "130000", "140000"),
     ],
 )
 async def test_upload_only_replaces_the_prices_the_file_reports(

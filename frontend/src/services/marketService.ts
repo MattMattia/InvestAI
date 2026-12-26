@@ -37,6 +37,8 @@ export interface LiveMarketFeedPayload {
   received_at?: number;
   fx_data_freshness?: DataFreshness;
   fx_last_real_update_at?: string | null;
+  /** True when the server gave no real prices and this is the last real feed kept in cache. */
+  is_degraded?: boolean;
 }
 
 function parseDataFreshness(raw: unknown): DataFreshness | undefined {

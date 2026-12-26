@@ -145,18 +145,13 @@ export const MarketDataView: React.FC = () => {
     queryKey: marketKeys.quotes("ALL"),
     queryFn: async (): Promise<LiveMarketFeedPayload> => {
       const next = await fetchMarketFeed(queryClient, isRefreshingManual);
-      const cached = queryClient.getQueryData<LiveMarketFeedPayload>(marketKeys.quotes("ALL"));
       const latestSnapshot = getLastSnapshot();
-      // The cache already includes every snapshot: merging again would undo the STALE mark.
-      const isDegradedFallback =
-        cached !== undefined &&
-        next.data_freshness === "STALE" &&
-        cached.last_real_update_at === next.last_real_update_at;
+      // A degraded feed already includes every snapshot: merging again would undo the STALE mark.
       if (
         getTransport() === "ws" &&
         latestSnapshot &&
         isRealFeedPayload(next) &&
-        !isDegradedFallback
+        !next.is_degraded
       ) {
         return mergeMarketSnapshot(next, latestSnapshot);
       }

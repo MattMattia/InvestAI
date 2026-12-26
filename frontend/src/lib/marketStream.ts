@@ -323,6 +323,7 @@ export function mergeMarketSnapshot(
 
   return {
     ...prev,
+    is_degraded: false,
     quotes: mergedQuotes,
     data_source: deriveRootDataSource(mergedQuotes, prev.data_source),
     ccl_rate: cclRate,

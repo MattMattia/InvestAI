@@ -230,6 +230,7 @@ export const OrderExecutionModal: React.FC<OrderExecutionModalProps> = ({
   );
   const hasRealPriceWhenClosed = Boolean(
     effectiveQuote &&
+      !liveFeed?.is_degraded &&
       effectiveQuote.last_price > 0 &&
       effectiveQuote.last_real_update_at !== null &&
       effectiveQuote.last_real_update_at !== undefined,
