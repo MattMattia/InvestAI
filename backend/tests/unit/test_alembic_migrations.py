@@ -36,7 +36,11 @@ class TestAlembicMigrations(unittest.TestCase):
         cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
         script_dir = ScriptDirectory.from_config(cfg)
         head_rev = script_dir.get_current_head()
-        self.assertEqual(head_rev, "007_idempotency_version_obs_at")
+        self.assertEqual(head_rev, "008_timescaledb_bars_assets")
+
+        rev_008 = script_dir.get_revision("008_timescaledb_bars_assets")
+        self.assertIsNotNone(rev_008)
+        self.assertEqual(rev_008.down_revision, "007_idempotency_version_obs_at")
 
         rev_007 = script_dir.get_revision("007_idempotency_version_obs_at")
         self.assertIsNotNone(rev_007)
@@ -210,15 +214,16 @@ class TestAlembicMigrations(unittest.TestCase):
                     )
 
                     mb_cols = {c["name"] for c in inspector.get_columns("market_bars")}
+                    self.assertNotIn("id", mb_cols)
                     self.assertTrue(
                         {
-                            "id",
                             "ticker",
                             "timeframe",
                             "timestamp",
                             "open_price",
                             "close_price",
                             "volume",
+                            "session_type",
                         }.issubset(mb_cols)
                     )
 
@@ -227,8 +232,7 @@ class TestAlembicMigrations(unittest.TestCase):
                     self.assertIn("ix_users_email", user_indexes)
 
                     mb_indexes = {ix["name"] for ix in inspector.get_indexes("market_bars")}
-                    self.assertIn("ix_market_bars_ticker", mb_indexes)
-                    self.assertIn("ix_market_bars_timestamp", mb_indexes)
+                    self.assertIn("ix_market_bars_ticker_timestamp", mb_indexes)
             finally:
                 engine.dispose()
 

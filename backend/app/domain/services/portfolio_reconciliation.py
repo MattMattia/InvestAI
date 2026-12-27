@@ -30,6 +30,7 @@ from app.domain.services.ingestion.data_cleaning_pipeline import (
     CleanHoldingRecord,
     infer_broker_record_metadata,
 )
+from app.domain.services.session_manager import MultiCalendarSessionManager
 from app.schemas.envelope import BaseSchema
 
 # ============================================================================
@@ -291,6 +292,17 @@ class PortfolioReconciliationPlanner:
             norm_meta_sector if norm_meta_sector.value != "OTHER" else classified.sector
         )
 
+        resolved_calendar = (
+            MultiCalendarSessionManager()
+            .resolve_calendar(
+                ticker=normalized_ticker,
+                asset_type=canonical_type.value,
+                market="BYMA",
+                yahoo_symbol=meta.get("yahoo_symbol"),
+            )
+            .calendar.value
+        )
+
         return {
             "ticker": normalized_ticker,
             "name": meta.get("name", normalized_ticker),
@@ -298,6 +310,7 @@ class PortfolioReconciliationPlanner:
             "currency": currency,
             "sector": canonical_sector.value,
             "market": "BYMA",
+            "market_calendar": resolved_calendar,
             "price_unit": classified.price_unit,
             "cedear_ratio": cedear_ratio_dec,
             "underlying_ticker": meta.get("underlying_ticker"),

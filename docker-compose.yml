@@ -38,7 +38,8 @@ x-app-secrets: &app-secrets
 
 x-db: &db
   <<: *security
-  image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+  image: timescale/timescaledb:2.32.3-pg16@sha256:753531ae62fe50d3c9c0820b495521fac46652da6b6f21de634ab081114a8f7b
+  command: ["postgres", "-c", "shared_preload_libraries=timescaledb", "-c", "timescaledb.telemetry_level=off"]
   restart: unless-stopped
   shm_size: 128mb
   environment: *db-env

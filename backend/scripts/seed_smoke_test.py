@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from app.core.database import AsyncSessionLocal, async_engine, init_db
 from app.core.security import get_password_hash
 from app.domain.services.market_data_provider import infer_instrument_metadata
+from app.domain.services.session_manager import MultiCalendarSessionManager
 from app.models import AssetModel, HoldingModel, PortfolioModel, UserModel
 from app.schemas.user import UserRole
 from app.services.portfolio_service import retail_portfolio_scope
@@ -355,16 +356,23 @@ async def seed_demo_data() -> None:
         existing_assets_res = await session.execute(select(AssetModel))
         existing_assets_map = {a.ticker: a for a in existing_assets_res.scalars().all()}
 
+        session_mgr = MultiCalendarSessionManager()
         new_count = 0
         for asset_data in DEMO_ASSETS:
             t_sym = asset_data["ticker"]
             meta = infer_instrument_metadata(t_sym)
+            resolved_calendar = session_mgr.resolve_calendar(
+                ticker=t_sym,
+                asset_type=asset_data["asset_type"],
+                market=asset_data["market"],
+            ).calendar.value
             if t_sym not in existing_assets_map:
-                asset_obj = AssetModel(**asset_data)
+                asset_obj = AssetModel(**asset_data, market_calendar=resolved_calendar)
                 session.add(asset_obj)
                 new_count += 1
             else:
                 asset_obj = existing_assets_map[t_sym]
+                asset_obj.market_calendar = resolved_calendar
 
             asset_obj.history_start_date = meta.get("history_start_date", "2016-11-01")
             asset_obj.history_years_available = float(meta.get("history_years_available", 10.0))

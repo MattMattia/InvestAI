@@ -87,7 +87,7 @@ def _disposable_pg_db() -> Iterator[tuple[Config, str, str]]:
                 " WHERE datname = $1 AND pid <> pg_backend_pid()",
                 temp_db,
             )
-            await conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}"')
+            await conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}" WITH (FORCE)')
         finally:
             await conn.close()
 

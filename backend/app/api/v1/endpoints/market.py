@@ -51,6 +51,7 @@ from app.domain.services.market_data_provider import (
     PublicMarket10YProvider,
 )
 from app.domain.services.market_history_service import MarketHistoryService
+from app.domain.services.session_manager import MultiCalendarSessionManager
 from app.models.asset import AssetModel
 from app.models.user import UserModel
 from app.schemas.envelope import (
@@ -586,6 +587,16 @@ async def _upsert_asset_metrics_in_db(
 
         classified = classify_byma_instrument(ticker, declared_type=meta.get("asset_type"))
         norm_sector = normalize_sector(meta.get("sector"))
+        resolved_calendar = (
+            MultiCalendarSessionManager()
+            .resolve_calendar(
+                ticker=ticker,
+                asset_type=classified.asset_type.value,
+                market="BYMA",
+                yahoo_symbol=meta.get("yahoo_symbol"),
+            )
+            .calendar.value
+        )
         asset = AssetModel(
             ticker=ticker,
             name=meta.get("name", ticker),
@@ -593,6 +604,7 @@ async def _upsert_asset_metrics_in_db(
             currency=meta.get("currency", "ARS"),
             sector=norm_sector.value,
             market="BYMA",
+            market_calendar=resolved_calendar,
             price_unit=classified.price_unit,
             cedear_ratio=cedear_ratio_dec,
             underlying_ticker=meta.get("underlying_ticker"),

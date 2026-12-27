@@ -275,6 +275,7 @@ def test_migration_007_sqlite_roundtrip_with_existing_rows(tmp_path: Path) -> No
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         _assert_007_sqlite(conn, ids)
 
+    alembic_command.upgrade(cfg, "head")
     alembic_command.check(cfg)
 
 
@@ -422,6 +423,7 @@ def test_migration_007_postgres_roundtrip_with_existing_rows() -> None:
         alembic_command.upgrade(cfg, REV_007)
         asyncio.run(_assert_007(dsn, ids))
 
+        alembic_command.upgrade(cfg, "head")
         alembic_command.check(cfg)
 
 

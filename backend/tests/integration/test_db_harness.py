@@ -29,6 +29,7 @@ ENGINE_GUARD_EXEMPT = frozenset(
         "test_migration_002_hardening.py",
         "test_migration_003_b2b.py",
         "test_migration_005_006_valuation.py",
+        "test_migration_008_timescaledb.py",
         "test_multiworker_market_sync.py",
         "multiworker_market_sync_worker.py",
     }

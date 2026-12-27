@@ -41,6 +41,7 @@ from app import main as main_module  # noqa: E402
 from app.api import deps as deps_module  # noqa: E402
 from app.core import database as database_module  # noqa: E402
 from app.core.database import Base, build_alembic_config  # noqa: E402
+from sqlalchemy import event  # noqa: E402
 from sqlalchemy.engine import make_url  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncEngine,
@@ -119,6 +120,13 @@ async def test_engine(migrated_test_database: str | None) -> AsyncGenerator[Asyn
             poolclass=StaticPool,
             connect_args={"check_same_thread": False},
         )
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
     try:

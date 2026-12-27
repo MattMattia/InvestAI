@@ -14,7 +14,13 @@ if TYPE_CHECKING:
 
 class AssetModel(Base):
     __tablename__ = "assets"
-    __table_args__ = (CheckConstraint("price_unit IN (1, 100)", name="price_unit_valid"),)
+    __table_args__ = (
+        CheckConstraint("price_unit IN (1, 100)", name="price_unit_valid"),
+        CheckConstraint(
+            "market_calendar IN ('BYMA_EQUITY', 'BYMA_FIXED_INCOME', 'US_EQUITIES_23X5', 'CRYPTO_24X7')",
+            name="market_calendar_valid",
+        ),
+    )
 
     ticker: Mapped[str] = mapped_column(
         String(30),
@@ -45,6 +51,12 @@ class AssetModel(Base):
         String(50),
         default="BYMA",
         server_default="BYMA",
+        nullable=False,
+    )
+    market_calendar: Mapped[str] = mapped_column(
+        String(30),
+        default="BYMA_EQUITY",
+        server_default="BYMA_EQUITY",
         nullable=False,
     )
     price_unit: Mapped[int] = mapped_column(

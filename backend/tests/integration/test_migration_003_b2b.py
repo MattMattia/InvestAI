@@ -29,7 +29,7 @@ _BACKEND_DIR = Path(__file__).resolve().parents[2]
 REV_001 = "001_initial_schema"
 REV_002 = "002_monetary_numeric_20_8"
 REV_003 = "003_b2b_organizations"
-HEAD_REVISION = "007_idempotency_version_obs_at"
+HEAD_REVISION = "008_timescaledb_bars_assets"
 
 
 def _sqlite_alembic_cfg(db_path: Path) -> Config:
@@ -1113,7 +1113,7 @@ def _disposable_pg_test_db() -> Iterator[tuple[Config, str, str, str]]:
                 " WHERE datname = $1 AND pid <> pg_backend_pid()",
                 temp_db,
             )
-            await conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}"')
+            await conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}" WITH (FORCE)')
         finally:
             await conn.close()
 

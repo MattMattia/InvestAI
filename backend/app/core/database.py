@@ -79,12 +79,20 @@ LEGACY_POST_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
         ("rebalance_orders", "limit_price"),
         ("assets", "price_unit"),
         ("assets", "price_observed_at"),
+        ("assets", "market_calendar"),
+        ("market_bars", "session_type"),
         ("holdings", "price_scale_unverified"),
         ("holdings", "version"),
         ("holdings", "price_observed_at"),
         ("portfolios", "organization_id"),
         ("portfolios", "version"),
         ("risk_audit_snapshots", "organization_id"),
+    }
+)
+# Columns present in BASELINE_REVISION (001) that a later migration removed.
+LEGACY_REMOVED_BASELINE_COLUMNS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("market_bars", "id"),
     }
 )
 
@@ -150,6 +158,11 @@ def _legacy_schema_drift(sync_conn: Connection) -> list[str] | None:
                 if (
                     diff[0] == "add_column"
                     and (diff[2], diff[3].name) in LEGACY_POST_BASELINE_COLUMNS
+                ):
+                    continue
+                if (
+                    diff[0] == "remove_column"
+                    and (diff[2], diff[3].name) in LEGACY_REMOVED_BASELINE_COLUMNS
                 ):
                     continue
                 drift.append(f"{diff[0]} {diff[2]}.{diff[3].name}")

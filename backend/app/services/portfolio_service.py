@@ -28,6 +28,7 @@ from app.domain.services.portfolio_valuation import (
     RealQuote,
     valuate_portfolio,
 )
+from app.domain.services.session_manager import MultiCalendarSessionManager
 from app.models.asset import AssetModel
 from app.models.holding import HoldingModel
 from app.models.portfolio import PortfolioModel
@@ -176,6 +177,17 @@ async def ensure_asset(
             else classified.sector
         )
 
+        resolved_market = market.strip().upper() if market else "BYMA"
+        resolved_calendar = (
+            MultiCalendarSessionManager()
+            .resolve_calendar(
+                ticker=t,
+                asset_type=classified.asset_type.value,
+                market=resolved_market,
+            )
+            .calendar.value
+        )
+
         insert_fn = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
         await db.execute(
             insert_fn(AssetModel)
@@ -185,7 +197,8 @@ async def ensure_asset(
                 asset_type=classified.asset_type.value,
                 currency=resolved_currency,
                 sector=resolved_sector.value,
-                market=market.strip().upper() if market else "BYMA",
+                market=resolved_market,
+                market_calendar=resolved_calendar,
                 price_unit=classified.price_unit,
             )
             .on_conflict_do_nothing(index_elements=["ticker"])

@@ -190,8 +190,7 @@ class TestAlembicLifecycleIntegration(unittest.TestCase):
                     self.assertIn("ix_holdings_asset_ticker", holding_indexes)
 
                     mb_indexes = {ix["name"] for ix in inspector.get_indexes("market_bars")}
-                    self.assertIn("ix_market_bars_ticker", mb_indexes)
-                    self.assertIn("ix_market_bars_timestamp", mb_indexes)
+                    self.assertIn("ix_market_bars_ticker_timestamp", mb_indexes)
             finally:
                 engine.dispose()
 
@@ -329,35 +328,34 @@ class TestAlembicLifecycleIntegration(unittest.TestCase):
                             )
 
                     # Insert initial market bar
-                    bar_id1 = str(uuid.uuid4())
-                    bar_id2 = str(uuid.uuid4())
                     bar_ts = "2026-10-15T18:00:00+00:00"
                     conn.execute(
                         sa.text("""
-                            INSERT INTO market_bars (id, ticker, timeframe, timestamp, open_price, high_price, low_price, close_price, volume, vwap)
-                            VALUES (:id, 'YPFD', '1d', :ts, 25000.1234, 25500.5678, 24800.0000, 25200.4321, 500000.9876, 25150.0000)
+                            INSERT INTO market_bars (ticker, timeframe, timestamp, open_price, high_price, low_price, close_price, volume, vwap, session_type)
+                            VALUES ('YPFD', '1d', :ts, 25000.1234, 25500.5678, 24800.0000, 25200.4321, 500000.9876, 25150.0000, 'CORE')
                         """),
-                        {"id": bar_id1, "ts": bar_ts},
+                        {"ts": bar_ts},
                     )
                     conn.commit()
 
-                    # Uniqueness 2: Duplicate compound (ticker, timeframe, timestamp) must raise IntegrityError
+                    # Uniqueness 2: Duplicate compound PK (ticker, timeframe, timestamp) must raise IntegrityError
                     with self.assertRaises(IntegrityError):
                         with conn.begin_nested():
                             conn.execute(
                                 sa.text("""
-                                    INSERT INTO market_bars (id, ticker, timeframe, timestamp, open_price, high_price, low_price, close_price, volume, vwap)
-                                    VALUES (:id, 'YPFD', '1d', :ts, 25100.0, 25600.0, 24900.0, 25300.0, 100000.0, 25200.0)
+                                    INSERT INTO market_bars (ticker, timeframe, timestamp, open_price, high_price, low_price, close_price, volume, vwap, session_type)
+                                    VALUES ('YPFD', '1d', :ts, 25100.0, 25600.0, 24900.0, 25300.0, 100000.0, 25200.0, 'CORE')
                                 """),
-                                {"id": bar_id2, "ts": bar_ts},
+                                {"ts": bar_ts},
                             )
 
                     # Numeric precision verification
                     bar_row = conn.execute(
                         sa.text(
-                            "SELECT open_price, high_price, volume FROM market_bars WHERE id = :id"
+                            "SELECT open_price, high_price, volume FROM market_bars "
+                            "WHERE ticker = 'YPFD' AND timeframe = '1d' AND timestamp = :ts"
                         ),
-                        {"id": bar_id1},
+                        {"ts": bar_ts},
                     ).one()
                     self.assertEqual(Decimal(str(bar_row[0])), Decimal("25000.1234"))
                     self.assertEqual(Decimal(str(bar_row[1])), Decimal("25500.5678"))
@@ -524,7 +522,7 @@ def test_postgres_002_preflight_backfill_and_reversibility() -> None:
                 """,
                 temp_db,
             )
-            await conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}"')
+            await conn.execute(f'DROP DATABASE IF EXISTS "{temp_db}" WITH (FORCE)')
         finally:
             await conn.close()
 
@@ -989,7 +987,16 @@ def test_postgres_full_migration_cycle_has_no_drift_and_no_warnings(
         assert _alembic_version(db.dsn) == _head_revision(db.cfg)
 
     assert [str(w.message) for w in seen if issubclass(w.category, SAWarning)] == []
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+    unexpected_warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and not (
+            r.name == "alembic.migration.008"
+            and "extension 'timescaledb' is not available" in r.getMessage()
+        )
+    ]
+    assert unexpected_warnings == []
 
 
 @pytest.mark.integration
@@ -1049,9 +1056,11 @@ def test_postgres_column_types_match_the_dialect_inventory() -> None:
     for column in ("cash_balance_ars", "cash_balance_usd"):
         assert "0" in columns[("portfolios", column)]["column_default"]
     for column in _MARKET_BAR_PRICE_COLUMNS:
-        assert _type("market_bars", column) == ("numeric", 18, 4), column
+        assert _type("market_bars", column) == ("numeric", 20, 8), column
     assert _type("market_bars", "volume") == ("numeric", 24, 4)
-    assert columns[("market_bars", "id")]["data_type"] == "uuid"
+    assert ("market_bars", "id") not in columns
+    assert columns[("market_bars", "session_type")]["is_nullable"] == "NO"
+    assert columns[("assets", "market_calendar")]["is_nullable"] == "NO"
     role = columns[("users", "role")]
     assert (role["data_type"], role["character_maximum_length"]) == ("character varying", 20)
 

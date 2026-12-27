@@ -3,7 +3,6 @@ Servicio de persistencia, sincronización incremental y caché de datos de merca
 Orquesta la ingesta delta de series históricas OHLCV con deduplicación y caché en memoria para cotizaciones.
 """
 
-import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -11,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.services.market_connector import BaseMarketConnector
-from app.domain.services.session_manager import MultiCalendarSessionManager
+from app.domain.services.session_manager import MultiCalendarSessionManager, SessionState
 from app.domain.services.session_ttl import bounded_storage_ttl, quote_cache_ttl_for_state
 from app.infrastructure.db.models.market_data import MarketBarModel
 from app.infrastructure.market_data.quote_cache import InMemoryQuoteCache
@@ -126,9 +125,15 @@ class MarketHistoryService:
             for bar in fetched_bars:
                 norm_bar_ts = _normalize_ts(bar.timestamp)
                 if norm_bar_ts not in existing_ts_set:
+                    session_type = "CORE"
+                    if self.session_manager is not None:
+                        resolved_state = self.session_manager.get_asset_session(
+                            norm_ticker, at=norm_bar_ts
+                        ).state
+                        if resolved_state is not SessionState.MAINTENANCE:
+                            session_type = resolved_state.value
                     new_models.append(
                         MarketBarModel(
-                            id=uuid.uuid4(),
                             ticker=norm_ticker,
                             timeframe=tf_val,
                             timestamp=norm_bar_ts,
@@ -138,6 +143,7 @@ class MarketHistoryService:
                             close_price=bar.close,
                             volume=bar.volume,
                             vwap=bar.vwap,
+                            session_type=session_type,
                         )
                     )
                     existing_ts_set.add(norm_bar_ts)

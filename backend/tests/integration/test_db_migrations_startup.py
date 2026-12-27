@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
 
-HEAD_REVISION = "007_idempotency_version_obs_at"
+HEAD_REVISION = "008_timescaledb_bars_assets"
 
 
 @pytest.fixture

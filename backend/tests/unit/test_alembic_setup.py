@@ -27,7 +27,6 @@ from app.models import (
     RebalanceOrderModel,
     RiskAuditSnapshotModel,
 )
-from sqlalchemy import UniqueConstraint
 
 # Dynamically import backend/alembic/env.py as a module for isolated unit testing
 _BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
@@ -126,12 +125,11 @@ class TestAlembicSetup(unittest.TestCase):
         )
         self.assertEqual(POSTGRES_NAMING_CONVENTION["pk"], "pk_%(table_name)s")
 
-        # Explicit constraints from MarketBarModel must remain untouched
-        uq_constraints = [
-            c for c in MarketBarModel.__table__.constraints if isinstance(c, UniqueConstraint)
-        ]
-        uq_names = [c.name for c in uq_constraints]
-        self.assertIn("uq_market_bar_ticker_tf_timestamp", uq_names)
+        # Explicit indexes and composite PK from MarketBarModel must remain intact
+        mb_pk_cols = [c.name for c in MarketBarModel.__table__.primary_key.columns]
+        self.assertEqual(mb_pk_cols, ["ticker", "timeframe", "timestamp"])
+        mb_idx_names = [ix.name for ix in MarketBarModel.__table__.indexes]
+        self.assertIn("ix_market_bars_ticker_timestamp", mb_idx_names)
 
     def test_normalize_and_resolve_url_handles_sync_schemes_and_percent_encoded_passwords(
         self,
