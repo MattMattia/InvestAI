@@ -116,6 +116,9 @@ BYMA_HOLIDAYS_BY_YEAR: dict[int, frozenset[date]] = {
 
 BYMA_EARLY_CLOSES: dict[date, time] = {
     date(2025, 12, 24): time(15, 0),
+    # Evidence from Yahoo Finance trades (last executions on AAPL, KO and GGAL at 14:59 ART);
+    # BYMA only publishes 2026-12-24 as "sin liquidación, con negociación".
+    date(2026, 12, 24): time(15, 0),
 }
 
 US_HOLIDAYS_BY_YEAR: dict[int, frozenset[date]] = {

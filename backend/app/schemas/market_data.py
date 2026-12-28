@@ -257,6 +257,7 @@ class AssetFundamentalQuantMetricsDTO(BaseSchema):
     modified_duration: float | None = None
     parity_pct: float | None = None
     cedear_ratio: float | None = None
+    adr_ratio: float | None = None
     underlying_ticker: str | None = None
     yahoo_symbol: str | None = None
     adr_symbol: str | None = None

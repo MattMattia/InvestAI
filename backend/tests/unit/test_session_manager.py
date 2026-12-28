@@ -288,6 +288,11 @@ def test_resolve_calendar_precedence_and_fallback(
         (MarketCalendarId.BYMA_EQUITY, _art(2025, 12, 24, 15, 0, 0), SessionState.CLOSED),
         (MarketCalendarId.BYMA_FIXED_INCOME, _art(2025, 12, 24, 14, 59, 59), SessionState.CORE),
         (MarketCalendarId.BYMA_FIXED_INCOME, _art(2025, 12, 24, 15, 0, 0), SessionState.CLOSED),
+        # BYMA half-day 2026-12-24 (15:00 ART close, observed on Yahoo Finance trades)
+        (MarketCalendarId.BYMA_EQUITY, _art(2026, 12, 24, 14, 59, 59), SessionState.CORE),
+        (MarketCalendarId.BYMA_EQUITY, _art(2026, 12, 24, 15, 0, 0), SessionState.CLOSED),
+        (MarketCalendarId.BYMA_FIXED_INCOME, _art(2026, 12, 24, 14, 59, 59), SessionState.CORE),
+        (MarketCalendarId.BYMA_FIXED_INCOME, _art(2026, 12, 24, 15, 0, 0), SessionState.CLOSED),
     ],
 )
 def test_byma_session_boundaries_and_holidays(

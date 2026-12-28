@@ -83,6 +83,7 @@ _IDENTITY_FIELDS = frozenset(
         "currency",
         "sector",
         "cedear_ratio",
+        "adr_ratio",
         "underlying_ticker",
         "yahoo_symbol",
         "adr_symbol",
@@ -573,9 +574,10 @@ async def _upsert_asset_metrics_in_db(
     now_utc = datetime.now(UTC)
 
     if asset is None:
+        classified = classify_byma_instrument(ticker, declared_type=meta.get("asset_type"))
         raw_ratio = meta.get("cedear_ratio")
         cedear_ratio_dec: Decimal | None = None
-        if raw_ratio is not None:
+        if raw_ratio is not None and classified.asset_type.value == "CEDEAR":
             try:
                 parsed_ratio = coerce_finite_decimal(raw_ratio, "cedear_ratio").quantize(
                     Decimal("0.00000001"), rounding=ROUND_HALF_UP
@@ -585,7 +587,6 @@ async def _upsert_asset_metrics_in_db(
             except ValueError:
                 cedear_ratio_dec = None
 
-        classified = classify_byma_instrument(ticker, declared_type=meta.get("asset_type"))
         norm_sector = normalize_sector(meta.get("sector"))
         resolved_calendar = (
             MultiCalendarSessionManager()

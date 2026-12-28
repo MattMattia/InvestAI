@@ -270,9 +270,15 @@ class PortfolioReconciliationPlanner:
         Build the attributes of a newly registered asset from its inferred
         metadata (`resolve_asset_metadata`) and its classification.
         """
+        classified = classification or classify_byma_instrument(
+            normalized_ticker,
+            declared_type=meta.get("asset_type"),
+        )
+        canonical_type = classified.asset_type
+
         raw_ratio = meta.get("cedear_ratio")
         cedear_ratio_dec: Decimal | None = None
-        if raw_ratio is not None:
+        if raw_ratio is not None and canonical_type.value == "CEDEAR":
             try:
                 parsed_ratio = coerce_finite_decimal(raw_ratio, "cedear_ratio").quantize(
                     RECONCILIATION_QUANTIZE, rounding=ROUND_HALF_UP
@@ -282,11 +288,6 @@ class PortfolioReconciliationPlanner:
             except ValueError:
                 cedear_ratio_dec = None
 
-        classified = classification or classify_byma_instrument(
-            normalized_ticker,
-            declared_type=meta.get("asset_type"),
-        )
-        canonical_type = classified.asset_type
         norm_meta_sector = normalize_sector(meta.get("sector"))
         canonical_sector = (
             norm_meta_sector if norm_meta_sector.value != "OTHER" else classified.sector
