@@ -26,11 +26,11 @@ from app.domain.ports.market_state_store import MarketSnapshot
 from app.domain.services.market_data_provider import PublicMarket10YProvider as Provider
 from app.infrastructure.cache import codec
 from app.infrastructure.cache.redis_market_state import (
-    MARKET_EVENTS_CHANNEL,
     SNAPSHOT_KEY,
     InMemoryMarketStateStore,
     RedisMarketStateStore,
     build_redis_client,
+    market_events_channel,
 )
 from app.infrastructure.realtime.connection_limiter import conns_key
 from app.infrastructure.realtime.ws_market_hub import (
@@ -169,14 +169,14 @@ async def redis_hubs(
     hubs: list[MarketWebSocketHub] = []
     clients: list[fakeredis.FakeAsyncRedis] = []
 
-    def build(limits: WsLimits = FAST) -> MarketWebSocketHub:
-        client = fakeredis.FakeAsyncRedis(server=server)
+    def build(limits: WsLimits = FAST, db: int = 0) -> MarketWebSocketHub:
+        client = fakeredis.FakeAsyncRedis(server=server, db=db)
         clients.append(client)
         hub = MarketWebSocketHub(
             RedisMarketStateStore(client),
             limits=limits,
             redis_client=client,
-            pubsub_client_factory=lambda: fakeredis.FakeAsyncRedis(server=server),
+            pubsub_client_factory=lambda: fakeredis.FakeAsyncRedis(server=server, db=db),
             backoff_min_seconds=0.02,
             backoff_max_seconds=0.05,
         )
@@ -194,6 +194,15 @@ async def _started(hub: MarketWebSocketHub) -> MarketWebSocketHub:
     await hub.start()
     await hub.wait_subscribed(timeout=2.0)
     return hub
+
+
+async def _wait_for_latest(hub: MarketWebSocketHub, expected: MarketSnapshot) -> None:
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if hub.latest is not None and hub.latest[0] == expected:
+            return
+        await asyncio.sleep(0.01)
+    pytest.fail("the hub never adopted the expected snapshot")
 
 
 @pytest.fixture
@@ -664,6 +673,21 @@ class TestHeartbeat:
 
 
 class TestSubscription:
+    @pytest.mark.parametrize(
+        ("url", "channel"),
+        [
+            ("redis://localhost:6379", "investai:market:events:0"),
+            ("redis://localhost:6379/0", "investai:market:events:0"),
+            ("redis://localhost:6379/11", "investai:market:events:11"),
+            ("redis://localhost:6379?db=9", "investai:market:events:9"),
+        ],
+    )
+    def test_publisher_and_subscriber_clients_derive_the_same_channel(
+        self, url: str, channel: str
+    ) -> None:
+        assert market_events_channel(build_redis_client(url)) == channel
+        assert market_events_channel(build_pubsub_client(url)) == channel
+
     async def test_one_subscription_per_hub_fans_out_to_every_client(
         self,
         redis_hubs: HubFactory,
@@ -685,12 +709,31 @@ class TestSubscription:
         for ws in sockets:
             assert (await ws.receive_json())["data"]["generated_at"] == NOW.isoformat()
         assert hub.subscriptions == 1
-        assert dict(await raw.pubsub_numsub(MARKET_EVENTS_CHANNEL)) == {
-            MARKET_EVENTS_CHANNEL.encode(): 1
-        }
+        channel = market_events_channel(raw)
+        assert dict(await raw.pubsub_numsub(channel)) == {channel.encode(): 1}
         for ws in sockets:
             await ws.disconnect()
         await raw.aclose()
+
+    async def test_snapshot_from_another_database_is_not_adopted(
+        self, redis_hubs: HubFactory, server: fakeredis.FakeServer
+    ) -> None:
+        # Redis Pub/Sub ignores the database number: two environments may share one server.
+        hub = await _started(redis_hubs(db=11))
+        foreign = fakeredis.FakeAsyncRedis(server=server, db=9)
+        own = fakeredis.FakeAsyncRedis(server=server, db=11)
+
+        await _lead_and_publish(RedisMarketStateStore(foreign), _snapshot(price=1.0))
+        await asyncio.sleep(0.2)
+
+        assert hub.latest is None
+        assert Provider.real_price_snapshot() == {}
+
+        await _lead_and_publish(RedisMarketStateStore(own), _snapshot())
+        await _wait_for_latest(hub, _snapshot())
+        assert Provider.real_price_snapshot()["GGAL"]["price"] == 7000.0
+        await foreign.aclose()
+        await own.aclose()
 
     async def test_older_snapshots_are_discarded(
         self,
@@ -1007,14 +1050,14 @@ class TestRealRedis:
         hubs: list[MarketWebSocketHub] = []
         clients = [admin]
 
-        def build(limits: WsLimits = FAST) -> MarketWebSocketHub:
-            client = build_redis_client(TEST_REDIS_URL)
+        def build(limits: WsLimits = FAST, url: str = TEST_REDIS_URL) -> MarketWebSocketHub:
+            client = build_redis_client(url)
             clients.append(client)
             hub = MarketWebSocketHub(
                 RedisMarketStateStore(client),
                 limits=limits,
                 redis_client=client,
-                pubsub_client_factory=partial(build_pubsub_client, TEST_REDIS_URL),
+                pubsub_client_factory=partial(build_pubsub_client, url),
             )
             hubs.append(hub)
             return hub
@@ -1044,9 +1087,8 @@ class TestRealRedis:
         sockets.append(bob)
 
         publisher = build_redis_client(TEST_REDIS_URL)
-        assert dict(await publisher.pubsub_numsub(MARKET_EVENTS_CHANNEL)) == {
-            MARKET_EVENTS_CHANNEL.encode(): 2
-        }
+        channel = market_events_channel(publisher)
+        assert dict(await publisher.pubsub_numsub(channel)) == {channel.encode(): 2}
         await _lead_and_publish(RedisMarketStateStore(publisher), _snapshot())
 
         for ws in sockets:
@@ -1055,4 +1097,22 @@ class TestRealRedis:
             await ws.disconnect()
         assert await publisher.zcard(conns_key(str(users["alice"]))) == 0
         assert await publisher.zcard(conns_key(str(users["bob"]))) == 0
+        await publisher.aclose()
+
+    async def test_snapshot_from_another_database_is_not_adopted(
+        self, real_hubs: HubFactory
+    ) -> None:
+        base, database = TEST_REDIS_URL.rstrip("/").rsplit("/", 1)
+        # The hub only reads the neighbour database, so nothing is written outside the test one.
+        neighbour = int(database) - 1 or 2
+        own_hub = await _started(real_hubs())
+        other_hub = await _started(real_hubs(url=f"{base}/{neighbour}"))
+        publisher = build_redis_client(TEST_REDIS_URL)
+        published = _snapshot()
+
+        await _lead_and_publish(RedisMarketStateStore(publisher), published)
+        await _wait_for_latest(own_hub, published)
+        await asyncio.sleep(0.2)
+
+        assert other_hub.latest is None or other_hub.latest[0] != published
         await publisher.aclose()

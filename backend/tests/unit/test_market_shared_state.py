@@ -22,10 +22,10 @@ from app.domain.services.data_freshness import DataFreshness
 from app.domain.services.market_data_provider import PublicMarket10YProvider as Provider
 from app.infrastructure.cache import codec
 from app.infrastructure.cache.redis_market_state import (
-    MARKET_EVENTS_CHANNEL,
     REFRESH_KEY,
     SNAPSHOT_KEY,
     RedisMarketStateStore,
+    market_events_channel,
 )
 
 pytestmark = pytest.mark.unit
@@ -371,7 +371,7 @@ class TestPublishIfOwner:
         listener = fakeredis.FakeAsyncRedis(server=server)
         store = RedisMarketStateStore(client)
         pubsub = listener.pubsub()
-        await pubsub.subscribe(MARKET_EVENTS_CHANNEL)
+        await pubsub.subscribe(market_events_channel(client))
         await pubsub.get_message(timeout=1.0)
 
         assert await store.try_lead("owner") is True

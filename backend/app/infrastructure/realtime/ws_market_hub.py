@@ -1,8 +1,9 @@
 """
 Per-worker fan-out of market snapshots to ``/ws/market`` sockets (L-06, T-1.2.7, D1/D3).
 
-One subscriber task per worker listens on ``investai:market:events`` with a dedicated Redis
-client (never the store's bounded pool). Pub/Sub does not persist: the event only says that a
+One subscriber task per worker listens on ``investai:market:events:<db>`` with a dedicated Redis
+client (never the store's bounded pool). The database number scopes the channel to one
+environment, because Pub/Sub itself ignores it. Pub/Sub does not persist: the event only says that a
 newer snapshot exists, and every gap is covered by re-reading the snapshot key right after each
 SUBSCRIBE. Each new snapshot is adopted by the worker's L1 copy, serialized once and offered to
 every socket's two-slot outbox without ever awaiting a socket.
@@ -30,9 +31,9 @@ from app.domain.ports.market_state_store import MarketSnapshot, MarketStateStore
 from app.domain.services.market_data_provider import PublicMarket10YProvider
 from app.infrastructure.cache import codec
 from app.infrastructure.cache.redis_market_state import (
-    MARKET_EVENTS_CHANNEL,
     REDIS_SOCKET_TIMEOUT_SECONDS,
     _CooldownLogger,
+    market_events_channel,
 )
 from app.infrastructure.realtime.connection_limiter import UserConnectionLimiter
 from app.infrastructure.realtime.ws_frames import snapshot_frame
@@ -142,7 +143,7 @@ class MarketWebSocketHub:
         limits: WsLimits | None = None,
         redis_client: Redis | None = None,
         pubsub_client_factory: Callable[[], Redis] | None = None,
-        channel: str = MARKET_EVENTS_CHANNEL,
+        channel: str | None = None,
         backoff_min_seconds: float = 1.0,
         backoff_max_seconds: float = 15.0,
     ) -> None:
@@ -154,6 +155,7 @@ class MarketWebSocketHub:
         )
         self._store = store
         self._pubsub_client_factory = pubsub_client_factory
+        # None until the first connection: the subscription client's database selects it.
         self._channel = channel
         self._backoff_min = backoff_min_seconds
         self._backoff_max = backoff_max_seconds
@@ -176,7 +178,7 @@ class MarketWebSocketHub:
             set_listener(self.publish_local)
             return
         if self._pubsub_client_factory is None:
-            logger.warning("ws_market_hub_without_subscription channel=%s", self._channel)
+            logger.warning("ws_market_hub_without_subscription")
             return
         self._subscriber = asyncio.create_task(self._subscribe_loop(), name="ws-market-subscriber")
 
@@ -268,9 +270,10 @@ class MarketWebSocketHub:
         """One connection: SUBSCRIBE, resync from the key, then relay events until it fails."""
         assert self._pubsub_client_factory is not None
         client = self._pubsub_client_factory()
+        channel = self._channel = self._channel or market_events_channel(client)
         pubsub = client.pubsub()
         try:
-            await pubsub.subscribe(self._channel)
+            await pubsub.subscribe(channel)
             await self._await_confirmation(pubsub)
             self.subscriptions += 1
             self._subscribed.set()

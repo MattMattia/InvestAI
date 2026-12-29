@@ -33,7 +33,7 @@ BARS_KEY_PREFIX = "investai:market:bars"
 BARS_FAIL_KEY_PREFIX = "investai:market:bars_fail"
 BARS_LOCK_PREFIX = "investai:lock:bars"
 # Pub/Sub notification of a new snapshot (L-06, T-1.2.7). Not a key: it travels in ARGV.
-MARKET_EVENTS_CHANNEL = "investai:market:events"
+MARKET_EVENTS_CHANNEL_PREFIX = "investai:market:events"
 
 LEASE_MS = 45_000
 SNAPSHOT_TTL_SECONDS = 86_400
@@ -105,6 +105,16 @@ def bars_fail_key(ticker: str, timeframe: str) -> str:
 
 def bars_lock_key(ticker: str, timeframe: str) -> str:
     return f"{BARS_LOCK_PREFIX}:{ticker}:{timeframe}"
+
+
+def market_events_channel(client: Redis) -> str:
+    """
+    Channel of the environment ``client`` is connected to. Redis Pub/Sub ignores the database
+    number, unlike keys, so the name carries it: environments that share one server but use
+    different databases never exchange snapshots.
+    """
+    database = client.get_connection_kwargs().get("db") or 0
+    return f"{MARKET_EVENTS_CHANNEL_PREFIX}:{database}"
 
 
 def build_redis_client(url: str) -> Redis:
@@ -179,6 +189,7 @@ class RedisMarketStateStore:
         self._client = client
         self._lease_ms = lease_ms
         self._snapshot_ttl = snapshot_ttl_seconds
+        self._events_channel = market_events_channel(client)
         self._try_lead = client.register_script(_TRY_LEAD_LUA)
         self._publish = client.register_script(_PUBLISH_IF_OWNER_LUA)
         self._release = client.register_script(_RELEASE_LUA)
@@ -228,7 +239,7 @@ class RedisMarketStateStore:
         try:
             published = await self._publish(
                 keys=[LOCK_KEY, SNAPSHOT_KEY],
-                args=[token, payload, self._snapshot_ttl, MARKET_EVENTS_CHANNEL],
+                args=[token, payload, self._snapshot_ttl, self._events_channel],
             )
         except _BACKEND_ERRORS as exc:
             self._backend_failed("publish_if_owner", exc)
