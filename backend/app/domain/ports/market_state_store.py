@@ -8,7 +8,7 @@ and reads it synchronously. Pure types only: no Redis, FastAPI or SQLAlchemy imp
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -35,6 +35,7 @@ class MarketSnapshot:
     fx: tuple[float, float]
     fx_last_update_at: datetime | None
     last_real_update_at: datetime | None
+    us_prices: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,10 @@ class MarketStateStore(Protocol):
     ) -> None: ...
 
     async def try_bars_flight(self, ticker: str, timeframe: str) -> bool: ...
+
+    async def is_bars_failed(self, ticker: str, timeframe: str) -> bool: ...
+
+    async def mark_bars_failed(self, ticker: str, timeframe: str, ttl_seconds: float) -> None: ...
 
     async def request_refresh(self) -> None: ...
 

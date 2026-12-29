@@ -133,8 +133,11 @@ def feed(monkeypatch: pytest.MonkeyPatch) -> FakeYahoo:
     monkeypatch.setattr(ssrf_guard, "validate_url_against_ssrf", lambda url, dns_resolver=None: url)
     monkeypatch.setattr(Provider, "_LIVE_STATE", {})
     monkeypatch.setattr(Provider, "_BARS_CACHE", {})
+    monkeypatch.setattr(Provider, "_BARS_FAILURE_MARKS", {})
     monkeypatch.setattr(Provider, "_SESSION_OPEN", {})
     monkeypatch.setattr(Provider, "_REAL_PRICES", {})
+    monkeypatch.setattr(Provider, "_US_PRICES", {})
+    monkeypatch.setattr(Provider, "_US_RANGE_FALLBACK", set())
     monkeypatch.setattr(Provider, "_SYNC_MARKS", {})
     monkeypatch.setattr(Provider, "_LAST_EXTERNAL_SYNC", 0.0)
     monkeypatch.setattr(
@@ -300,7 +303,9 @@ async def test_intraday_falls_back_to_last_real_series_then_synthetic_session(
     await Provider.fetch_live_quotes_batch(force_refresh=True)
     assert await Provider.fetch_live_historical_bars("NVDA", "1D") == []
 
-    # Once a real series was seen, a later outage keeps serving it.
+    # Once a real series was seen (after the 45 s bar failure backoff, OBS-G1-16 c),
+    # a later outage keeps serving it.
+    _freeze_time(monkeypatch, SESSION_DAY.replace(hour=12, minute=1))
     closes = [12260.0, 12240.0, 12215.0]
     feed.routes["NVDA.BA?range=1d&interval=5m"] = FakeResponse(
         200, _intraday_payload(NVDA_REAL_OPEN, closes)

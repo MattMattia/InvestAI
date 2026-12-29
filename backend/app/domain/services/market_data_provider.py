@@ -16,7 +16,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -31,6 +31,10 @@ from app.domain.ports.market_state_store import (
     MarketSyncCoordinatorPort,
 )
 from app.domain.services.cedear_catalog import CEDEAR_SPECS
+from app.domain.services.cedear_overnight_gap import (
+    CedearOvernightGapCalculator,
+    CedearOvernightGapResult,
+)
 from app.domain.services.data_freshness import (
     DataFreshness,
     FreshnessPolicy,
@@ -48,6 +52,7 @@ from app.domain.services.session_manager import (
     SessionState,
 )
 from app.domain.services.session_ttl import (
+    FAILED_DOWNLOAD_RETRY_SECONDS,
     bounded_storage_ttl,
     effective_retry_wait,
     intraday_1d_ttl_for_state,
@@ -1550,6 +1555,10 @@ class PublicMarket10YProvider:
         "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=10y&interval=1d"
     )
     YAHOO_V8_URL = "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}?range={range_param}&interval={interval_param}"
+    YAHOO_US_V8_URL = (
+        "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
+        "?range={range_param}&interval=5m&includePrePost=true"
+    )
     GOOGLE_FINANCE_URL = "https://www.google.com/finance/quote/{ticker}:BCBA"
     DOLAR_API_URL = "https://dolarapi.com/v1/dolares"
     DEFAULT_HEADERS = {
@@ -1564,6 +1573,9 @@ class PublicMarket10YProvider:
     # Último precio REAL descargado por ticker (sin micro-ticks ni semillas): única fuente
     # que se persiste como Mark-To-Market de las tenencias
     _REAL_PRICES: dict[str, dict[str, Any]] = {}
+    # Precios de subyacentes en EE.UU. (USD), aislados de _REAL_PRICES/_LIVE_STATE (L-09)
+    _US_PRICES: dict[str, dict[str, Any]] = {}
+    _US_RANGE_FALLBACK: set[str] = set()
     _LAST_EXTERNAL_SYNC: float = 0.0
     _FX_STATE: tuple[float, float] = (1668.8, 1581.1)
     # Frescura del Live State Ratchet (L-03): reloj inyectable, instante del último precio
@@ -1574,9 +1586,27 @@ class PublicMarket10YProvider:
     _FX_LAST_UPDATE_AT: datetime | None = None
     FRESHNESS_POLICY: FreshnessPolicy = FreshnessPolicy()
     _semaphore = asyncio.Semaphore(8)
+    _us_semaphore = asyncio.Semaphore(5)
+    US_FETCH_BUDGET_SECONDS: float = 5.0
+    _US_QUOTE_TTL_BY_STATE: dict[SessionState, float] = {
+        SessionState.CORE: 45.0,
+        SessionState.CONTINUOUS_24X7: 45.0,
+        SessionState.PRE_MARKET: 60.0,
+        SessionState.POST_MARKET: 60.0,
+        SessionState.OVERNIGHT: 300.0,
+        SessionState.MAINTENANCE: 300.0,
+        SessionState.CLOSED: 300.0,
+    }
+    _US_COVERED_SESSIONS: frozenset[SessionState] = frozenset(
+        {SessionState.PRE_MARKET, SessionState.CORE, SessionState.POST_MARKET}
+    )
+    _CEDEAR_GAP_CALCULATOR: CedearOvernightGapCalculator = CedearOvernightGapCalculator()
 
     # Caché en memoria de series reales (clave "TICKER:TIMEFRAME" -> (fetched_at_utc, ttl_s, barras))
     _BARS_CACHE: dict[str, tuple[datetime, float, list[dict[str, Any]]]] = {}
+    # Local 45s failure backoff marks per "TICKER:TIMEFRAME" (OBS-G1-16 c)
+    _BARS_FAILURE_MARKS: dict[str, tuple[datetime, float]] = {}
+    _BARS_FAILURE_WAIT_SECONDS: float = FAILED_DOWNLOAD_RETRY_SECONDS
     _BARS_TTL_SECONDS: dict[str, float] = {"1D": 20.0, "1W": 120.0, "1M": 600.0, "1Y": 600.0}
     _TIMEFRAME_RANGES: dict[str, tuple[str, str]] = {
         "1W": ("5d", "1h"),
@@ -1665,6 +1695,77 @@ class PublicMarket10YProvider:
             return True
         wait_seconds = effective_retry_wait(current_state, ok)
         return (now - attempted_at).total_seconds() >= wait_seconds
+
+    @classmethod
+    def _us_underlying_symbols(cls) -> tuple[str, ...]:
+        symbols: dict[str, None] = {}
+        for inst in cls._universe_targets():
+            if inst.get("asset_type") != "CEDEAR":
+                continue
+            spec = CEDEAR_SPECS.get(str(inst.get("ticker", "")).strip().upper())
+            if spec is not None and spec.is_confirmed:
+                symbols[spec.underlying_ticker] = None
+        return tuple(symbols)
+
+    @classmethod
+    def _is_us_key_due(
+        cls,
+        sym: str,
+        current_state: SessionState,
+        now: datetime,
+        *,
+        force: bool,
+    ) -> bool:
+        if force:
+            return True
+        mark = cls._SYNC_MARKS.get(f"US:{sym}")
+        if mark is None:
+            return True
+        attempted_at, mark_state, ok = mark
+        if mark_state is not current_state:
+            return True
+        ttl = cls._US_QUOTE_TTL_BY_STATE[current_state]
+        wait_seconds = ttl if ok else min(ttl, FAILED_DOWNLOAD_RETRY_SECONDS)
+        return (now - attempted_at).total_seconds() >= wait_seconds
+
+    @classmethod
+    def _parse_us_chart_point(
+        cls,
+        payload: Any,
+        observed_at: datetime,
+        mgr: MultiCalendarSessionManager,
+    ) -> tuple[float, datetime, SessionState] | None:
+        """Return (price_usd, market_time_utc, us_session) from the last valid 5m Yahoo point."""
+        if not isinstance(payload, Mapping):
+            return None
+        results = (payload.get("chart") or {}).get("result") or []
+        if not results or not isinstance(results[0], Mapping):
+            return None
+        timestamps = results[0].get("timestamp") or []
+        quotes = (results[0].get("indicators") or {}).get("quote") or []
+        if not timestamps or not quotes or not isinstance(quotes[0], Mapping):
+            return None
+        closes = quotes[0].get("close") or []
+        obs_utc = observed_at.astimezone(UTC)
+        limit = min(len(timestamps), len(closes))
+        for idx in range(limit - 1, -1, -1):
+            raw_close = closes[idx]
+            raw_ts = timestamps[idx]
+            if not cls._finite_number(raw_close, positive=True):
+                continue
+            if isinstance(raw_ts, bool) or not isinstance(raw_ts, int) or raw_ts <= 0:
+                continue
+            try:
+                market_dt = datetime.fromtimestamp(raw_ts, tz=UTC)
+            except (OverflowError, OSError, ValueError):
+                continue
+            if (market_dt - obs_utc).total_seconds() > _MAX_FUTURE_MARKET_TIME_SECONDS:
+                continue
+            point_session = mgr.get_session(MarketCalendarId.US_EQUITIES_23X5, at=market_dt).state
+            if point_session not in cls._US_COVERED_SESSIONS:
+                continue
+            return round(float(raw_close), 4), market_dt, point_session
+        return None
 
     @classmethod
     def _update_sync_mark_if_newer(
@@ -1791,6 +1892,7 @@ class PublicMarket10YProvider:
         source: str,
         previous_close: float,
         market_time: datetime | None = None,
+        session_date: str | date | None = None,
     ) -> None:
         """
         Live State Ratchet: el último precio real descargado reemplaza en memoria a la
@@ -1809,6 +1911,17 @@ class PublicMarket10YProvider:
         ):
             market_time_iso = market_time.astimezone(UTC).isoformat()
 
+        session_date_iso: str | None = None
+        if isinstance(session_date, date) and not isinstance(session_date, datetime):
+            session_date_iso = session_date.isoformat()
+        elif isinstance(session_date, str) and len(session_date) == 10:
+            try:
+                parsed_d = date.fromisoformat(session_date)
+                if parsed_d.isoformat() == session_date:
+                    session_date_iso = session_date
+            except ValueError:
+                session_date_iso = None
+
         inst["target_price"] = real_price
         seed = BYMA_CURATED_UNIVERSE_MAP.get(inst["ticker"])
         if seed is not None:
@@ -1819,6 +1932,7 @@ class PublicMarket10YProvider:
             "source": source,
             "observed_at": observed_at.isoformat(),
             "market_time": market_time_iso,
+            "session_date": session_date_iso,
         }
         last = cls._LAST_REAL_UPDATE_AT
         if last is None or observed_at > last:
@@ -2043,10 +2157,237 @@ class PublicMarket10YProvider:
         return float(inst.get("target_price", 1000.0))
 
     @classmethod
+    def sessions_payload(cls, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+        """Session summary for BYMA_EQUITY, BYMA_FIXED_INCOME, and US_EQUITIES_23X5."""
+        now_utc = (now if now is not None else cls._CLOCK()).astimezone(UTC)
+        mgr = cls._session_manager()
+        result: dict[str, dict[str, Any]] = {}
+        for cal in (
+            MarketCalendarId.BYMA_EQUITY,
+            MarketCalendarId.BYMA_FIXED_INCOME,
+            MarketCalendarId.US_EQUITIES_23X5,
+        ):
+            info = mgr.get_session(cal, at=now_utc)
+            result[cal.value] = {
+                "state": info.state.value,
+                "is_trading_active": info.is_trading_active,
+            }
+        return result
+
+    @staticmethod
+    def _decimal_to_finite_float(value: Decimal | None) -> float | None:
+        if value is None or not value.is_finite():
+            return None
+        as_float = float(value)
+        if not math.isfinite(as_float):
+            return None
+        return 0.0 if as_float == 0.0 else as_float
+
+    @classmethod
+    def _cedear_gap_to_dict(cls, result: CedearOvernightGapResult) -> dict[str, Any]:
+        """Serialize a CedearOvernightGapResult to JSON-safe dict with numeric floats (ADR-0008 D5)."""
+        return {
+            "ticker": result.ticker,
+            "underlying_ticker": result.underlying_ticker,
+            "ratio": cls._decimal_to_finite_float(result.ratio),
+            "theoretical_price_ars": cls._decimal_to_finite_float(result.theoretical_price_ars),
+            "gap_nominal_ars": cls._decimal_to_finite_float(result.gap_nominal_ars),
+            "gap_pct": cls._decimal_to_finite_float(result.gap_pct),
+            "byma_close_ars": cls._decimal_to_finite_float(result.byma_close_ars),
+            "byma_close_at": (
+                result.byma_close_at.astimezone(UTC).isoformat()
+                if result.byma_close_at is not None
+                else None
+            ),
+            "us_price_usd": cls._decimal_to_finite_float(result.us_price_usd),
+            "us_price_at": (
+                result.us_price_at.astimezone(UTC).isoformat()
+                if result.us_price_at is not None
+                else None
+            ),
+            "us_price_session": (
+                result.us_price_session.value if result.us_price_session is not None else None
+            ),
+            "us_current_session": result.us_current_session.value,
+            "ccl_rate": cls._decimal_to_finite_float(result.ccl_rate),
+            "ccl_observed_at": (
+                result.ccl_observed_at.astimezone(UTC).isoformat()
+                if result.ccl_observed_at is not None
+                else None
+            ),
+            "ccl_source": result.ccl_source,
+            "overnight_source_available": result.overnight_source_available,
+            "gap_reason": result.gap_reason.value if result.gap_reason is not None else None,
+            "informational_only": result.informational_only,
+            "theoretical_currency": result.theoretical_currency,
+            "us_currency": result.us_currency,
+        }
+
+    @staticmethod
+    def _parse_iso_datetime_utc(raw: Any) -> datetime | None:
+        if isinstance(raw, datetime):
+            if raw.tzinfo is None or raw.utcoffset() is None:
+                return None
+            return raw.astimezone(UTC)
+        if isinstance(raw, str):
+            try:
+                parsed = datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                return None
+            return parsed.astimezone(UTC)
+        return None
+
+    @staticmethod
+    def _parse_iso_date(raw: Any) -> date | None:
+        if isinstance(raw, date) and not isinstance(raw, datetime):
+            return raw
+        if isinstance(raw, str) and len(raw) == 10:
+            try:
+                parsed = date.fromisoformat(raw)
+                return parsed if parsed.isoformat() == raw else None
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def compute_cedear_gap_payload(
+        cls,
+        ticker: str,
+        *,
+        now: datetime | None = None,
+        real_prices: Mapping[str, Mapping[str, Any]] | None = None,
+        us_prices: Mapping[str, Mapping[str, Any]] | None = None,
+        fx: tuple[float, float] | None = None,
+        fx_last_update_at: datetime | None = None,
+        use_live_state_defaults: bool = True,
+    ) -> dict[str, Any]:
+        """Compute JSON-safe informational overnight gap for one CEDEAR using the shared calculator."""
+        now_utc = (now if now is not None else cls._CLOCK()).astimezone(UTC)
+        norm = (ticker or "").strip().upper()
+        rp_map = (
+            cls._REAL_PRICES
+            if (real_prices is None and use_live_state_defaults)
+            else (real_prices or {})
+        )
+        us_map = (
+            cls._US_PRICES if (us_prices is None and use_live_state_defaults) else (us_prices or {})
+        )
+        effective_fx = cls._FX_STATE if (fx is None and use_live_state_defaults) else fx
+        effective_fx_at = (
+            cls._FX_LAST_UPDATE_AT
+            if (fx_last_update_at is None and use_live_state_defaults and fx is None)
+            else fx_last_update_at
+        )
+
+        spec = CEDEAR_SPECS.get(norm)
+        real_entry = rp_map.get(norm)
+        byma_is_real = real_entry is not None
+        byma_close_ars = real_entry.get("price") if real_entry is not None else None
+        byma_session_date = (
+            cls._parse_iso_date(real_entry.get("session_date")) if real_entry is not None else None
+        )
+        byma_observed_at = (
+            cls._parse_iso_datetime_utc(real_entry.get("observed_at"))
+            if real_entry is not None
+            else None
+        )
+
+        ccl_rate = (
+            effective_fx[0] if (effective_fx is not None and effective_fx_at is not None) else None
+        )
+        ccl_source = (
+            "DOLARAPI_CCL" if (ccl_rate is not None and effective_fx_at is not None) else None
+        )
+
+        underlying = spec.underlying_ticker if spec is not None else None
+        us_entry = us_map.get(underlying) if underlying else None
+        us_price_usd = us_entry.get("price") if us_entry is not None else None
+        us_market_time = (
+            cls._parse_iso_datetime_utc(us_entry.get("market_time"))
+            if us_entry is not None
+            else None
+        )
+        us_observed_at = (
+            cls._parse_iso_datetime_utc(us_entry.get("observed_at"))
+            if us_entry is not None
+            else None
+        )
+
+        calc = cls._CEDEAR_GAP_CALCULATOR
+        if calc._freshness_policy != cls.FRESHNESS_POLICY:
+            calc._freshness_policy = cls.FRESHNESS_POLICY
+
+        result = calc.calculate(
+            ticker=norm,
+            now=now_utc,
+            byma_close_ars=byma_close_ars,
+            byma_session_date=byma_session_date,
+            byma_observed_at=byma_observed_at,
+            byma_is_real=byma_is_real,
+            ccl_rate=ccl_rate,
+            ccl_observed_at=effective_fx_at,
+            ccl_source=ccl_source,
+            us_price_usd=us_price_usd,
+            us_market_time=us_market_time,
+            us_observed_at=us_observed_at,
+        )
+        return cls._cedear_gap_to_dict(result)
+
+    @classmethod
+    def _cedear_tickers_in_universe(cls) -> tuple[str, ...]:
+        seen: dict[str, None] = {}
+        for inst in cls._universe_targets():
+            if inst.get("asset_type") == "CEDEAR":
+                seen[str(inst["ticker"]).strip().upper()] = None
+        for sym in CEDEAR_SPECS:
+            seen.setdefault(sym, None)
+        return tuple(seen)
+
+    @classmethod
+    def compute_cedear_gaps_payload(
+        cls, *, now: datetime | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """Evaluate informational overnight gaps for every CEDEAR in memory (zero HTTP)."""
+        now_utc = (now if now is not None else cls._CLOCK()).astimezone(UTC)
+        return {
+            ticker: cls.compute_cedear_gap_payload(ticker, now=now_utc)
+            for ticker in cls._cedear_tickers_in_universe()
+        }
+
+    @classmethod
+    def compute_cedear_gaps_for_snapshot(
+        cls,
+        snapshot: MarketSnapshot,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Evaluate informational overnight gaps from a MarketSnapshot for WS fan-out."""
+        now_utc = (now if now is not None else cls._CLOCK()).astimezone(UTC)
+        tickers: dict[str, None] = {sym: None for sym in cls._cedear_tickers_in_universe()}
+        for ticker, quote in snapshot.quotes.items():
+            if quote.get("asset_type") == "CEDEAR":
+                tickers[ticker] = None
+        return {
+            ticker: cls.compute_cedear_gap_payload(
+                ticker,
+                now=now_utc,
+                real_prices=snapshot.real_prices,
+                us_prices=snapshot.us_prices,
+                fx=snapshot.fx,
+                fx_last_update_at=snapshot.fx_last_update_at,
+                use_live_state_defaults=False,
+            )
+            for ticker in tickers
+        }
+
+    @classmethod
     def build_snapshot(cls) -> MarketSnapshot:
         """
-        The leader's view of one cycle: real prices, the real fields of each live quote, FX
-        and freshness marks. Micro-ticked fields and seeds never enter it.
+        The leader's view of one cycle: real prices, the real fields of each live quote, FX,
+        freshness marks, and isolated US underlying prices. Micro-ticked fields and seeds never
+        enter it.
         """
         real_prices = {
             ticker: entry
@@ -2062,10 +2403,28 @@ class PublicMarket10YProvider:
                 continue
             if not all(cls._finite_number(live.get(f)) for f in cls._SNAPSHOT_QUOTE_PRICE_FIELDS):
                 continue
-            quotes[ticker] = {
+            quote_entry: dict[str, Any] = {
                 f: live[f]
                 for f in cls._SNAPSHOT_QUOTE_TEXT_FIELDS + cls._SNAPSHOT_QUOTE_PRICE_FIELDS
             }
+            if cls._finite_number(live.get("high_price"), positive=True):
+                quote_entry["high_price"] = round(float(live["high_price"]), 2)
+            if cls._finite_number(live.get("low_price"), positive=True):
+                quote_entry["low_price"] = round(float(live["low_price"]), 2)
+            if cls._finite_number(live.get("volume_shares")) and live["volume_shares"] >= 0:
+                quote_entry["volume_shares"] = int(live["volume_shares"])
+            quotes[ticker] = quote_entry
+
+        us_prices: dict[str, dict[str, Any]] = {}
+        for sym, entry in cls._US_PRICES.items():
+            if (
+                cls._finite_number(entry.get("price"), positive=True)
+                and isinstance(entry.get("market_time"), str)
+                and isinstance(entry.get("observed_at"), str)
+                and isinstance(entry.get("source"), str)
+            ):
+                us_prices[sym] = dict(entry)
+
         last_sync = cls._LAST_EXTERNAL_SYNC
         generated_at = cls._CLOCK()
         cls._L1_GENERATED_AT = generated_at
@@ -2082,6 +2441,7 @@ class PublicMarket10YProvider:
             fx=cls._FX_STATE,
             fx_last_update_at=cls._FX_LAST_UPDATE_AT,
             last_real_update_at=cls._LAST_REAL_UPDATE_AT,
+            us_prices=us_prices,
         )
 
     @classmethod
@@ -2127,6 +2487,21 @@ class PublicMarket10YProvider:
         open_p = float(real["open_price"])
         prev = float(real["previous_close"])
         chg_nom = round(base - prev, 2)
+        high_p = (
+            round(float(real["high_price"]), 2)
+            if cls._finite_number(real.get("high_price"), positive=True)
+            else round(max(base, open_p), 2)
+        )
+        low_p = (
+            round(float(real["low_price"]), 2)
+            if cls._finite_number(real.get("low_price"), positive=True)
+            else round(min(base, open_p), 2)
+        )
+        vol = (
+            int(real["volume_shares"])
+            if cls._finite_number(real.get("volume_shares")) and real["volume_shares"] >= 0
+            else 0
+        )
         return {
             "ticker": ticker,
             "name": real["name"],
@@ -2135,12 +2510,12 @@ class PublicMarket10YProvider:
             "last_price": base,
             "base_price": base,
             "open_price": open_p,
-            "high_price": round(max(base, open_p), 2),
-            "low_price": round(min(base, open_p), 2),
+            "high_price": high_p,
+            "low_price": low_p,
             "previous_close": prev,
             "change_pct": round(chg_nom / prev * 100.0, 2) if prev > 0 else 0.0,
             "change_nominal": chg_nom,
-            "volume_shares": 0,
+            "volume_shares": vol,
             "updated_at": now_iso,
             "data_source": data_source,
             "ccl_rate": fx[0],
@@ -2151,11 +2526,13 @@ class PublicMarket10YProvider:
     def _apply_snapshot(cls, snapshot: MarketSnapshot) -> None:
         """
         Overwrite the real fields of the local copy and derive display prices directly from
-        them (no micro-ticks). Volume is preserved when this worker downloaded it; entries
-        created purely from the v1 snapshot start with volume_shares=0.
+        them (no micro-ticks). Optional high/low/volume from the v1 snapshot replace derived
+        defaults; legacy snapshots without volume preserve what this worker downloaded.
         """
         cls._REAL_PRICES.clear()
         cls._REAL_PRICES.update({t: dict(e) for t, e in snapshot.real_prices.items()})
+        cls._US_PRICES.clear()
+        cls._US_PRICES.update({sym: dict(e) for sym, e in snapshot.us_prices.items()})
         cls._SESSION_OPEN.clear()
         cls._SESSION_OPEN.update(snapshot.session_open)
         cls._FX_STATE = snapshot.fx
@@ -2183,8 +2560,18 @@ class PublicMarket10YProvider:
             live["last_price"] = base
             live["change_nominal"] = chg_nom
             live["change_pct"] = chg_pct
-            live["high_price"] = round(max(base, open_p), 2)
-            live["low_price"] = round(min(base, open_p), 2)
+            live["high_price"] = (
+                round(float(real["high_price"]), 2)
+                if cls._finite_number(real.get("high_price"), positive=True)
+                else round(max(base, open_p), 2)
+            )
+            live["low_price"] = (
+                round(float(real["low_price"]), 2)
+                if cls._finite_number(real.get("low_price"), positive=True)
+                else round(min(base, open_p), 2)
+            )
+            if cls._finite_number(real.get("volume_shares")) and real["volume_shares"] >= 0:
+                live["volume_shares"] = int(real["volume_shares"])
             live["updated_at"] = now_iso
             live["data_source"] = source
             live["ccl_rate"], live["mep_rate"] = snapshot.fx
@@ -2207,6 +2594,13 @@ class PublicMarket10YProvider:
             mark_state = mgr.get_session(cal, at=observed_utc).state
             cls._update_sync_mark_if_newer(ticker, observed_utc, mark_state, True)
 
+        for sym, us_entry in snapshot.us_prices.items():
+            us_obs_utc = cls._parse_iso_datetime_utc(us_entry.get("observed_at"))
+            if us_obs_utc is None:
+                continue
+            us_mark_state = mgr.get_session(MarketCalendarId.US_EQUITIES_23X5, at=us_obs_utc).state
+            cls._update_sync_mark_if_newer(f"US:{sym}", us_obs_utc, us_mark_state, True)
+
         if snapshot.fx_last_update_at is not None:
             fx_dt = snapshot.fx_last_update_at.astimezone(UTC)
             fx_state = mgr.get_session(MarketCalendarId.BYMA_EQUITY, at=fx_dt).state
@@ -2225,6 +2619,15 @@ class PublicMarket10YProvider:
                 cal = cls._resolve_instrument_calendar(mgr, inst)
                 mark_state = mgr.get_session(cal, at=sync_dt).state
                 cls._update_sync_mark_if_newer(ticker, sync_dt, mark_state, False)
+            byma_at_sync = mgr.get_session(MarketCalendarId.BYMA_EQUITY, at=sync_dt).state
+            if byma_at_sync is not SessionState.CORE:
+                us_state_at_sync = mgr.get_session(
+                    MarketCalendarId.US_EQUITIES_23X5, at=sync_dt
+                ).state
+                for sym in cls._us_underlying_symbols():
+                    if sym in snapshot.us_prices:
+                        continue
+                    cls._update_sync_mark_if_newer(f"US:{sym}", sync_dt, us_state_at_sync, False)
 
         cls._L1_GENERATED_AT = snapshot.generated_at
 
@@ -2412,7 +2815,16 @@ class PublicMarket10YProvider:
             if cls._is_key_due(inst["ticker"], state, now, force=force):
                 due_targets.append((inst, cal, state))
 
-        if not fx_due and not due_targets:
+        us_state = mgr.get_session(MarketCalendarId.US_EQUITIES_23X5, at=now).state
+        due_us_symbols: list[str] = []
+        if fx_state is not SessionState.CORE:
+            due_us_symbols = [
+                sym
+                for sym in cls._us_underlying_symbols()
+                if cls._is_us_key_due(sym, us_state, now, force=force)
+            ]
+
+        if not fx_due and not due_targets and not due_us_symbols:
             return
 
         # Write provisional failure marks synchronously before the first await.
@@ -2420,308 +2832,500 @@ class PublicMarket10YProvider:
             cls._SYNC_MARKS["FX"] = (now, fx_state, False)
         for inst, _cal, state in due_targets:
             cls._SYNC_MARKS[inst["ticker"]] = (now, state, False)
+        for sym in due_us_symbols:
+            cls._SYNC_MARKS[f"US:{sym}"] = (now, us_state, False)
 
         try:
             async with httpx.AsyncClient(headers=cls.DEFAULT_HEADERS, timeout=2.5) as client:
-                if fx_due:
-                    fx_before = cls._FX_LAST_UPDATE_AT
-                    ccl_rate, mep_rate = await cls.fetch_live_fx_rates(
-                        client, on_connector_attempt=on_connector_attempt
-                    )
-                    cls._FX_STATE = (ccl_rate, mep_rate)
-                    fx_ok = cls._FX_LAST_UPDATE_AT is not None and (
-                        fx_before is None or cls._FX_LAST_UPDATE_AT > fx_before
-                    )
-                    cls._SYNC_MARKS["FX"] = (now, fx_state, fx_ok)
-                else:
-                    ccl_rate, mep_rate = cls._FX_STATE
 
-                async def _fetch_single_instrument(
-                    inst: dict[str, Any], cal: MarketCalendarId
-                ) -> tuple[dict[str, Any], bool]:
-                    t = inst["ticker"]
-                    async with cls._semaphore:
-                        # 1. Yahoo Finance
-                        yahoo_sym = inst.get("yahoo_symbol", f"{t}.BA")
-                        yahoo_started = time.perf_counter()
-                        yahoo_status: int | None = None
-                        try:
-                            url = cls.YAHOO_V8_URL.format(
-                                symbol=yahoo_sym, range_param="5d", interval_param="1d"
-                            )
-                            r = await client.get(await ssrf_checked_url(url))
-                            yahoo_status = r.status_code
-                            if r.status_code == 200:
-                                payload = r.json()
-                                result = (
-                                    (payload.get("chart") or {}).get("result", [])
-                                    if isinstance(payload, dict)
-                                    else []
-                                )
-                                if result:
-                                    meta = result[0].get("meta", {})
-                                    indicators = (
-                                        result[0].get("indicators", {}).get("quote", [{}])[0]
-                                    )
-                                    raw_closes = indicators.get("close", [])
-                                    closes = [c for c in raw_closes if c is not None and c > 0]
-                                    opens = [
-                                        o
-                                        for o in indicators.get("open", [])
-                                        if o is not None and o > 0
-                                    ]
-                                    last_p = meta.get("regularMarketPrice") or (
-                                        closes[-1] if closes else None
-                                    )
-                                    # On 5d range chartPreviousClose predates the whole window;
-                                    # derive prior session close from the daily series.
-                                    session_bar_pending = (
-                                        bool(raw_closes) and raw_closes[-1] is None
-                                    )
-                                    prior_closes = closes if session_bar_pending else closes[:-1]
-                                    prev_c = (
-                                        (prior_closes[-1] if prior_closes else None)
-                                        or meta.get("chartPreviousClose")
-                                        or last_p
-                                    )
-                                    if last_p and float(last_p) > 0:
-                                        last_val = float(last_p)
-                                        prev_val = float(prev_c or last_val)
-                                        chg_nom = round(last_val - prev_val, 2)
-                                        chg_pct = (
-                                            round((chg_nom / prev_val) * 100.0, 2)
-                                            if prev_val > 0
-                                            else 0.0
-                                        )
-                                        high_p = meta.get("regularMarketDayHigh") or (
-                                            max(closes) if closes else last_val
-                                        )
-                                        low_p = meta.get("regularMarketDayLow") or (
-                                            min(closes) if closes else last_val
-                                        )
-                                        # 0 = not reported; the catalog figure is not a quote
-                                        vol = meta.get("regularMarketVolume") or 0
-                                        day_open = meta.get("regularMarketOpen") or (
-                                            opens[-1] if opens else prev_val
-                                        )
-                                        yahoo_market_time = cls._yahoo_price_time(
-                                            meta, cls._CLOCK()
-                                        )
-                                        cls._ratchet_seed_price(
-                                            inst,
-                                            last_val,
-                                            "YAHOO_LIVE",
-                                            prev_val,
-                                            market_time=yahoo_market_time,
-                                        )
-                                        if meta.get("regularMarketOpen") or opens:
-                                            cls._SESSION_OPEN[t] = round(float(day_open), 2)
-                                        _observe_attempt(
-                                            on_connector_attempt,
-                                            "yahoo",
-                                            yahoo_started,
-                                            status_code=200,
-                                            parsed=True,
-                                        )
-                                        return (
-                                            {
-                                                "ticker": t,
-                                                "name": inst["name"],
-                                                "asset_type": inst["asset_type"],
-                                                "currency": inst["currency"],
-                                                "last_price": round(last_val, 2),
-                                                "base_price": round(last_val, 2),
-                                                "open_price": round(float(day_open), 2),
-                                                "high_price": round(float(high_p), 2),
-                                                "low_price": round(float(low_p), 2),
-                                                "previous_close": round(prev_val, 2),
-                                                "change_pct": chg_pct,
-                                                "change_nominal": chg_nom,
-                                                "volume_shares": int(vol),
-                                                "updated_at": now_iso,
-                                                "data_source": "YAHOO_LIVE",
-                                                "ccl_rate": ccl_rate,
-                                                "mep_rate": mep_rate,
-                                            },
-                                            True,
-                                        )
-                            _observe_attempt(
-                                on_connector_attempt,
-                                "yahoo",
-                                yahoo_started,
-                                status_code=yahoo_status,
-                                parsed=False,
-                            )
-                        except Exception as exc:
-                            if yahoo_status == 200:
-                                _observe_attempt(
-                                    on_connector_attempt,
-                                    "yahoo",
-                                    yahoo_started,
-                                    status_code=200,
-                                    parsed=False,
-                                )
-                            else:
-                                _observe_attempt(
-                                    on_connector_attempt,
-                                    "yahoo",
-                                    yahoo_started,
-                                    error=exc,
-                                )
-                            logger.debug("Market data step failed, falling back: %s", exc)
+                async def _run_fx_and_byma() -> None:
+                    if not fx_due and not due_targets:
+                        return
+                    if fx_due:
+                        fx_before = cls._FX_LAST_UPDATE_AT
+                        ccl_rate, mep_rate = await cls.fetch_live_fx_rates(
+                            client, on_connector_attempt=on_connector_attempt
+                        )
+                        cls._FX_STATE = (ccl_rate, mep_rate)
+                        fx_ok = cls._FX_LAST_UPDATE_AT is not None and (
+                            fx_before is None or cls._FX_LAST_UPDATE_AT > fx_before
+                        )
+                        cls._SYNC_MARKS["FX"] = (now, fx_state, fx_ok)
+                    else:
+                        ccl_rate, mep_rate = cls._FX_STATE
 
-                        # 2. Google Finance Fallback (:BCBA, BYMA instruments only)
-                        if cal in (
-                            MarketCalendarId.BYMA_EQUITY,
-                            MarketCalendarId.BYMA_FIXED_INCOME,
-                        ):
-                            gf_started = time.perf_counter()
-                            gf_status: int | None = None
+                    async def _fetch_single_instrument(
+                        inst: dict[str, Any], cal: MarketCalendarId
+                    ) -> tuple[dict[str, Any], bool]:
+                        t = inst["ticker"]
+                        async with cls._semaphore:
+                            # 1. Yahoo Finance
+                            yahoo_sym = inst.get("yahoo_symbol", f"{t}.BA")
+                            yahoo_started = time.perf_counter()
+                            yahoo_status: int | None = None
                             try:
-                                gf_url = cls.GOOGLE_FINANCE_URL.format(ticker=t)
-                                r = await client.get(await ssrf_checked_url(gf_url))
-                                gf_status = r.status_code
-                                if r.status_code == 200 and t.lower() in r.text.lower():
-                                    m = re.search(r'data-last-price="([\d\.]+)"', r.text)
-                                    if not m:
-                                        m = re.search(
-                                            r'jsname="Pdsbrc"[^>]*><span>\$?[\s\xa0]*([\d\.,]+)</span>',
-                                            r.text,
+                                url = cls.YAHOO_V8_URL.format(
+                                    symbol=yahoo_sym, range_param="5d", interval_param="1d"
+                                )
+                                r = await client.get(await ssrf_checked_url(url))
+                                yahoo_status = r.status_code
+                                if r.status_code == 200:
+                                    payload = r.json()
+                                    result = (
+                                        (payload.get("chart") or {}).get("result", [])
+                                        if isinstance(payload, dict)
+                                        else []
+                                    )
+                                    if result:
+                                        meta = result[0].get("meta", {})
+                                        timestamps = result[0].get("timestamp") or []
+                                        indicators = (
+                                            result[0].get("indicators", {}).get("quote", [{}])[0]
                                         )
-                                    if not m:
-                                        m = re.search(
-                                            r'<div class="YMlKec fxKbKc">\$?([\d\.,]+)</div>',
-                                            r.text,
+                                        raw_closes = indicators.get("close", [])
+                                        raw_highs = indicators.get("high") or []
+                                        raw_lows = indicators.get("low") or []
+                                        closes = [c for c in raw_closes if c is not None and c > 0]
+                                        opens = [
+                                            o
+                                            for o in indicators.get("open", [])
+                                            if o is not None and o > 0
+                                        ]
+                                        # Last daily bar with non-null positive close (session_date + OBS-G1-16 b)
+                                        last_bar_idx: int | None = None
+                                        for idx in range(len(raw_closes) - 1, -1, -1):
+                                            c_val = raw_closes[idx]
+                                            if cls._finite_number(c_val, positive=True):
+                                                last_bar_idx = idx
+                                                break
+                                        session_date_iso: str | None = None
+                                        if last_bar_idx is not None and last_bar_idx < len(
+                                            timestamps
+                                        ):
+                                            bar_ts = timestamps[last_bar_idx]
+                                            if (
+                                                not isinstance(bar_ts, bool)
+                                                and isinstance(bar_ts, int)
+                                                and bar_ts > 0
+                                            ):
+                                                try:
+                                                    session_date_iso = (
+                                                        datetime.fromtimestamp(
+                                                            bar_ts, tz=cls._calendar_tz(cal)
+                                                        )
+                                                        .date()
+                                                        .isoformat()
+                                                    )
+                                                except (OverflowError, OSError, ValueError):
+                                                    session_date_iso = None
+
+                                        last_p = meta.get("regularMarketPrice") or (
+                                            closes[-1] if closes else None
                                         )
-                                    if m:
-                                        raw = (
-                                            m.group(1).replace("$", "").replace("\xa0", "").strip()
+                                        # On 5d range chartPreviousClose predates the whole window;
+                                        # derive prior session close from the daily series.
+                                        session_bar_pending = (
+                                            bool(raw_closes) and raw_closes[-1] is None
                                         )
-                                        if "," in raw and "." in raw:
-                                            raw = raw.replace(".", "").replace(",", ".")
-                                        elif "," in raw:
-                                            raw = raw.replace(",", ".")
-                                        last_val = float(raw)
-                                        prev_val = float(
-                                            cls._LIVE_STATE.get(t, {}).get("previous_close")
-                                            or last_val
+                                        prior_closes = (
+                                            closes if session_bar_pending else closes[:-1]
                                         )
-                                        cls._ratchet_seed_price(
-                                            inst,
-                                            last_val,
-                                            "GOOGLE_BCBA_LIVE",
-                                            prev_val,
-                                            market_time=None,
+                                        prev_c = (
+                                            (prior_closes[-1] if prior_closes else None)
+                                            or meta.get("chartPreviousClose")
+                                            or last_p
                                         )
-                                        chg_nom = round(last_val - prev_val, 2)
-                                        chg_pct = (
-                                            round((chg_nom / prev_val) * 100.0, 2)
-                                            if prev_val > 0
-                                            else 0.0
-                                        )
-                                        _observe_attempt(
-                                            on_connector_attempt,
-                                            "google",
-                                            gf_started,
-                                            status_code=200,
-                                            parsed=True,
-                                        )
-                                        return (
-                                            {
-                                                "ticker": t,
-                                                "name": inst["name"],
-                                                "asset_type": inst["asset_type"],
-                                                "currency": inst["currency"],
-                                                "last_price": round(last_val, 2),
-                                                "base_price": round(last_val, 2),
-                                                "open_price": round(prev_val, 2),
-                                                "high_price": round(max(last_val, prev_val), 2),
-                                                "low_price": round(min(last_val, prev_val), 2),
-                                                "previous_close": round(prev_val, 2),
-                                                "change_pct": chg_pct,
-                                                "change_nominal": chg_nom,
-                                                "volume_shares": 0,  # not scraped
-                                                "updated_at": now_iso,
-                                                "data_source": "GOOGLE_BCBA_LIVE",
-                                                "ccl_rate": ccl_rate,
-                                                "mep_rate": mep_rate,
-                                            },
-                                            True,
-                                        )
+                                        if last_p and float(last_p) > 0:
+                                            last_val = float(last_p)
+                                            prev_val = float(prev_c or last_val)
+                                            chg_nom = round(last_val - prev_val, 2)
+                                            chg_pct = (
+                                                round((chg_nom / prev_val) * 100.0, 2)
+                                                if prev_val > 0
+                                                else 0.0
+                                            )
+                                            day_open = meta.get("regularMarketOpen") or (
+                                                opens[-1] if opens else prev_val
+                                            )
+                                            day_open_val = float(day_open)
+                                            # OBS-G1-16 (b): day high/low only, never 5d closes extrema
+                                            last_bar_high = (
+                                                raw_highs[last_bar_idx]
+                                                if (
+                                                    last_bar_idx is not None
+                                                    and last_bar_idx < len(raw_highs)
+                                                    and cls._finite_number(
+                                                        raw_highs[last_bar_idx], positive=True
+                                                    )
+                                                )
+                                                else None
+                                            )
+                                            last_bar_low = (
+                                                raw_lows[last_bar_idx]
+                                                if (
+                                                    last_bar_idx is not None
+                                                    and last_bar_idx < len(raw_lows)
+                                                    and cls._finite_number(
+                                                        raw_lows[last_bar_idx], positive=True
+                                                    )
+                                                )
+                                                else None
+                                            )
+                                            meta_high = meta.get("regularMarketDayHigh")
+                                            meta_low = meta.get("regularMarketDayLow")
+                                            high_p = (
+                                                float(meta_high)
+                                                if cls._finite_number(meta_high, positive=True)
+                                                else (
+                                                    float(last_bar_high)
+                                                    if last_bar_high is not None
+                                                    else max(day_open_val, last_val)
+                                                )
+                                            )
+                                            low_p = (
+                                                float(meta_low)
+                                                if cls._finite_number(meta_low, positive=True)
+                                                else (
+                                                    float(last_bar_low)
+                                                    if last_bar_low is not None
+                                                    else min(day_open_val, last_val)
+                                                )
+                                            )
+                                            if high_p < low_p:
+                                                high_p = max(day_open_val, last_val)
+                                                low_p = min(day_open_val, last_val)
+                                            # 0 = not reported; the catalog figure is not a quote
+                                            vol = meta.get("regularMarketVolume") or 0
+                                            yahoo_market_time = cls._yahoo_price_time(
+                                                meta, cls._CLOCK()
+                                            )
+                                            cls._ratchet_seed_price(
+                                                inst,
+                                                last_val,
+                                                "YAHOO_LIVE",
+                                                prev_val,
+                                                market_time=yahoo_market_time,
+                                                session_date=session_date_iso,
+                                            )
+                                            if meta.get("regularMarketOpen") or opens:
+                                                cls._SESSION_OPEN[t] = round(day_open_val, 2)
+                                            _observe_attempt(
+                                                on_connector_attempt,
+                                                "yahoo",
+                                                yahoo_started,
+                                                status_code=200,
+                                                parsed=True,
+                                            )
+                                            return (
+                                                {
+                                                    "ticker": t,
+                                                    "name": inst["name"],
+                                                    "asset_type": inst["asset_type"],
+                                                    "currency": inst["currency"],
+                                                    "last_price": round(last_val, 2),
+                                                    "base_price": round(last_val, 2),
+                                                    "open_price": round(day_open_val, 2),
+                                                    "high_price": round(high_p, 2),
+                                                    "low_price": round(low_p, 2),
+                                                    "previous_close": round(prev_val, 2),
+                                                    "change_pct": chg_pct,
+                                                    "change_nominal": chg_nom,
+                                                    "volume_shares": int(vol),
+                                                    "updated_at": now_iso,
+                                                    "data_source": "YAHOO_LIVE",
+                                                    "ccl_rate": ccl_rate,
+                                                    "mep_rate": mep_rate,
+                                                },
+                                                True,
+                                            )
                                 _observe_attempt(
                                     on_connector_attempt,
-                                    "google",
-                                    gf_started,
-                                    status_code=gf_status,
+                                    "yahoo",
+                                    yahoo_started,
+                                    status_code=yahoo_status,
                                     parsed=False,
                                 )
                             except Exception as exc:
-                                if gf_status == 200:
+                                if yahoo_status == 200:
                                     _observe_attempt(
                                         on_connector_attempt,
-                                        "google",
-                                        gf_started,
+                                        "yahoo",
+                                        yahoo_started,
                                         status_code=200,
                                         parsed=False,
                                     )
                                 else:
                                     _observe_attempt(
                                         on_connector_attempt,
-                                        "google",
-                                        gf_started,
+                                        "yahoo",
+                                        yahoo_started,
                                         error=exc,
                                     )
                                 logger.debug("Market data step failed, falling back: %s", exc)
 
-                        # 3. No response for this ticker: keep previous live state (ok=False)
-                        if t in cls._LIVE_STATE:
-                            return dict(cls._LIVE_STATE[t]), False
+                            # 2. Google Finance Fallback (:BCBA, BYMA instruments only)
+                            if cal in (
+                                MarketCalendarId.BYMA_EQUITY,
+                                MarketCalendarId.BYMA_FIXED_INCOME,
+                            ):
+                                gf_started = time.perf_counter()
+                                gf_status: int | None = None
+                                try:
+                                    gf_url = cls.GOOGLE_FINANCE_URL.format(ticker=t)
+                                    r = await client.get(await ssrf_checked_url(gf_url))
+                                    gf_status = r.status_code
+                                    if r.status_code == 200 and t.lower() in r.text.lower():
+                                        m = re.search(r'data-last-price="([\d\.]+)"', r.text)
+                                        if not m:
+                                            m = re.search(
+                                                r'jsname="Pdsbrc"[^>]*><span>\$?[\s\xa0]*([\d\.,]+)</span>',
+                                                r.text,
+                                            )
+                                        if not m:
+                                            m = re.search(
+                                                r'<div class="YMlKec fxKbKc">\$?([\d\.,]+)</div>',
+                                                r.text,
+                                            )
+                                        if m:
+                                            raw = (
+                                                m.group(1)
+                                                .replace("$", "")
+                                                .replace("\xa0", "")
+                                                .strip()
+                                            )
+                                            if "," in raw and "." in raw:
+                                                raw = raw.replace(".", "").replace(",", ".")
+                                            elif "," in raw:
+                                                raw = raw.replace(",", ".")
+                                            last_val = float(raw)
+                                            prev_val = float(
+                                                cls._LIVE_STATE.get(t, {}).get("previous_close")
+                                                or last_val
+                                            )
+                                            cls._ratchet_seed_price(
+                                                inst,
+                                                last_val,
+                                                "GOOGLE_BCBA_LIVE",
+                                                prev_val,
+                                                market_time=None,
+                                                session_date=None,
+                                            )
+                                            chg_nom = round(last_val - prev_val, 2)
+                                            chg_pct = (
+                                                round((chg_nom / prev_val) * 100.0, 2)
+                                                if prev_val > 0
+                                                else 0.0
+                                            )
+                                            _observe_attempt(
+                                                on_connector_attempt,
+                                                "google",
+                                                gf_started,
+                                                status_code=200,
+                                                parsed=True,
+                                            )
+                                            return (
+                                                {
+                                                    "ticker": t,
+                                                    "name": inst["name"],
+                                                    "asset_type": inst["asset_type"],
+                                                    "currency": inst["currency"],
+                                                    "last_price": round(last_val, 2),
+                                                    "base_price": round(last_val, 2),
+                                                    "open_price": round(prev_val, 2),
+                                                    "high_price": round(max(last_val, prev_val), 2),
+                                                    "low_price": round(min(last_val, prev_val), 2),
+                                                    "previous_close": round(prev_val, 2),
+                                                    "change_pct": chg_pct,
+                                                    "change_nominal": chg_nom,
+                                                    "volume_shares": 0,  # not scraped
+                                                    "updated_at": now_iso,
+                                                    "data_source": "GOOGLE_BCBA_LIVE",
+                                                    "ccl_rate": ccl_rate,
+                                                    "mep_rate": mep_rate,
+                                                },
+                                                True,
+                                            )
+                                    _observe_attempt(
+                                        on_connector_attempt,
+                                        "google",
+                                        gf_started,
+                                        status_code=gf_status,
+                                        parsed=False,
+                                    )
+                                except Exception as exc:
+                                    if gf_status == 200:
+                                        _observe_attempt(
+                                            on_connector_attempt,
+                                            "google",
+                                            gf_started,
+                                            status_code=200,
+                                            parsed=False,
+                                        )
+                                    else:
+                                        _observe_attempt(
+                                            on_connector_attempt,
+                                            "google",
+                                            gf_started,
+                                            error=exc,
+                                        )
+                                    logger.debug("Market data step failed, falling back: %s", exc)
 
-                        # 4. Calibrated seed fallback (only when no live state exists; ok=False)
-                        seed_p = round(float(inst.get("target_price", 1000.0)), 2)
-                        return (
-                            {
-                                "ticker": t,
-                                "name": inst["name"],
-                                "asset_type": inst["asset_type"],
-                                "currency": inst["currency"],
-                                "last_price": seed_p,
-                                "base_price": seed_p,
-                                "open_price": seed_p,
-                                "high_price": seed_p,
-                                "low_price": seed_p,
-                                "previous_close": seed_p,
-                                "change_pct": 0.0,
-                                "change_nominal": 0.0,
-                                "volume_shares": 0,
-                                "updated_at": now_iso,
-                                "data_source": "CACHE_FALLBACK",
-                                "ccl_rate": ccl_rate,
-                                "mep_rate": mep_rate,
-                            },
-                            False,
+                            # 3. No response for this ticker: keep previous live state (ok=False)
+                            if t in cls._LIVE_STATE:
+                                return dict(cls._LIVE_STATE[t]), False
+
+                            # 4. Calibrated seed fallback (only when no live state exists; ok=False)
+                            seed_p = round(float(inst.get("target_price", 1000.0)), 2)
+                            return (
+                                {
+                                    "ticker": t,
+                                    "name": inst["name"],
+                                    "asset_type": inst["asset_type"],
+                                    "currency": inst["currency"],
+                                    "last_price": seed_p,
+                                    "base_price": seed_p,
+                                    "open_price": seed_p,
+                                    "high_price": seed_p,
+                                    "low_price": seed_p,
+                                    "previous_close": seed_p,
+                                    "change_pct": 0.0,
+                                    "change_nominal": 0.0,
+                                    "volume_shares": 0,
+                                    "updated_at": now_iso,
+                                    "data_source": "CACHE_FALLBACK",
+                                    "ccl_rate": ccl_rate,
+                                    "mep_rate": mep_rate,
+                                },
+                                False,
+                            )
+
+                    async def _sync_instrument(
+                        inst: dict[str, Any], cal: MarketCalendarId, state: SessionState
+                    ) -> None:
+                        # Committed per ticker: a price already stamped as observed must be the one
+                        # shown, even if the rest of the batch fails or is cancelled.
+                        quote, ok = await _fetch_single_instrument(inst, cal)
+                        cls._LIVE_STATE[quote["ticker"]] = quote
+                        cls._SYNC_MARKS[quote["ticker"]] = (now, state, ok)
+
+                    outcomes = await asyncio.gather(
+                        *(_sync_instrument(*target) for target in due_targets),
+                        return_exceptions=True,
+                    )
+                    for (inst, _cal, _state), outcome in zip(due_targets, outcomes, strict=True):
+                        if isinstance(outcome, Exception):
+                            logger.warning(
+                                "market_quote_sync_failed ticker=%s error=%s",
+                                inst["ticker"],
+                                type(outcome).__name__,
+                            )
+                    cls._LAST_EXTERNAL_SYNC = now.timestamp()
+
+                async def _sync_us_symbol(sym: str) -> None:
+                    use_5d = sym in cls._US_RANGE_FALLBACK
+                    range_param = "5d" if use_5d else "1d"
+                    url = cls.YAHOO_US_V8_URL.format(symbol=sym, range_param=range_param)
+                    started = time.perf_counter()
+                    http_status: int | None = None
+                    async with cls._us_semaphore:
+                        try:
+                            r = await client.get(await ssrf_checked_url(url))
+                            http_status = r.status_code
+                            if r.status_code == 200:
+                                observed_at = cls._CLOCK().astimezone(UTC)
+                                parsed_point = cls._parse_us_chart_point(r.json(), observed_at, mgr)
+                                if parsed_point is not None:
+                                    price_usd, market_dt, point_session = parsed_point
+                                    cls._US_RANGE_FALLBACK.discard(sym)
+                                    cls._US_PRICES[sym] = {
+                                        "price": price_usd,
+                                        "market_time": market_dt.isoformat(),
+                                        "observed_at": observed_at.isoformat(),
+                                        "session": point_session.value,
+                                        "source": "YAHOO_US_LIVE",
+                                    }
+                                    cls._SYNC_MARKS[f"US:{sym}"] = (now, us_state, True)
+                                    _observe_attempt(
+                                        on_connector_attempt,
+                                        "yahoo_us",
+                                        started,
+                                        status_code=200,
+                                        parsed=True,
+                                    )
+                                    return
+                                # Empty 1d chart -> switch to range=5d on NEXT cycle only.
+                                if not use_5d:
+                                    cls._US_RANGE_FALLBACK.add(sym)
+                            _observe_attempt(
+                                on_connector_attempt,
+                                "yahoo_us",
+                                started,
+                                status_code=http_status,
+                                parsed=False,
+                            )
+                        except Exception as exc:
+                            if http_status == 200:
+                                _observe_attempt(
+                                    on_connector_attempt,
+                                    "yahoo_us",
+                                    started,
+                                    status_code=200,
+                                    parsed=False,
+                                )
+                            else:
+                                _observe_attempt(
+                                    on_connector_attempt,
+                                    "yahoo_us",
+                                    started,
+                                    error=exc,
+                                )
+                            logger.debug("US quote step failed ticker=%s error=%s", sym, exc)
+
+                async def _run_us_batch() -> None:
+                    if not due_us_symbols:
+                        return
+                    tasks = [
+                        asyncio.create_task(_sync_us_symbol(sym), name=f"us-quote-{sym}")
+                        for sym in due_us_symbols
+                    ]
+                    try:
+                        done, pending = await asyncio.wait(
+                            tasks, timeout=cls.US_FETCH_BUDGET_SECONDS
                         )
+                        if pending:
+                            for task in pending:
+                                task.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                            logger.warning(
+                                "market_us_quotes_budget_exceeded budget_s=%.1f cancelled=%d completed=%d",
+                                cls.US_FETCH_BUDGET_SECONDS,
+                                len(pending),
+                                len(done),
+                            )
+                        for task in done:
+                            if not task.cancelled():
+                                exc = task.exception()
+                                if exc is not None:
+                                    logger.warning(
+                                        "market_us_quote_sync_failed error=%s", type(exc).__name__
+                                    )
+                    except BaseException:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
 
-                async def _sync_instrument(
-                    inst: dict[str, Any], cal: MarketCalendarId, state: SessionState
-                ) -> None:
-                    # Committed per ticker: a price already stamped as observed must be the one
-                    # shown, even if the rest of the batch fails or is cancelled.
-                    quote, ok = await _fetch_single_instrument(inst, cal)
-                    cls._LIVE_STATE[quote["ticker"]] = quote
-                    cls._SYNC_MARKS[quote["ticker"]] = (now, state, ok)
-
-                outcomes = await asyncio.gather(
-                    *(_sync_instrument(*target) for target in due_targets), return_exceptions=True
+                # Both branches always finish before the client closes: a failure in one never
+                # leaves the other running detached.
+                branches = await asyncio.gather(
+                    _run_fx_and_byma(), _run_us_batch(), return_exceptions=True
                 )
-                for (inst, _cal, _state), outcome in zip(due_targets, outcomes, strict=True):
-                    if isinstance(outcome, Exception):
+                for branch in branches:
+                    if isinstance(branch, Exception):
                         logger.warning(
-                            "market_quote_sync_failed ticker=%s error=%s",
-                            inst["ticker"],
-                            type(outcome).__name__,
+                            "market_download_branch_failed error=%s", type(branch).__name__
                         )
-                cls._LAST_EXTERNAL_SYNC = now.timestamp()
         except Exception as exc:
             logger.debug("Market data step failed, falling back: %s", exc)
 
@@ -2798,6 +3402,14 @@ class PublicMarket10YProvider:
             q["price_in_session"] = cls._is_price_in_session(
                 cls._REAL_PRICES.get(q["ticker"]), sess, now_utc
             )
+            if q.get("asset_type") == "CEDEAR":
+                try:
+                    q["overnight_gap"] = cls.compute_cedear_gap_payload(q["ticker"], now=now_utc)
+                except Exception:
+                    q.pop("overnight_gap", None)
+                    logger.exception("cedear_gap_quote_enrichment_failed ticker=%s", q["ticker"])
+            else:
+                q.pop("overnight_gap", None)
 
         result_dict = {q["ticker"]: q for q in quotes_list}
         result_dict["quotes"] = quotes_list
@@ -2809,6 +3421,7 @@ class PublicMarket10YProvider:
         result_dict["is_market_open"] = schedule["is_market_open"]
         result_dict["market_open_time"] = schedule["market_open_time"]
         result_dict["market_close_time"] = schedule["market_close_time"]
+        result_dict["sessions"] = cls.sessions_payload(now_utc)
         result_dict.update(cls.freshness_payload())
         return result_dict
 
@@ -3038,6 +3651,11 @@ class PublicMarket10YProvider:
         ):
             return [dict(b) for b in cached[2]]
 
+        # OBS-G1-16 (c): 45 s local failure backoff prevents hammering Yahoo on empty/failing tickers.
+        fail_mark = cls._BARS_FAILURE_MARKS.get(key)
+        if fail_mark is not None and 0.0 <= (now - fail_mark[0]).total_seconds() < fail_mark[1]:
+            return [dict(b) for b in cached[2]] if cached else []
+
         store = cls._shared_store()
         if store is not None:
             shared = await store.get_bars(clean, tf)
@@ -3053,7 +3671,10 @@ class PublicMarket10YProvider:
                     else 0.0
                 )
                 cls._BARS_CACHE[key] = (fetched_utc, shared_ttl, shared.bars)
+                cls._BARS_FAILURE_MARKS.pop(key, None)
                 return [dict(b) for b in shared.bars]
+            if await store.is_bars_failed(clean, tf):
+                return [dict(b) for b in cached[2]] if cached else []
             may_download = as_leader or (
                 clean not in cls.PREWARM_TICKERS and await store.try_bars_flight(clean, tf)
             )
@@ -3087,10 +3708,17 @@ class PublicMarket10YProvider:
             logger.debug("Market data step failed, falling back: %s", exc)
 
         if fresh:
+            cls._BARS_FAILURE_MARKS.pop(key, None)
             cls._BARS_CACHE[key] = (now, ttl_seconds, fresh)
             if store is not None and ttl_seconds > 0.0:
                 await store.set_bars(clean, tf, BarsEntry(fetched_at=now, bars=fresh), ttl_seconds)
             return [dict(b) for b in fresh]
+
+        # Empty response or error counts as failure: back off 45 s locally and in Redis.
+        fail_ttl = bounded_storage_ttl(cls._BARS_FAILURE_WAIT_SECONDS, sess, now)
+        cls._BARS_FAILURE_MARKS[key] = (now, fail_ttl)
+        if store is not None:
+            await store.mark_bars_failed(clean, tf, fail_ttl)
         if cached:
             return [dict(b) for b in cached[2]]
         return []

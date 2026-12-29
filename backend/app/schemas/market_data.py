@@ -3,6 +3,7 @@ Contratos canónicos de mercado e ingesta en vivo (Módulo 6 - Fase 1 & Fase II 
 DTOs inmutables basados en Pydantic v2 con validación defensiva estricta y precisión Decimal.
 """
 
+import math
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
@@ -271,3 +272,64 @@ class MarketSyncMetricsResponseDTO(BaseSchema):
     synced_count: int
     tickers: list[str]
     metrics: list[AssetFundamentalQuantMetricsDTO]
+
+
+class MarketSessionSummaryDTO(BaseSchema):
+    """Estado de sesión por calendario de mercado para endpoints y WebSocket (L-09)."""
+
+    state: str = Field(
+        description="Estado de sesión (CORE, PRE_MARKET, POST_MARKET, OVERNIGHT, MAINTENANCE, CLOSED, CONTINUOUS_24X7)"
+    )
+    is_trading_active: bool = Field(description="True si la rueda regular/continua está activa")
+
+
+class CedearOvernightGapDTO(BaseSchema):
+    """
+    Brecha teórica informativa de un CEDEAR fuera de rueda BYMA (L-09, T-2.1.5 / T-2.1.6).
+    Los importes salen como números JSON (float) tras el redondeo Decimal (ADR-0008 D5).
+    """
+
+    ticker: str
+    underlying_ticker: str | None = None
+    ratio: float | None = None
+    theoretical_price_ars: float | None = None
+    gap_nominal_ars: float | None = None
+    gap_pct: float | None = None
+    byma_close_ars: float | None = None
+    byma_close_at: datetime | None = None
+    us_price_usd: float | None = None
+    us_price_at: datetime | None = None
+    us_price_session: str | None = None
+    us_current_session: str
+    ccl_rate: float | None = None
+    ccl_observed_at: datetime | None = None
+    ccl_source: str | None = None
+    overnight_source_available: bool
+    gap_reason: str | None = None
+    informational_only: bool = True
+    theoretical_currency: str = "ARS"
+    us_currency: str = "USD"
+
+    @field_validator(
+        "ratio",
+        "theoretical_price_ars",
+        "gap_nominal_ars",
+        "gap_pct",
+        "byma_close_ars",
+        "us_price_usd",
+        "ccl_rate",
+    )
+    @classmethod
+    def validate_finite_number(cls, v: float | None) -> float | None:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("El valor numérico debe ser finito (sin NaN ni Infinito).")
+        return v
+
+
+class CedearGapsResponseDTO(BaseSchema):
+    """Respuesta pública de solo lectura para GET /api/v1/market/cedear-gaps (L-09)."""
+
+    gaps: dict[str, CedearOvernightGapDTO]
+    sessions: dict[str, MarketSessionSummaryDTO]
+    as_of: datetime
+    informational_only: bool = True

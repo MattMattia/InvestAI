@@ -106,6 +106,7 @@ KNOWN_CACHE_TIERS: frozenset[str] = frozenset(
 KNOWN_MARKET_CONNECTORS: frozenset[str] = frozenset(
     {
         "yahoo",
+        "yahoo_us",
         "google",
         "dolarapi",
         "history_api",

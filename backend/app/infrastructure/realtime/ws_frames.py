@@ -9,11 +9,15 @@ carry only a code: never internal detail nor an echo of what the client sent.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
 from app.domain.ports.market_state_store import MarketSnapshot
+from app.domain.services.market_data_provider import PublicMarket10YProvider
+
+logger = logging.getLogger("investai.ws")
 
 PROTOCOL_VERSION = 1
 
@@ -61,18 +65,35 @@ def encode_frame(frame_type: FrameType, data: dict[str, Any]) -> str:
     )
 
 
-def snapshot_frame(snapshot: MarketSnapshot, freshness: dict[str, Any]) -> str:
+def snapshot_frame(
+    snapshot: MarketSnapshot,
+    freshness: dict[str, Any],
+    *,
+    cedear_gaps: dict[str, dict[str, Any]] | None = None,
+    sessions: dict[str, dict[str, Any]] | None = None,
+) -> str:
     ccl, mep = snapshot.fx
-    return encode_frame(
-        FrameType.SNAPSHOT,
-        {
-            "generated_at": _utc_iso(snapshot.generated_at),
-            "real_prices": {ticker: dict(e) for ticker, e in snapshot.real_prices.items()},
-            "quotes": {ticker: dict(q) for ticker, q in snapshot.quotes.items()},
-            "fx": {"ccl": ccl, "mep": mep},
-            "freshness": freshness,
-        },
+    effective_sessions = (
+        sessions if sessions is not None else PublicMarket10YProvider.sessions_payload()
     )
+    payload: dict[str, Any] = {
+        "generated_at": _utc_iso(snapshot.generated_at),
+        "real_prices": {ticker: dict(e) for ticker, e in snapshot.real_prices.items()},
+        "quotes": {ticker: dict(q) for ticker, q in snapshot.quotes.items()},
+        "fx": {"ccl": ccl, "mep": mep},
+        "freshness": freshness,
+        "sessions": effective_sessions,
+    }
+    if cedear_gaps is not None:
+        payload["cedear_gaps"] = cedear_gaps
+    else:
+        try:
+            payload["cedear_gaps"] = PublicMarket10YProvider.compute_cedear_gaps_for_snapshot(
+                snapshot
+            )
+        except Exception:
+            logger.exception("ws_snapshot_cedear_gaps_failed")
+    return encode_frame(FrameType.SNAPSHOT, payload)
 
 
 def auth_ok_frame(exp: datetime) -> str:

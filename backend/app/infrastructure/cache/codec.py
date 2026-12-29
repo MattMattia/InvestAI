@@ -19,7 +19,7 @@ import json
 import logging
 import math
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -181,6 +181,24 @@ def _optional_aware_iso(value: Any, field: str) -> str | None:
     return _aware_iso(value, field)
 
 
+def _optional_iso_date(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    text = _text(value, field)
+    if len(text) != 10:
+        raise CodecError(f"{field} is not YYYY-MM-DD")
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as exc:
+        raise CodecError(f"{field} is not YYYY-MM-DD") from exc
+    if parsed.isoformat() != text:
+        raise CodecError(f"{field} is not YYYY-MM-DD")
+    return text
+
+
+_VALID_US_PRICE_SESSIONS = frozenset({"PRE_MARKET", "CORE", "POST_MARKET"})
+
+
 def _real_price(ticker: str, entry: Any) -> dict[str, Any]:
     entry = _mapping(entry, f"real_prices.{ticker}")
     result: dict[str, Any] = {
@@ -191,6 +209,24 @@ def _real_price(ticker: str, entry: Any) -> dict[str, Any]:
     }
     if "market_time" in entry:
         result["market_time"] = _optional_aware_iso(entry["market_time"], "market_time")
+    if "session_date" in entry:
+        result["session_date"] = _optional_iso_date(entry["session_date"], "session_date")
+    return result
+
+
+def _us_price(symbol: str, entry: Any) -> dict[str, Any]:
+    entry = _mapping(entry, f"us_prices.{symbol}")
+    result: dict[str, Any] = {
+        "price": _number(_require(entry, "price"), "price", positive=True),
+        "market_time": _aware_iso(_require(entry, "market_time"), "market_time"),
+        "observed_at": _aware_iso(_require(entry, "observed_at"), "observed_at"),
+        "source": _text(_require(entry, "source"), "source"),
+    }
+    if "session" in entry:
+        session_val = _text(entry["session"], "session")
+        if session_val not in _VALID_US_PRICE_SESSIONS:
+            raise CodecError(f"invalid us_prices session {session_val!r}")
+        result["session"] = session_val
     return result
 
 
@@ -202,6 +238,14 @@ def _quote(ticker: str, entry: Any) -> dict[str, Any]:
     entry = _mapping(entry, f"quotes.{ticker}")
     quote: dict[str, Any] = {f: _text(_require(entry, f), f) for f in _QUOTE_TEXT_FIELDS}
     quote.update({f: _number(_require(entry, f), f) for f in _QUOTE_PRICE_FIELDS})
+    for field in ("high_price", "low_price"):
+        if field in entry and entry[field] is not None:
+            quote[field] = _number(entry[field], field, positive=True)
+    if "volume_shares" in entry and entry["volume_shares"] is not None:
+        vol = _number(entry["volume_shares"], "volume_shares")
+        if vol < 0:
+            raise CodecError("volume_shares must be non-negative")
+        quote["volume_shares"] = int(vol)
     return quote
 
 
@@ -211,6 +255,17 @@ def _snapshot_from(data: Any) -> MarketSnapshot:
     if generated_at is None:
         raise CodecError("generated_at is required")
     fx = _mapping(_require(data, "fx"), "fx")
+    us_prices: dict[str, dict[str, Any]] = {}
+    raw_us_prices = data.get("us_prices")
+    if isinstance(raw_us_prices, Mapping):
+        for sym, raw_entry in raw_us_prices.items():
+            if not isinstance(sym, str) or not sym.strip():
+                continue
+            try:
+                us_prices[sym] = _us_price(sym, raw_entry)
+            except CodecError:
+                logger.warning("market_state_us_price_entry_dropped symbol=%s", sym)
+                continue
     return MarketSnapshot(
         generated_at=generated_at,
         last_external_sync_at=_optional_datetime(
@@ -238,6 +293,7 @@ def _snapshot_from(data: Any) -> MarketSnapshot:
         last_real_update_at=_optional_datetime(
             _require(data, "last_real_update_at"), "last_real_update_at"
         ),
+        us_prices=us_prices,
     )
 
 
@@ -295,6 +351,7 @@ def encode_snapshot(snapshot: MarketSnapshot) -> str:
         "fx": {"ccl": snapshot.fx[0], "mep": snapshot.fx[1]},
         "fx_last_update_at": snapshot.fx_last_update_at,
         "last_real_update_at": snapshot.last_real_update_at,
+        "us_prices": snapshot.us_prices,
     }
     raw = _encode_envelope(KIND_SNAPSHOT, data)
     # Validate on write too: a leader must never publish what every reader would drop.

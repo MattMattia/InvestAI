@@ -120,6 +120,9 @@ def provider_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Provider, "_LIVE_STATE", {})
     monkeypatch.setattr(Provider, "_SESSION_OPEN", {})
     monkeypatch.setattr(Provider, "_REAL_PRICES", {})
+    monkeypatch.setattr(Provider, "_US_PRICES", {})
+    monkeypatch.setattr(Provider, "_US_RANGE_FALLBACK", set())
+    monkeypatch.setattr(Provider, "_BARS_FAILURE_MARKS", {})
     monkeypatch.setattr(Provider, "_SYNC_MARKS", {})
     monkeypatch.setattr(Provider, "_LAST_EXTERNAL_SYNC", 0.0)
     monkeypatch.setattr(Provider, "_FX_STATE", (1668.8, 1581.1))
@@ -810,6 +813,179 @@ async def test_closed_socket_is_never_written_again(
 
     with pytest.raises((TimeoutError, ServerClosed)):
         await ws.receive_json(timeout=0.2)
+
+
+# ---------------------------------------------------------------------------------------------
+# L-09 Tanda 3: cedear_gaps and sessions in snapshot_frame & closed-BYMA WS updates
+# ---------------------------------------------------------------------------------------------
+
+
+def _closed_byma_cedear_snapshot(
+    *,
+    generated_at: datetime,
+    us_price: float = 141.83,
+    ccl: float = 1751.30,
+) -> MarketSnapshot:
+    byma_obs = datetime(2026, 12, 22, 21, 25, tzinfo=UTC)  # 18:25 ART (close 18:00 + 25m)
+    us_mt = datetime(2026, 12, 22, 21, 55, tzinfo=UTC)  # 16:55 ET (POST_MARKET, > BYMA close)
+    return MarketSnapshot(
+        generated_at=generated_at,
+        last_external_sync_at=byma_obs,
+        real_prices={
+            "NVDA": {
+                "price": 10370.0,
+                "previous_close": 10300.0,
+                "source": "YAHOO_LIVE",
+                "observed_at": byma_obs.isoformat(),
+                "session_date": "2026-12-22",
+            }
+        },
+        quotes={
+            "NVDA": {
+                "name": "NVIDIA Corp. (CEDEAR 24:1)",
+                "asset_type": "CEDEAR",
+                "currency": "ARS",
+                "base_price": 10370.0,
+                "open_price": 10320.0,
+                "previous_close": 10300.0,
+                "high_price": 10410.0,
+                "low_price": 10290.0,
+                "volume_shares": 410000,
+            }
+        },
+        session_open={"NVDA": 10320.0},
+        fx=(ccl, 1700.0),
+        fx_last_update_at=generated_at - timedelta(seconds=15),
+        last_real_update_at=byma_obs,
+        us_prices={
+            "NVDA": {
+                "price": us_price,
+                "market_time": us_mt.isoformat(),
+                "observed_at": (generated_at - timedelta(seconds=10)).isoformat(),
+                "session": "POST_MARKET",
+                "source": "YAHOO_US_LIVE",
+            }
+        },
+    )
+
+
+class TestWsCedearGapsAndSessions:
+    async def test_snapshot_frame_includes_cedear_gaps_sessions_and_json_numbers(
+        self,
+        memory_hub: MarketWebSocketHub,
+        users: dict[str, uuid.UUID],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.infrastructure.realtime import ws_frames
+
+        assert ws_frames.PROTOCOL_VERSION == 1
+        t_closed = datetime(2026, 12, 22, 22, 0, tzinfo=UTC)  # 19:00 ART (BYMA CLOSED)
+        monkeypatch.setattr(Provider, "_CLOCK", staticmethod(lambda: t_closed))
+        monkeypatch.setattr(Provider, "_US_PRICES", {})
+
+        memory_hub.publish_local(_closed_byma_cedear_snapshot(generated_at=t_closed))
+        ws = await _open(_app(memory_hub), _token(users["alice"]))
+        await ws.receive_json()  # auth.ok
+
+        frame = await ws.receive_json()
+        assert frame["v"] == 1
+        assert frame["type"] == "market.snapshot"
+        data = frame["data"]
+        assert set(data["sessions"].keys()) == {
+            "BYMA_EQUITY",
+            "BYMA_FIXED_INCOME",
+            "US_EQUITIES_23X5",
+        }
+        assert data["sessions"]["BYMA_EQUITY"] == {
+            "state": "CLOSED",
+            "is_trading_active": False,
+        }
+        assert data["sessions"]["US_EQUITIES_23X5"]["state"] == "POST_MARKET"
+        assert "cedear_gaps" in data
+        nvda_gap = data["cedear_gaps"]["NVDA"]
+        assert nvda_gap["gap_reason"] is None
+        assert nvda_gap["theoretical_price_ars"] == 10349.45
+        assert nvda_gap["gap_nominal_ars"] == -20.55
+        assert nvda_gap["gap_pct"] == -0.2
+        assert isinstance(nvda_gap["theoretical_price_ars"], int | float)
+        assert not isinstance(nvda_gap["theoretical_price_ars"], bool)
+        assert isinstance(nvda_gap["gap_pct"], int | float)
+        assert not isinstance(nvda_gap["gap_pct"], bool)
+        assert data["quotes"]["NVDA"]["volume_shares"] == 410000
+        assert data["quotes"]["NVDA"]["high_price"] == 10410.0
+        assert data["quotes"]["NVDA"]["low_price"] == 10290.0
+        await ws.disconnect()
+
+    async def test_hub_broadcasts_updated_gap_when_us_price_or_ccl_changes_with_byma_closed(
+        self,
+        memory_hub: MarketWebSocketHub,
+        users: dict[str, uuid.UUID],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t0 = datetime(2026, 12, 22, 22, 0, tzinfo=UTC)
+        monkeypatch.setattr(Provider, "_CLOCK", staticmethod(lambda: t0))
+        monkeypatch.setattr(Provider, "_US_PRICES", {})
+
+        ws = await _open(_app(memory_hub), _token(users["alice"]))
+        await ws.receive_json()  # auth.ok
+
+        assert memory_hub.publish_local(_closed_byma_cedear_snapshot(generated_at=t0)) is True
+        f1 = await ws.receive_json()
+        gap1 = f1["data"]["cedear_gaps"]["NVDA"]["gap_pct"]
+        assert gap1 == -0.2
+
+        # US price moves while BYMA quote stays identical -> hub MUST NOT omit frame
+        t1 = t0 + timedelta(seconds=60)
+        monkeypatch.setattr(Provider, "_CLOCK", staticmethod(lambda: t1))
+        assert (
+            memory_hub.publish_local(_closed_byma_cedear_snapshot(generated_at=t1, us_price=145.0))
+            is True
+        )
+        f2 = await ws.receive_json()
+        gap2 = f2["data"]["cedear_gaps"]["NVDA"]["gap_pct"]
+        assert gap2 is not None and gap2 > gap1
+
+        # CCL moves while BYMA quote and US price stay identical -> hub MUST emit frame
+        t2 = t1 + timedelta(seconds=60)
+        monkeypatch.setattr(Provider, "_CLOCK", staticmethod(lambda: t2))
+        assert (
+            memory_hub.publish_local(
+                _closed_byma_cedear_snapshot(generated_at=t2, us_price=145.0, ccl=1800.0)
+            )
+            is True
+        )
+        f3 = await ws.receive_json()
+        gap3 = f3["data"]["cedear_gaps"]["NVDA"]["gap_pct"]
+        assert gap3 is not None and gap3 > gap2
+        await ws.disconnect()
+
+    async def test_snapshot_frame_omits_cedear_gaps_and_logs_on_calculator_error(
+        self,
+        memory_hub: MarketWebSocketHub,
+        users: dict[str, uuid.UUID],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        t0 = datetime(2026, 12, 22, 22, 0, tzinfo=UTC)
+        monkeypatch.setattr(Provider, "_CLOCK", staticmethod(lambda: t0))
+        monkeypatch.setattr(Provider, "_US_PRICES", {})
+
+        def broken_gaps(*_args: object, **_kwargs: object) -> dict[str, object]:
+            raise RuntimeError("boom gap calculator")
+
+        monkeypatch.setattr(Provider, "compute_cedear_gaps_for_snapshot", broken_gaps)
+        caplog.set_level(logging.ERROR)
+
+        memory_hub.publish_local(_closed_byma_cedear_snapshot(generated_at=t0))
+        ws = await _open(_app(memory_hub), _token(users["alice"]))
+        await ws.receive_json()  # auth.ok
+
+        frame = await ws.receive_json()
+        assert frame["type"] == "market.snapshot"
+        assert "cedear_gaps" not in frame["data"]
+        assert "sessions" in frame["data"]
+        assert "boom gap calculator" in caplog.text
+        await ws.disconnect()
 
 
 # ---------------------------------------------------------------------------------------------

@@ -30,6 +30,7 @@ SNAPSHOT_KEY = "investai:market:snapshot"
 LOCK_KEY = "investai:lock:market_sync"
 REFRESH_KEY = "investai:market:refresh_requested"
 BARS_KEY_PREFIX = "investai:market:bars"
+BARS_FAIL_KEY_PREFIX = "investai:market:bars_fail"
 BARS_LOCK_PREFIX = "investai:lock:bars"
 # Pub/Sub notification of a new snapshot (L-06, T-1.2.7). Not a key: it travels in ARGV.
 MARKET_EVENTS_CHANNEL = "investai:market:events"
@@ -96,6 +97,10 @@ class _CooldownLogger:
 
 def bars_key(ticker: str, timeframe: str) -> str:
     return f"{BARS_KEY_PREFIX}:{ticker}:{timeframe}"
+
+
+def bars_fail_key(ticker: str, timeframe: str) -> str:
+    return f"{BARS_FAIL_KEY_PREFIX}:{ticker}:{timeframe}"
 
 
 def bars_lock_key(ticker: str, timeframe: str) -> str:
@@ -273,6 +278,20 @@ class RedisMarketStateStore:
             return False
         return bool(won)
 
+    async def is_bars_failed(self, ticker: str, timeframe: str) -> bool:
+        try:
+            return await self._client.get(bars_fail_key(ticker, timeframe)) is not None
+        except _BACKEND_ERRORS as exc:
+            self._backend_failed("is_bars_failed", exc)
+            return False
+
+    async def mark_bars_failed(self, ticker: str, timeframe: str, ttl_seconds: float) -> None:
+        ttl_ms = max(1, int(ttl_seconds * 1000))
+        try:
+            await self._client.set(bars_fail_key(ticker, timeframe), "1", px=ttl_ms)
+        except _BACKEND_ERRORS as exc:
+            self._backend_failed("mark_bars_failed", exc)
+
     async def request_refresh(self) -> None:
         try:
             await self._client.set(REFRESH_KEY, "1", nx=True, ex=REFRESH_TTL_SECONDS)
@@ -299,6 +318,7 @@ class InMemoryMarketStateStore:
     def __init__(self, on_publish: Callable[[MarketSnapshot], None] | None = None) -> None:
         self._snapshot: MarketSnapshot | None = None
         self._bars: dict[str, tuple[float, BarsEntry]] = {}
+        self._bars_failed: dict[str, float] = {}
         self._refresh_requested = False
         self._on_publish = on_publish
 
@@ -337,6 +357,15 @@ class InMemoryMarketStateStore:
 
     async def try_bars_flight(self, ticker: str, timeframe: str) -> bool:
         return True
+
+    async def is_bars_failed(self, ticker: str, timeframe: str) -> bool:
+        expires = self._bars_failed.get(bars_fail_key(ticker, timeframe))
+        if expires is None or time.monotonic() >= expires:
+            return False
+        return True
+
+    async def mark_bars_failed(self, ticker: str, timeframe: str, ttl_seconds: float) -> None:
+        self._bars_failed[bars_fail_key(ticker, timeframe)] = time.monotonic() + ttl_seconds
 
     async def request_refresh(self) -> None:
         self._refresh_requested = True

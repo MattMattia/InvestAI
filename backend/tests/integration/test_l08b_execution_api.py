@@ -923,6 +923,12 @@ async def test_execute_and_patch_filled_sync_shared_state_from_follower(
         async def load_snapshot(self) -> MarketSnapshot | None:
             return snap
 
+        async def is_bars_failed(self, ticker: str, timeframe: str) -> bool:
+            return False
+
+        async def mark_bars_failed(self, ticker: str, timeframe: str, ttl_seconds: float) -> None:
+            return None
+
     PublicMarket10YProvider.configure_shared_state(_FakeSharedStore(), None)  # type: ignore[arg-type]
 
     fill_res = await async_client.patch(

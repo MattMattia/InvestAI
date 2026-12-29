@@ -280,6 +280,12 @@ async def test_sync_shared_state_if_stale_pulls_from_shared_store(
             self.calls += 1
             return snap
 
+        async def is_bars_failed(self, ticker: str, timeframe: str) -> bool:
+            return False
+
+        async def mark_bars_failed(self, ticker: str, timeframe: str, ttl_seconds: float) -> None:
+            return None
+
     # No-op without shared store
     await PublicMarket10YProvider.sync_shared_state_if_stale()
     assert "GGAL" not in PublicMarket10YProvider._REAL_PRICES

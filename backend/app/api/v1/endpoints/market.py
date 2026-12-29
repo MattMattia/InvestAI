@@ -63,9 +63,12 @@ from app.schemas.envelope import (
 )
 from app.schemas.market_data import (
     AssetFundamentalQuantMetricsDTO,
+    CedearGapsResponseDTO,
+    CedearOvernightGapDTO,
     FXRateDTO,
     MarketDataFreshnessDTO,
     MarketQuoteDTO,
+    MarketSessionSummaryDTO,
     MarketSyncMetricsResponseDTO,
     Timeframe,
 )
@@ -197,10 +200,36 @@ async def get_live_market_quotes(
         "is_market_open": batch.get("is_market_open", False),
         "market_open_time": batch.get("market_open_time", "10:30"),
         "market_close_time": batch.get("market_close_time", "18:00"),
+        "sessions": batch.get("sessions") or PublicMarket10YProvider.sessions_payload(),
         # Frescura del último precio real (L-03): STALE si los precios retenidos superan el TTL
         **PublicMarket10YProvider.freshness_payload(),
     }
     return APIResponse[dict[str, Any]](data=response_data, meta=_build_meta())
+
+
+@router.get(
+    "/cedear-gaps",
+    response_model=APIResponse[CedearGapsResponseDTO],
+    status_code=status.HTTP_200_OK,
+    summary="Brechas proyectadas informativas de CEDEARs fuera de rueda BYMA (solo lectura)",
+    description=(
+        "Calcula la paridad teórica en ARS y la brecha porcentual respecto al último cierre "
+        "BYMA usando el precio en EE.UU. y el CCL de DolarApi en memoria. Endpoint público, "
+        "100% informativo y de solo lectura: nunca dispara descargas HTTP salientes."
+    ),
+)
+async def get_cedear_overnight_gaps() -> APIResponse[CedearGapsResponseDTO]:
+    await PublicMarket10YProvider.sync_shared_state_if_stale()
+    now_utc = PublicMarket10YProvider._CLOCK().astimezone(UTC)
+    raw_gaps = PublicMarket10YProvider.compute_cedear_gaps_payload(now=now_utc)
+    raw_sessions = PublicMarket10YProvider.sessions_payload(now=now_utc)
+    dto = CedearGapsResponseDTO(
+        gaps={ticker: CedearOvernightGapDTO(**payload) for ticker, payload in raw_gaps.items()},
+        sessions={cal: MarketSessionSummaryDTO(**summary) for cal, summary in raw_sessions.items()},
+        as_of=now_utc,
+        informational_only=True,
+    )
+    return APIResponse[CedearGapsResponseDTO](data=dto, meta=_build_meta())
 
 
 @router.get(

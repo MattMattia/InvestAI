@@ -164,6 +164,188 @@ class TestSnapshotEnvelope:
         with pytest.raises(CodecError):
             codec.encode_snapshot(snapshot)
 
+    def test_snapshot_v1_round_trips_l09_optional_fields(self) -> None:
+        snapshot = _snapshot(
+            real_prices={
+                "AAPL": {
+                    "price": 20000.0,
+                    "previous_close": 19800.0,
+                    "source": "YAHOO_LIVE",
+                    "observed_at": "2026-12-18T21:25:00+00:00",
+                    "market_time": "2026-12-18T20:59:00+00:00",
+                    "session_date": "2026-12-18",
+                }
+            },
+            quotes={
+                "AAPL": {
+                    "name": "Apple Inc.",
+                    "asset_type": "CEDEAR",
+                    "currency": "ARS",
+                    "base_price": 20000.0,
+                    "open_price": 19900.0,
+                    "previous_close": 19800.0,
+                    "high_price": 20150.0,
+                    "low_price": 19850.0,
+                    "volume_shares": 520000,
+                }
+            },
+            us_prices={
+                "AAPL": {
+                    "price": 230.25,
+                    "market_time": "2026-12-18T21:30:00+00:00",
+                    "observed_at": "2026-12-18T21:31:00+00:00",
+                    "session": "POST_MARKET",
+                    "source": "YAHOO_US_LIVE",
+                }
+            },
+        )
+        raw = codec.encode_snapshot(snapshot)
+        envelope = json.loads(raw)
+        assert envelope["v"] == 1
+        assert codec.SCHEMA_VERSION == 1
+        decoded = codec.decode_snapshot(raw)
+        assert decoded == snapshot
+        assert decoded is not None
+        assert decoded.real_prices["AAPL"]["session_date"] == "2026-12-18"
+        assert decoded.quotes["AAPL"]["high_price"] == 20150.0
+        assert decoded.quotes["AAPL"]["low_price"] == 19850.0
+        assert decoded.quotes["AAPL"]["volume_shares"] == 520000
+        assert decoded.us_prices["AAPL"]["price"] == 230.25
+
+    def test_new_decoder_reads_legacy_v1_snapshot_with_safe_defaults(self) -> None:
+        legacy_payload = json.dumps(
+            {
+                "v": 1,
+                "kind": "market_snapshot",
+                "data": {
+                    "generated_at": {"$dt": "2026-12-18T15:00:00+00:00"},
+                    "last_external_sync_at": {"$dt": "2026-12-18T14:59:30+00:00"},
+                    "real_prices": {
+                        "GGAL": {
+                            "price": 7123.45,
+                            "previous_close": 7000.1,
+                            "source": "YAHOO_LIVE",
+                            "observed_at": "2026-12-18T14:59:30+00:00",
+                        }
+                    },
+                    "quotes": {
+                        "GGAL": {
+                            "name": "Grupo Galicia",
+                            "asset_type": "STOCK",
+                            "currency": "ARS",
+                            "base_price": 7123.45,
+                            "open_price": 7050.0,
+                            "previous_close": 7000.1,
+                        }
+                    },
+                    "session_open": {"GGAL": 7050.0},
+                    "fx": {"ccl": 1668.8, "mep": 1581.1},
+                    "fx_last_update_at": {"$dt": "2026-12-18T14:59:30+00:00"},
+                    "last_real_update_at": {"$dt": "2026-12-18T14:59:30+00:00"},
+                },
+            }
+        )
+        decoded = codec.decode_snapshot(legacy_payload)
+        assert decoded is not None
+        assert decoded.us_prices == {}
+        assert decoded.quotes["GGAL"]["base_price"] == 7123.45
+        assert "high_price" not in decoded.quotes["GGAL"]
+        assert "volume_shares" not in decoded.quotes["GGAL"]
+        assert "session_date" not in decoded.real_prices["GGAL"]
+
+    def test_invalid_us_price_entry_is_discarded_alone(self) -> None:
+        snapshot = _snapshot(
+            us_prices={
+                "AAPL": {
+                    "price": 230.0,
+                    "market_time": "2026-12-18T21:30:00+00:00",
+                    "observed_at": "2026-12-18T21:31:00+00:00",
+                    "session": "POST_MARKET",
+                    "source": "YAHOO_US_LIVE",
+                }
+            }
+        )
+        envelope = json.loads(codec.encode_snapshot(snapshot))
+        envelope["data"]["us_prices"]["BAD_PRICE"] = {
+            "price": -10.0,
+            "market_time": "2026-12-18T21:30:00+00:00",
+            "observed_at": "2026-12-18T21:31:00+00:00",
+            "session": "POST_MARKET",
+            "source": "YAHOO_US_LIVE",
+        }
+        envelope["data"]["us_prices"]["BAD_TIME"] = {
+            "price": 100.0,
+            "market_time": "2026-12-18T21:30:00",
+            "observed_at": "2026-12-18T21:31:00+00:00",
+            "session": "POST_MARKET",
+            "source": "YAHOO_US_LIVE",
+        }
+        envelope["data"]["us_prices"]["BAD_SESSION"] = {
+            "price": 100.0,
+            "market_time": "2026-12-18T21:30:00+00:00",
+            "observed_at": "2026-12-18T21:31:00+00:00",
+            "session": "OVERNIGHT",
+            "source": "YAHOO_US_LIVE",
+        }
+
+        decoded = codec.decode_snapshot(json.dumps(envelope))
+        assert decoded is not None
+        assert set(decoded.us_prices.keys()) == {"AAPL"}
+        assert decoded.us_prices["AAPL"]["price"] == 230.0
+        assert decoded.real_prices["GGAL"]["price"] == 7123.45
+
+    def test_invalid_session_date_in_real_price_is_a_miss(self) -> None:
+        envelope = json.loads(codec.encode_snapshot(_snapshot()))
+        envelope["data"]["real_prices"]["GGAL"]["session_date"] = "2026-12-18T14:59:30+00:00"
+        assert codec.decode_snapshot(json.dumps(envelope)) is None
+
+    def test_legacy_26249a1_decoder_reads_new_v1_snapshot(self) -> None:
+        """Exact decoding rules of commit 26249a1 ignore new optional fields in v=1 snapshots."""
+        snapshot = _snapshot(
+            real_prices={
+                "AAPL": {
+                    "price": 20000.0,
+                    "previous_close": 19800.0,
+                    "source": "YAHOO_LIVE",
+                    "observed_at": "2026-12-18T21:25:00+00:00",
+                    "market_time": "2026-12-18T20:59:00+00:00",
+                    "session_date": "2026-12-18",
+                }
+            },
+            quotes={
+                "AAPL": {
+                    "name": "Apple Inc.",
+                    "asset_type": "CEDEAR",
+                    "currency": "ARS",
+                    "base_price": 20000.0,
+                    "open_price": 19900.0,
+                    "previous_close": 19800.0,
+                    "high_price": 20150.0,
+                    "low_price": 19850.0,
+                    "volume_shares": 520000,
+                }
+            },
+            us_prices={
+                "AAPL": {
+                    "price": 230.0,
+                    "market_time": "2026-12-18T21:30:00+00:00",
+                    "observed_at": "2026-12-18T21:31:00+00:00",
+                    "session": "POST_MARKET",
+                    "source": "YAHOO_US_LIVE",
+                }
+            },
+        )
+        raw = codec.encode_snapshot(snapshot)
+        envelope = codec.decode_value(raw)
+        assert envelope["v"] == 1
+        assert envelope["kind"] == "market_snapshot"
+        data = envelope["data"]
+        # Replicate commit 26249a1 _snapshot_from field checks (no us_prices/session_date/high/low/vol)
+        assert isinstance(data["generated_at"], datetime)
+        assert data["real_prices"]["AAPL"]["price"] == 20000.0
+        assert data["quotes"]["AAPL"]["base_price"] == 20000.0
+        assert data["fx"]["ccl"] == 1668.8
+
 
 class TestBarsEnvelope:
     def test_bars_round_trip(self) -> None:
