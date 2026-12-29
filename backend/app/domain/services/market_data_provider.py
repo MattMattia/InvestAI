@@ -14,11 +14,11 @@ import logging
 import math
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import numpy as np
@@ -29,6 +29,9 @@ from app.domain.ports.market_state_store import (
     MarketSnapshot,
     MarketStateStore,
     MarketSyncCoordinatorPort,
+    RealBarInput,
+    RealBarsSink,
+    TickOutcome,
 )
 from app.domain.services.cedear_catalog import CEDEAR_SPECS
 from app.domain.services.cedear_overnight_gap import (
@@ -68,6 +71,284 @@ ConnectorAttemptSink = Callable[[str, str, float], None]
 
 _EXECUTION_PRICE_SCALE = Decimal("0.00000001")
 _MAX_FUTURE_MARKET_TIME_SECONDS = 60.0
+
+_BAR_PRICE_SCALE = Decimal("0.00000001")
+_BAR_MAX_PRICE_ABS = Decimal("1000000000000")
+_BAR_VOLUME_SCALE = Decimal("0.0001")
+_BAR_MAX_VOLUME_ABS = Decimal("100000000000000000000")
+_PERSIST_ALLOWED_TIMEFRAMES: frozenset[str] = frozenset({"5m", "1d"})
+_PERSIST_ALLOWED_SESSION_TYPES: frozenset[str] = frozenset(
+    {"CORE", "PRE_MARKET", "POST_MARKET", "OVERNIGHT", "CONTINUOUS_24X7", "CLOSED"}
+)
+_US_BAR_MARKETS: frozenset[str] = frozenset({"NYSE", "NASDAQ", "ARCA", "NYSE_ARCA", "AMEX", "US"})
+
+
+@dataclass(frozen=True, slots=True)
+class _RawYahooBar:
+    """Original unrounded Yahoo bar captured prior to display-only mutations."""
+
+    timestamp: datetime
+    open: Any
+    high: Any
+    low: Any
+    close: Any
+    volume: Any
+    has_filled_values: bool
+    currency: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedMarketBar:
+    """Normalized, closed, verified OHLCV bar ready for idempotent persistence."""
+
+    ticker: str
+    timeframe: str
+    timestamp: datetime
+    open_price: Decimal
+    high_price: Decimal
+    low_price: Decimal
+    close_price: Decimal
+    volume: Decimal
+    vwap: Decimal | None
+    session_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class BarPersistenceCheck:
+    """Classification of a candidate bar: valid+closed, still unclosed, or invalid."""
+
+    status: Literal["valid", "unclosed", "invalid"]
+    key: tuple[str, str] | None = None
+    normalized_ts: datetime | None = None
+    bar: ValidatedMarketBar | None = None
+
+
+def _parse_hhmm_pair(hhmm: str | None, default: tuple[int, int]) -> tuple[int, int]:
+    if hhmm and ":" in hhmm:
+        parts = hhmm.split(":", 1)
+        try:
+            return int(parts[0]), int(parts[1])
+        except ValueError:
+            pass
+    return default
+
+
+def _parse_aware_timestamp_utc(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        parsed = raw
+    elif isinstance(raw, str):
+        text_val = raw.strip()
+        if not text_val:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text_val)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _parse_bar_positive_decimal(raw: Any, field_name: str) -> Decimal | None:
+    try:
+        dec = coerce_finite_decimal(raw, field_name)
+    except ValueError:
+        return None
+    if dec <= Decimal("0") or abs(dec) >= _BAR_MAX_PRICE_ABS:
+        return None
+    quantized = dec.quantize(_BAR_PRICE_SCALE, rounding=ROUND_HALF_UP)
+    if quantized <= Decimal("0") or abs(quantized) >= _BAR_MAX_PRICE_ABS:
+        return None
+    return quantized
+
+
+def _parse_bar_volume_decimal(raw: Any) -> Decimal | None:
+    try:
+        dec = coerce_finite_decimal(raw, "volume")
+    except ValueError:
+        return None
+    if dec < Decimal("0") or abs(dec) >= _BAR_MAX_VOLUME_ABS:
+        return None
+    quantized = dec.quantize(_BAR_VOLUME_SCALE, rounding=ROUND_HALF_UP)
+    if quantized < Decimal("0") or abs(quantized) >= _BAR_MAX_VOLUME_ABS:
+        return None
+    return quantized
+
+
+def _extract_bar_field(
+    bar: RealBarInput | Mapping[str, Any], name: str, default: Any = None
+) -> Any:
+    if isinstance(bar, RealBarInput):
+        return getattr(bar, name, default)
+    return bar.get(name, default)
+
+
+def evaluate_real_bar_for_persistence(
+    raw_bar: RealBarInput | Mapping[str, Any],
+    *,
+    now_utc: datetime,
+    session_manager: MultiCalendarSessionManager,
+) -> BarPersistenceCheck:
+    """
+    Pure Layer-1 bar validation, closure check, and timestamp/session normalization.
+
+    Shared by ``PublicMarket10YProvider`` (watermark gating) and ``MarketBarSync`` (final
+    defense-in-depth persistence filter).
+    """
+    if not isinstance(raw_bar, RealBarInput | Mapping):
+        return BarPersistenceCheck(status="invalid")
+
+    raw_ticker = _extract_bar_field(raw_bar, "ticker")
+    if not isinstance(raw_ticker, str):
+        return BarPersistenceCheck(status="invalid")
+    ticker = raw_ticker.strip().upper()
+    if not ticker or len(ticker) > 30:
+        return BarPersistenceCheck(status="invalid")
+
+    raw_tf = _extract_bar_field(raw_bar, "timeframe")
+    if not isinstance(raw_tf, str) or raw_tf not in _PERSIST_ALLOWED_TIMEFRAMES:
+        return BarPersistenceCheck(status="invalid")
+    timeframe = raw_tf
+
+    data_source = _extract_bar_field(raw_bar, "data_source")
+    if data_source != "YAHOO_LIVE":
+        return BarPersistenceCheck(status="invalid")
+
+    inst_meta = BYMA_CURATED_UNIVERSE_MAP.get(ticker, {})
+    bar_market = _extract_bar_field(raw_bar, "market")
+    if isinstance(bar_market, str) and bar_market.strip().upper() in _US_BAR_MARKETS:
+        return BarPersistenceCheck(status="invalid")
+
+    bar_asset_type = _extract_bar_field(raw_bar, "asset_type")
+    bar_yahoo_symbol = _extract_bar_field(raw_bar, "yahoo_symbol")
+    cal = session_manager.resolve_calendar(
+        ticker=ticker,
+        asset_type=bar_asset_type if bar_asset_type is not None else inst_meta.get("asset_type"),
+        market=bar_market if bar_market is not None else inst_meta.get("market"),
+        yahoo_symbol=(
+            bar_yahoo_symbol if bar_yahoo_symbol is not None else inst_meta.get("yahoo_symbol")
+        ),
+    ).calendar
+    if cal is MarketCalendarId.US_EQUITIES_23X5:
+        return BarPersistenceCheck(status="invalid")
+
+    bar_currency = _extract_bar_field(raw_bar, "currency")
+    if isinstance(bar_currency, str) and bar_currency.strip():
+        norm_cur = bar_currency.strip().upper()
+        expected_cur = inst_meta.get("currency")
+        if expected_cur is not None and norm_cur != expected_cur:
+            return BarPersistenceCheck(status="invalid")
+        if expected_cur is None and norm_cur == "USD":
+            return BarPersistenceCheck(status="invalid")
+
+    if (
+        isinstance(bar_yahoo_symbol, str)
+        and bar_yahoo_symbol.strip()
+        and cal in (MarketCalendarId.BYMA_EQUITY, MarketCalendarId.BYMA_FIXED_INCOME)
+        and not bar_yahoo_symbol.strip().upper().endswith(".BA")
+    ):
+        return BarPersistenceCheck(status="invalid")
+
+    ts_utc = _parse_aware_timestamp_utc(_extract_bar_field(raw_bar, "timestamp"))
+    if ts_utc is None:
+        return BarPersistenceCheck(status="invalid")
+
+    now_norm = now_utc.astimezone(UTC)
+    key = (ticker, timeframe)
+    explicit_session_type = _extract_bar_field(raw_bar, "session_type")
+
+    if timeframe == "5m":
+        if ts_utc.second != 0 or ts_utc.microsecond != 0 or ts_utc.minute % 5 != 0:
+            return BarPersistenceCheck(status="invalid")
+        normalized_ts = ts_utc
+        if ts_utc + timedelta(minutes=35) > now_norm:
+            return BarPersistenceCheck(status="unclosed", key=key, normalized_ts=normalized_ts)
+        session_state = session_manager.get_session(cal, at=normalized_ts).state
+        if session_state is SessionState.MAINTENANCE or explicit_session_type == "MAINTENANCE":
+            return BarPersistenceCheck(status="invalid")
+        session_type = session_state.value
+    else:
+        tz = (
+            ART_TZ
+            if cal in (MarketCalendarId.BYMA_EQUITY, MarketCalendarId.BYMA_FIXED_INCOME)
+            else UTC
+        )
+        local_date = ts_utc.astimezone(tz).date()
+        # No session that day means no official close: a filler bar must not become a CORE bar.
+        if not session_manager.is_trading_day(cal, local_date):
+            return BarPersistenceCheck(status="invalid")
+        midday = datetime(local_date.year, local_date.month, local_date.day, 12, 0, tzinfo=tz)
+        sess = session_manager.get_session(cal, at=midday)
+        if sess.session_open_local and sess.session_close_local:
+            oh, om = _parse_hhmm_pair(sess.session_open_local, (10, 30))
+            ch, cm = _parse_hhmm_pair(sess.session_close_local, (18, 0))
+            normalized_ts = datetime(
+                local_date.year, local_date.month, local_date.day, oh, om, tzinfo=tz, fold=0
+            ).astimezone(UTC)
+            official_close_utc = datetime(
+                local_date.year, local_date.month, local_date.day, ch, cm, tzinfo=tz, fold=0
+            ).astimezone(UTC)
+            session_type = SessionState.CORE.value
+        else:
+            normalized_ts = datetime(
+                local_date.year, local_date.month, local_date.day, 0, 0, tzinfo=UTC
+            )
+            official_close_utc = normalized_ts + timedelta(days=1)
+            session_type = SessionState.CONTINUOUS_24X7.value
+        if now_norm < official_close_utc + timedelta(minutes=30):
+            return BarPersistenceCheck(status="unclosed", key=key, normalized_ts=normalized_ts)
+        if explicit_session_type == "MAINTENANCE":
+            return BarPersistenceCheck(status="invalid")
+
+    if session_type not in _PERSIST_ALLOWED_SESSION_TYPES:
+        return BarPersistenceCheck(status="invalid")
+
+    has_filled = bool(_extract_bar_field(raw_bar, "has_filled_values", False)) or bool(
+        _extract_bar_field(raw_bar, "_filled_nulls", False)
+    )
+    if has_filled:
+        return BarPersistenceCheck(status="invalid")
+
+    open_dec = _parse_bar_positive_decimal(_extract_bar_field(raw_bar, "open"), "open")
+    high_dec = _parse_bar_positive_decimal(_extract_bar_field(raw_bar, "high"), "high")
+    low_dec = _parse_bar_positive_decimal(_extract_bar_field(raw_bar, "low"), "low")
+    close_dec = _parse_bar_positive_decimal(_extract_bar_field(raw_bar, "close"), "close")
+    if open_dec is None or high_dec is None or low_dec is None or close_dec is None:
+        return BarPersistenceCheck(status="invalid")
+    if high_dec < max(open_dec, close_dec) or low_dec > min(open_dec, close_dec):
+        return BarPersistenceCheck(status="invalid")
+
+    volume_dec = _parse_bar_volume_decimal(_extract_bar_field(raw_bar, "volume"))
+    if volume_dec is None:
+        return BarPersistenceCheck(status="invalid")
+
+    raw_vwap = _extract_bar_field(raw_bar, "vwap")
+    if raw_vwap is None:
+        vwap_dec = None
+    else:
+        vwap_dec = _parse_bar_positive_decimal(raw_vwap, "vwap")
+        if vwap_dec is None:
+            return BarPersistenceCheck(status="invalid")
+
+    return BarPersistenceCheck(
+        status="valid",
+        key=key,
+        normalized_ts=normalized_ts,
+        bar=ValidatedMarketBar(
+            ticker=ticker,
+            timeframe=timeframe,
+            timestamp=normalized_ts,
+            open_price=open_dec,
+            high_price=high_dec,
+            low_price=low_dec,
+            close_price=close_dec,
+            volume=volume_dec,
+            vwap=vwap_dec,
+            session_type=session_type,
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1607,6 +1888,11 @@ class PublicMarket10YProvider:
     # Local 45s failure backoff marks per "TICKER:TIMEFRAME" (OBS-G1-16 c)
     _BARS_FAILURE_MARKS: dict[str, tuple[datetime, float]] = {}
     _BARS_FAILURE_WAIT_SECONDS: float = FAILED_DOWNLOAD_RETRY_SECONDS
+    # Pending real bars queued by _get_real_bars(as_leader=True) and flushed after a LEADER tick (L-09 §2.3)
+    _PERSIST_TIMEFRAME_MAP: dict[str, str] = {"1D": "5m", "1M": "1d"}
+    _PENDING_PERSIST_BARS: list[RealBarInput] = []
+    # In-memory watermark: (ticker, db_timeframe) -> UTC timestamp of last committed closed bar
+    _LAST_PERSISTED_BAR_TS: dict[tuple[str, str], datetime] = {}
     _BARS_TTL_SECONDS: dict[str, float] = {"1D": 20.0, "1W": 120.0, "1M": 600.0, "1Y": 600.0}
     _TIMEFRAME_RANGES: dict[str, tuple[str, str]] = {
         "1W": ("5d", "1h"),
@@ -3426,14 +3712,27 @@ class PublicMarket10YProvider:
         return result_dict
 
     @staticmethod
-    def _parse_yahoo_chart(
+    def _parse_yahoo_chart_with_raw(
         payload: dict[str, Any], tz: tzinfo
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Convierte la respuesta Yahoo Finance v8 Chart en (meta, barras OHLCV válidas)."""
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[_RawYahooBar]]:
+        """
+        Parse Yahoo Finance v8 Chart payload into ``(meta, display_bars, raw_bars)``.
+
+        ``display_bars`` preserves the exact public shape (with null OHLC/volume filled for
+        charting and zero internal keys). ``raw_bars`` keeps original unrounded Yahoo values
+        and marks bars whose OHLC or volume were null in origin so persistence drops them.
+        """
         res_list = (payload.get("chart") or {}).get("result") or []
         if not res_list:
-            return {}, []
+            return {}, [], []
         chart_data = res_list[0]
+        meta = chart_data.get("meta") or {}
+        raw_currency = meta.get("currency")
+        meta_currency = (
+            raw_currency.strip().upper()
+            if isinstance(raw_currency, str) and raw_currency.strip()
+            else None
+        )
         timestamps = chart_data.get("timestamp") or []
         quote_obj = ((chart_data.get("indicators") or {}).get("quote") or [{}])[0]
         opens = quote_obj.get("open") or []
@@ -3442,30 +3741,62 @@ class PublicMarket10YProvider:
         closes = quote_obj.get("close") or []
         volumes = quote_obj.get("volume") or []
 
-        raw_bars: list[dict[str, Any]] = []
+        display_bars: list[dict[str, Any]] = []
+        raw_bars: list[_RawYahooBar] = []
         for i in range(len(timestamps)):
-            c = closes[i] if i < len(closes) else None
-            if c is None or c <= 0:
+            raw_ts = timestamps[i]
+            if isinstance(raw_ts, bool) or not isinstance(raw_ts, int) or raw_ts <= 0:
                 continue
-            o = opens[i] if i < len(opens) and opens[i] is not None else c
-            h = highs[i] if i < len(highs) and highs[i] is not None else max(o, c)
-            low_v = lows[i] if i < len(lows) and lows[i] is not None else min(o, c)
-            v = volumes[i] if i < len(volumes) and volumes[i] is not None else 10000
-            dt = datetime.fromtimestamp(timestamps[i], tz=tz)
-            raw_bars.append(
+            raw_c = closes[i] if i < len(closes) else None
+            if not PublicMarket10YProvider._finite_number(raw_c, positive=True):
+                continue
+            raw_o = opens[i] if i < len(opens) else None
+            raw_h = highs[i] if i < len(highs) else None
+            raw_l = lows[i] if i < len(lows) else None
+            raw_v = volumes[i] if i < len(volumes) else None
+
+            # Yahoo reporting volume=0 is NOT null; only None triggers synthetic fills.
+            has_filled = raw_o is None or raw_h is None or raw_l is None or raw_v is None
+
+            o = raw_o if raw_o is not None else raw_c
+            h = raw_h if raw_h is not None else max(o, raw_c)
+            low_v = raw_l if raw_l is not None else min(o, raw_c)
+            v = raw_v if raw_v is not None else 10000
+            dt = datetime.fromtimestamp(raw_ts, tz=tz)
+            display_bars.append(
                 {
                     "timestamp": dt.isoformat(),
                     "open": round(float(o), 2),
                     "high": round(float(h), 2),
                     "low": round(float(low_v), 2),
-                    "close": round(float(c), 2),
+                    "close": round(float(raw_c), 2),
                     "volume": int(v),
-                    "vwap": round((float(o) + float(h) + float(low_v) + float(c)) / 4.0, 2),
+                    "vwap": round((float(o) + float(h) + float(low_v) + float(raw_c)) / 4.0, 2),
                     "is_market_open": True,
                     "data_source": "YAHOO_LIVE",
                 }
             )
-        return chart_data.get("meta") or {}, raw_bars
+            raw_bars.append(
+                _RawYahooBar(
+                    timestamp=dt,
+                    open=raw_o,
+                    high=raw_h,
+                    low=raw_l,
+                    close=raw_c,
+                    volume=raw_v,
+                    has_filled_values=has_filled,
+                    currency=meta_currency,
+                )
+            )
+        return meta, display_bars, raw_bars
+
+    @classmethod
+    def _parse_yahoo_chart(
+        cls, payload: dict[str, Any], tz: tzinfo
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Convierte la respuesta Yahoo Finance v8 Chart en (meta, barras OHLCV válidas)."""
+        meta, display_bars, _ = cls._parse_yahoo_chart_with_raw(payload, tz)
+        return meta, display_bars
 
     @classmethod
     async def _download_chart_bars(
@@ -3476,6 +3807,8 @@ class PublicMarket10YProvider:
         interval_param: str,
         tz: tzinfo,
         on_connector_attempt: ConnectorAttemptSink | None = None,
+        *,
+        raw_out: list[_RawYahooBar] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         url = cls.YAHOO_V8_URL.format(
             symbol=yahoo_sym, range_param=range_param, interval_param=interval_param
@@ -3498,9 +3831,12 @@ class PublicMarket10YProvider:
             has_result = isinstance(payload, dict) and bool(
                 (payload.get("chart") or {}).get("result")
             )
-            meta, bars = (
-                cls._parse_yahoo_chart(payload, tz) if isinstance(payload, dict) else ({}, [])
-            )
+            if isinstance(payload, dict):
+                meta, bars, raw_bars = cls._parse_yahoo_chart_with_raw(payload, tz)
+                if raw_out is not None:
+                    raw_out.extend(raw_bars)
+            else:
+                meta, bars = {}, []
             _observe_attempt(
                 on_connector_attempt,
                 "yahoo",
@@ -3560,16 +3896,27 @@ class PublicMarket10YProvider:
         yahoo_sym: str,
         cal: MarketCalendarId,
         on_connector_attempt: ConnectorAttemptSink | None = None,
+        *,
+        raw_out: list[_RawYahooBar] | None = None,
     ) -> list[dict[str, Any]]:
         """
         Real 5-minute candles of the latest traded session. The first candle opens at the
         real day open, reflected into live state. Session flags follow the ticker's calendar.
         """
         tz = cls._calendar_tz(cal)
+        raw_1d: list[_RawYahooBar] = []
         meta, bars = await cls._download_chart_bars(
-            client, yahoo_sym, "1d", "5m", tz, on_connector_attempt=on_connector_attempt
+            client,
+            yahoo_sym,
+            "1d",
+            "5m",
+            tz,
+            on_connector_attempt=on_connector_attempt,
+            raw_out=raw_1d if raw_out is not None else None,
         )
+        chosen_raw = raw_1d
         if len(bars) < 2:
+            raw_5d: list[_RawYahooBar] = []
             meta, bars = await cls._download_chart_bars(
                 client,
                 yahoo_sym,
@@ -3577,7 +3924,9 @@ class PublicMarket10YProvider:
                 "5m",
                 tz,
                 on_connector_attempt=on_connector_attempt,
+                raw_out=raw_5d if raw_out is not None else None,
             )
+            chosen_raw = raw_5d
         if len(bars) < 2:
             return []
 
@@ -3585,6 +3934,9 @@ class PublicMarket10YProvider:
         session = [b for b in bars if b["timestamp"][:10] == last_traded_day]
         if len(session) < 2:
             return []
+
+        if raw_out is not None:
+            raw_out.extend(chosen_raw)
 
         mgr = cls._session_manager()
         for bar in session:
@@ -3682,11 +4034,21 @@ class PublicMarket10YProvider:
                 return [dict(b) for b in cached[2]] if cached else []
 
         fresh: list[dict[str, Any]] = []
+        db_tf = cls._PERSIST_TIMEFRAME_MAP.get(tf)
+        capture_raw = (
+            as_leader and db_tf is not None and cal is not MarketCalendarId.US_EQUITIES_23X5
+        )
+        raw_downloaded: list[_RawYahooBar] = []
         try:
             async with httpx.AsyncClient(headers=cls.DEFAULT_HEADERS, timeout=2.5) as client:
                 if tf == "1D":
                     fresh = await cls._download_intraday_session(
-                        client, clean, yahoo_sym, cal, on_connector_attempt=on_connector_attempt
+                        client,
+                        clean,
+                        yahoo_sym,
+                        cal,
+                        on_connector_attempt=on_connector_attempt,
+                        raw_out=raw_downloaded if capture_raw else None,
                     )
                 else:
                     range_param, interval_param = cls._TIMEFRAME_RANGES.get(tf, ("1mo", "1d"))
@@ -3697,6 +4059,7 @@ class PublicMarket10YProvider:
                         interval_param,
                         UTC,
                         on_connector_attempt=on_connector_attempt,
+                        raw_out=raw_downloaded if capture_raw else None,
                     )
                     # Accept any non-empty real series; keep a longer cached series when
                     # Yahoo returns a partial response (< 5 bars) (OBS-G1-05).
@@ -3712,6 +4075,8 @@ class PublicMarket10YProvider:
             cls._BARS_CACHE[key] = (now, ttl_seconds, fresh)
             if store is not None and ttl_seconds > 0.0:
                 await store.set_bars(clean, tf, BarsEntry(fetched_at=now, bars=fresh), ttl_seconds)
+            if capture_raw and raw_downloaded and db_tf is not None:
+                cls._enqueue_pending_bars(clean, db_tf, yahoo_sym, raw_downloaded)
             return [dict(b) for b in fresh]
 
         # Empty response or error counts as failure: back off 45 s locally and in Redis.
@@ -3886,6 +4251,125 @@ class PublicMarket10YProvider:
         return sum(1 for r in results if isinstance(r, list) and r)
 
     @classmethod
+    def _enqueue_pending_bars(
+        cls,
+        ticker: str,
+        db_timeframe: str,
+        yahoo_symbol: str,
+        raw_bars: Sequence[_RawYahooBar],
+    ) -> None:
+        """Queue freshly downloaded Yahoo bars in memory for post-tick persistence (never writes DB)."""
+        if db_timeframe == "5m" and raw_bars:
+            # After the close Yahoo appends the day's last price as a flat zero-volume point
+            # stamped at 17:00 ART and drops it the next day. DO NOTHING would freeze it.
+            tail = raw_bars[-1]
+            if tail.volume == 0 and tail.open == tail.high == tail.low == tail.close:
+                raw_bars = raw_bars[:-1]
+        for item in raw_bars:
+            cls._PENDING_PERSIST_BARS.append(
+                RealBarInput(
+                    ticker=ticker,
+                    timeframe=db_timeframe,
+                    timestamp=item.timestamp,
+                    open=item.open,
+                    high=item.high,
+                    low=item.low,
+                    close=item.close,
+                    volume=item.volume,
+                    data_source="YAHOO_LIVE",
+                    vwap=None,
+                    currency=item.currency,
+                    yahoo_symbol=yahoo_symbol,
+                    has_filled_values=item.has_filled_values,
+                )
+            )
+
+    @classmethod
+    def _drain_pending_bars(cls) -> list[RealBarInput]:
+        """Atomically take and clear the pending bar queue."""
+        if not cls._PENDING_PERSIST_BARS:
+            return []
+        drained = list(cls._PENDING_PERSIST_BARS)
+        cls._PENDING_PERSIST_BARS.clear()
+        return drained
+
+    @classmethod
+    async def _flush_pending_bars(
+        cls,
+        on_real_bars: RealBarsSink,
+        pending_bars: Sequence[RealBarInput],
+    ) -> None:
+        """
+        Send closed bars newer than the in-memory watermark to ``on_real_bars`` bounded by
+        ``SINK_TIMEOUT_SECONDS``. Watermark advances ONLY after commit and NEVER past an
+        unclosed bar. ``CancelledError`` always propagates.
+        """
+        if not pending_bars:
+            return
+        now_utc = cls._CLOCK().astimezone(UTC)
+        mgr = cls._session_manager()
+
+        earliest_unclosed: dict[tuple[str, str], datetime] = {}
+        to_send: list[RealBarInput] = []
+        sent_by_key: dict[tuple[str, str], list[datetime]] = {}
+        seen_pks: set[tuple[str, str, datetime]] = set()
+
+        for bar in pending_bars:
+            check = evaluate_real_bar_for_persistence(bar, now_utc=now_utc, session_manager=mgr)
+            if (
+                check.status == "unclosed"
+                and check.key is not None
+                and check.normalized_ts is not None
+            ):
+                prev_unclosed = earliest_unclosed.get(check.key)
+                if prev_unclosed is None or check.normalized_ts < prev_unclosed:
+                    earliest_unclosed[check.key] = check.normalized_ts
+                continue
+            if check.status != "valid" or check.key is None or check.normalized_ts is None:
+                continue
+
+            wm = cls._LAST_PERSISTED_BAR_TS.get(check.key)
+            if wm is not None and check.normalized_ts <= wm:
+                continue
+            pk = (check.key[0], check.key[1], check.normalized_ts)
+            if pk in seen_pks:
+                continue
+            seen_pks.add(pk)
+            to_send.append(bar)
+            sent_by_key.setdefault(check.key, []).append(check.normalized_ts)
+
+        if not to_send:
+            return
+
+        try:
+            await asyncio.wait_for(on_real_bars(to_send), timeout=cls.SINK_TIMEOUT_SECONDS)
+        except TimeoutError:
+            logger.warning(
+                "market_real_bars_sink_timeout timeout_s=%.1f bars=%d",
+                cls.SINK_TIMEOUT_SECONDS,
+                len(to_send),
+            )
+            return
+        except Exception as exc:
+            logger.warning(
+                "market_real_bars_sink_failed error=%s bars=%d",
+                type(exc).__name__,
+                len(to_send),
+            )
+            return
+
+        # Commit succeeded: advance watermark only up to bars strictly before any unclosed bar.
+        for key, timestamps in sent_by_key.items():
+            unclosed_floor = earliest_unclosed.get(key)
+            eligible = [ts for ts in timestamps if unclosed_floor is None or ts < unclosed_floor]
+            if not eligible:
+                continue
+            new_wm = max(eligible)
+            prev_wm = cls._LAST_PERSISTED_BAR_TS.get(key)
+            if prev_wm is None or new_wm > prev_wm:
+                cls._LAST_PERSISTED_BAR_TS[key] = new_wm
+
+    @classmethod
     async def run_leader_fetch(
         cls,
         on_connector_attempt: ConnectorAttemptSink | None = None,
@@ -3894,6 +4378,7 @@ class PublicMarket10YProvider:
         Mitad líder de un tick (L-05): descarga lo que corresponde según la ventana externa
         compartida (o un pedido de refresco pendiente) y arma el snapshot a publicar.
         """
+        cls._PENDING_PERSIST_BARS.clear()
         store = cls._STATE_STORE
         force = await store.consume_refresh() if store is not None else False
         try:
@@ -3915,18 +4400,24 @@ class PublicMarket10YProvider:
         force_quotes: bool,
         on_real_prices: RealPricesSink | None = None,
         on_connector_attempt: ConnectorAttemptSink | None = None,
+        on_real_bars: RealBarsSink | None = None,
     ) -> int:
         """
         Un ciclo de sincronización: refresca memoria y entrega los precios reales al
         receptor (persistencia MTM). Una falla del receptor se registra y no corta el ciclo.
         """
+        cls._PENDING_PERSIST_BARS.clear()
         try:
             warmed = await cls._refresh_prewarm_set(
                 force_quotes=force_quotes, on_connector_attempt=on_connector_attempt
             )
+        except BaseException:
+            cls._PENDING_PERSIST_BARS.clear()
+            raise
         finally:
             # Also on failure: a refresh that keeps failing is what makes prices go STALE
             cls._log_freshness_transition()
+        pending_bars = cls._drain_pending_bars()
         if on_real_prices is not None:
             snapshot = cls.real_price_snapshot()
             if snapshot:
@@ -3941,6 +4432,8 @@ class PublicMarket10YProvider:
                     )
                 except Exception as exc:
                     logger.warning("market_real_prices_sink_failed error=%s", exc)
+        if on_real_bars is not None and pending_bars:
+            await cls._flush_pending_bars(on_real_bars, pending_bars)
         return warmed
 
     @classmethod
@@ -3969,6 +4462,7 @@ class PublicMarket10YProvider:
         cls,
         on_real_prices: RealPricesSink | None = None,
         on_connector_attempt: ConnectorAttemptSink | None = None,
+        on_real_bars: RealBarsSink | None = None,
     ) -> None:
         """
         Pre-calienta en memoria cotizaciones y series principales al arranque y luego las
@@ -3980,7 +4474,9 @@ class PublicMarket10YProvider:
         """
         coordinator = cls._COORDINATOR
         if coordinator is not None:
-            await cls._coordinated_loop(coordinator, on_real_prices, on_connector_attempt)
+            await cls._coordinated_loop(
+                coordinator, on_real_prices, on_connector_attempt, on_real_bars=on_real_bars
+            )
             return
         started = time.perf_counter()
         try:
@@ -3988,6 +4484,7 @@ class PublicMarket10YProvider:
                 force_quotes=True,
                 on_real_prices=on_real_prices,
                 on_connector_attempt=on_connector_attempt,
+                on_real_bars=on_real_bars,
             )
             logger.info(
                 "market_prewarm_completed series=%d quotes=%d duration_ms=%.1f",
@@ -4007,6 +4504,7 @@ class PublicMarket10YProvider:
                     force_quotes=False,
                     on_real_prices=on_real_prices,
                     on_connector_attempt=on_connector_attempt,
+                    on_real_bars=on_real_bars,
                 )
                 logger.debug(
                     "market_background_sync duration_ms=%.1f",
@@ -4016,25 +4514,55 @@ class PublicMarket10YProvider:
                 logger.debug("market_background_sync_failed error=%s", exc)
 
     @classmethod
+    async def _run_coordinated_tick(
+        cls,
+        coordinator: MarketSyncCoordinatorPort,
+        on_real_prices: RealPricesSink | None,
+        on_connector_attempt: ConnectorAttemptSink | None,
+        on_real_bars: RealBarsSink | None = None,
+    ) -> TickOutcome:
+        """
+        Execute one coordinated sync tick and flush pending real bars ONLY after a LEADER
+        outcome. Any non-LEADER outcome or exception discards pending bars cleanly.
+        """
+
+        async def fetch() -> MarketSnapshot:
+            return await cls.run_leader_fetch(on_connector_attempt)
+
+        cls._PENDING_PERSIST_BARS.clear()
+        try:
+            outcome = await coordinator.run_tick(
+                fetch=fetch, sink=on_real_prices, on_follow=cls._follow_tick
+            )
+        except BaseException:
+            cls._PENDING_PERSIST_BARS.clear()
+            raise
+
+        pending_bars = cls._drain_pending_bars()
+        if outcome is TickOutcome.LEADER and on_real_bars is not None and pending_bars:
+            await cls._flush_pending_bars(on_real_bars, pending_bars)
+        return outcome
+
+    @classmethod
     async def _coordinated_loop(
         cls,
         coordinator: MarketSyncCoordinatorPort,
         on_real_prices: RealPricesSink | None,
         on_connector_attempt: ConnectorAttemptSink | None,
+        on_real_bars: RealBarsSink | None = None,
     ) -> None:
         """Un tick cada PREWARM_INTERVAL_SECONDS; el lease solo se renueva aquí, en el bucle."""
-
-        async def fetch() -> MarketSnapshot:
-            return await cls.run_leader_fetch(on_connector_attempt)
-
         first_tick = True
         while True:
             if not first_tick:
                 await asyncio.sleep(cls.PREWARM_INTERVAL_SECONDS)
             cycle_started = time.perf_counter()
             try:
-                outcome = await coordinator.run_tick(
-                    fetch=fetch, sink=on_real_prices, on_follow=cls._follow_tick
+                outcome = await cls._run_coordinated_tick(
+                    coordinator,
+                    on_real_prices,
+                    on_connector_attempt,
+                    on_real_bars=on_real_bars,
                 )
                 log = logger.info if first_tick else logger.debug
                 log(
@@ -4044,6 +4572,7 @@ class PublicMarket10YProvider:
                     (time.perf_counter() - cycle_started) * 1000.0,
                 )
             except Exception as exc:
+                cls._PENDING_PERSIST_BARS.clear()
                 logger.warning("market_sync_tick_failed error=%s", type(exc).__name__)
             first_tick = False
 
@@ -4052,11 +4581,16 @@ class PublicMarket10YProvider:
         cls,
         on_real_prices: RealPricesSink | None = None,
         on_connector_attempt: ConnectorAttemptSink | None = None,
+        on_real_bars: RealBarsSink | None = None,
     ) -> asyncio.Task[None]:
         """Inicia (una sola vez) la tarea de pre-calentamiento y sincronización continua."""
         if cls._BG_TASK is None or cls._BG_TASK.done():
             cls._BG_TASK = asyncio.create_task(
-                cls.prewarm_and_loop(on_real_prices, on_connector_attempt=on_connector_attempt),
+                cls.prewarm_and_loop(
+                    on_real_prices,
+                    on_connector_attempt=on_connector_attempt,
+                    on_real_bars=on_real_bars,
+                ),
                 name="investai-market-prewarm",
             )
         return cls._BG_TASK

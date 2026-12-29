@@ -7,14 +7,39 @@ and reads it synchronously. Pure types only: no Redis, FastAPI or SQLAlchemy imp
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
+
+@dataclass(frozen=True, slots=True)
+class RealBarInput:
+    """One real OHLCV bar queued by the leader for time-series persistence."""
+
+    ticker: str
+    timeframe: str
+    timestamp: datetime | str
+    open: Any
+    high: Any
+    low: Any
+    close: Any
+    volume: Any
+    data_source: str = "YAHOO_LIVE"
+    vwap: Any = None
+    session_type: str | None = None
+    currency: str | None = None
+    market: str | None = None
+    asset_type: str | None = None
+    yahoo_symbol: str | None = None
+    has_filled_values: bool = False
+
+
 # Receives the real prices of a published snapshot (mark-to-market persistence).
 RealPricesSink = Callable[[dict[str, dict[str, Any]]], Awaitable[object]]
+# Receives closed real OHLCV bars from the leader after a published tick.
+RealBarsSink = Callable[[Sequence[RealBarInput | Mapping[str, Any]]], Awaitable[object]]
 
 
 @dataclass(frozen=True, slots=True)

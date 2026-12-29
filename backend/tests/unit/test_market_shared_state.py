@@ -1130,3 +1130,661 @@ class TestL09UsPricesLeaderBudgetAndIsolation:
         assert g2["gap_reason"] == "RATIO_SUSPECT"
         warnings = [r for r in caplog.records if "cedear_gap_ratio_suspect" in r.getMessage()]
         assert len(warnings) == 1
+
+
+# ---------------------------------------------------------------------------------------------
+# L-09 Tanda 4: RealBarsSink, pending queue, watermark, raw Yahoo fidelity, leader-only writes
+# ---------------------------------------------------------------------------------------------
+
+
+def _yahoo_chart_payload(
+    bars: list[tuple[datetime, float | None, float | None, float | None, float | None, int | None]],
+    *,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "chart": {
+            "result": [
+                {
+                    "meta": meta or {},
+                    "timestamp": [int(ts.timestamp()) for ts, *_ in bars],
+                    "indicators": {
+                        "quote": [
+                            {
+                                "open": [o for _, o, _, _, _, _ in bars],
+                                "high": [h for _, _, h, _, _, _ in bars],
+                                "low": [lo for _, _, _, lo, _, _ in bars],
+                                "close": [c for _, _, _, _, c, _ in bars],
+                                "volume": [v for _, _, _, _, _, v in bars],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+    }
+
+
+def _reset_bar_persist_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Provider, "_PENDING_PERSIST_BARS", [])
+    monkeypatch.setattr(Provider, "_LAST_PERSISTED_BAR_TS", {})
+
+
+class TestL09RealBarsLeaderSink:
+    async def test_follower_never_invokes_bars_sink_or_yahoo(
+        self,
+        server: fakeredis.FakeServer,
+        forbidden_http: ForbiddenHttp,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.domain.ports.market_state_store import TickOutcome
+        from app.infrastructure.cache.market_sync_coordinator import MarketSyncCoordinator
+
+        leader_client = fakeredis.FakeAsyncRedis(server=server)
+        follower_client = fakeredis.FakeAsyncRedis(server=server)
+        leader_store = RedisMarketStateStore(leader_client)
+        follower_store = RedisMarketStateStore(follower_client)
+        assert await leader_store.try_lead("other-leader") is True
+
+        monkeypatch.setattr(Provider, "_LIVE_STATE", {})
+        monkeypatch.setattr(Provider, "_BARS_CACHE", {})
+        monkeypatch.setattr(Provider, "_BARS_FAILURE_MARKS", {})
+        monkeypatch.setattr(Provider, "_REAL_PRICES", {})
+        monkeypatch.setattr(Provider, "_STATE_STORE", follower_store)
+        _reset_bar_persist_state(monkeypatch)
+
+        bars_calls: list[Any] = []
+
+        async def spy_bars_sink(bars: Any) -> int:
+            bars_calls.append(list(bars))
+            return len(bars)
+
+        coordinator = MarketSyncCoordinator(follower_store, token="follower-worker")
+        try:
+            outcome = await Provider._run_coordinated_tick(
+                coordinator,
+                on_real_prices=None,
+                on_connector_attempt=None,
+                on_real_bars=spy_bars_sink,
+            )
+            assert outcome is TickOutcome.FOLLOWER
+            assert bars_calls == []
+            assert forbidden_http.created == 0
+            assert Provider._PENDING_PERSIST_BARS == []
+        finally:
+            await leader_client.aclose()
+            await follower_client.aclose()
+
+    async def test_lost_lease_fetch_failed_and_exception_discard_pending_bars(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.domain.ports.market_state_store import RealBarInput, TickOutcome
+
+        clock = {"now": datetime(2026, 12, 22, 16, 0, tzinfo=UTC)}
+        _isolated_leader(monkeypatch, clock)
+        _reset_bar_persist_state(monkeypatch)
+
+        bar_ts = datetime(2026, 12, 22, 14, 0, tzinfo=UTC)
+        sample_bar = RealBarInput(
+            ticker="GGAL",
+            timeframe="5m",
+            timestamp=bar_ts,
+            open=5000.0,
+            high=5050.0,
+            low=4950.0,
+            close=5025.0,
+            volume=1200,
+        )
+        bars_calls: list[list[RealBarInput]] = []
+
+        async def spy_bars_sink(bars: Any) -> int:
+            bars_calls.append(list(bars))
+            return len(bars)
+
+        class _StubCoordinator:
+            def __init__(self) -> None:
+                self.next_outcome: TickOutcome | Exception = TickOutcome.LOST_LEASE
+                self.enqueue_during_tick: bool = True
+
+            @property
+            def is_leader(self) -> bool:
+                return self.next_outcome is TickOutcome.LEADER
+
+            async def run_tick(self, *, fetch: Any, sink: Any, on_follow: Any) -> TickOutcome:
+                if self.enqueue_during_tick:
+                    Provider._PENDING_PERSIST_BARS.append(sample_bar)
+                if isinstance(self.next_outcome, Exception):
+                    raise self.next_outcome
+                return self.next_outcome
+
+            async def release(self) -> None:
+                return None
+
+        coord = _StubCoordinator()
+
+        # 1. LOST_LEASE -> discarded
+        coord.next_outcome = TickOutcome.LOST_LEASE
+        assert (
+            await Provider._run_coordinated_tick(
+                coord, on_real_prices=None, on_connector_attempt=None, on_real_bars=spy_bars_sink
+            )
+            is TickOutcome.LOST_LEASE
+        )
+        assert bars_calls == []
+        assert Provider._PENDING_PERSIST_BARS == []
+
+        # 2. FETCH_FAILED -> discarded
+        coord.next_outcome = TickOutcome.FETCH_FAILED
+        assert (
+            await Provider._run_coordinated_tick(
+                coord, on_real_prices=None, on_connector_attempt=None, on_real_bars=spy_bars_sink
+            )
+            is TickOutcome.FETCH_FAILED
+        )
+        assert bars_calls == []
+        assert Provider._PENDING_PERSIST_BARS == []
+
+        # 3. Exception inside run_tick -> discarded
+        coord.next_outcome = RuntimeError("coordinator exploded")
+        with pytest.raises(RuntimeError, match="coordinator exploded"):
+            await Provider._run_coordinated_tick(
+                coord, on_real_prices=None, on_connector_attempt=None, on_real_bars=spy_bars_sink
+            )
+        assert bars_calls == []
+        assert Provider._PENDING_PERSIST_BARS == []
+
+        # 4. Subsequent LEADER tick with NO newly downloaded bars must NOT see discarded bars
+        coord.enqueue_during_tick = False
+        coord.next_outcome = TickOutcome.LEADER
+        assert (
+            await Provider._run_coordinated_tick(
+                coord, on_real_prices=None, on_connector_attempt=None, on_real_bars=spy_bars_sink
+            )
+            is TickOutcome.LEADER
+        )
+        assert bars_calls == []
+
+    async def test_bars_sink_failure_or_timeout_preserves_quotes_price_sync_and_loop_and_propagates_cancel(
+        self,
+        server: fakeredis.FakeServer,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import logging
+
+        from app.domain.ports.market_state_store import RealBarInput
+        from app.infrastructure.cache.market_sync_coordinator import MarketSyncCoordinator
+
+        client = fakeredis.FakeAsyncRedis(server=server)
+        store = RedisMarketStateStore(client)
+        clock = {"now": datetime(2026, 12, 22, 16, 0, tzinfo=UTC)}
+        _isolated_leader(monkeypatch, clock, store=store)
+        _reset_bar_persist_state(monkeypatch)
+        monkeypatch.setattr(Provider, "SINK_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(Provider, "PREWARM_INTERVAL_SECONDS", 0.0)
+
+        bar_ts = datetime(2026, 12, 22, 14, 0, tzinfo=UTC)
+        price_sync_calls: list[dict[str, dict[str, Any]]] = []
+        tick_count = 0
+
+        async def fake_leader_fetch(_attempt: Any = None) -> MarketSnapshot:
+            nonlocal tick_count
+            tick_count += 1
+            Provider._PENDING_PERSIST_BARS.append(
+                RealBarInput(
+                    ticker="GGAL",
+                    timeframe="5m",
+                    timestamp=bar_ts + timedelta(minutes=5 * tick_count),
+                    open=5000.0,
+                    high=5050.0,
+                    low=4950.0,
+                    close=5025.0,
+                    volume=100,
+                )
+            )
+            return _snapshot(price=7000.0 + tick_count, generated_at=clock["now"])
+
+        async def spy_price_sync(prices: dict[str, dict[str, Any]]) -> int:
+            price_sync_calls.append(prices)
+            return len(prices)
+
+        async def failing_bars_sink(_bars: Any) -> int:
+            if tick_count == 1:
+                raise RuntimeError("postgresql://user:supersecret@host/db failed")
+            if tick_count == 2:
+                await asyncio.sleep(5)
+                return 0
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(Provider, "run_leader_fetch", fake_leader_fetch)
+        coordinator = MarketSyncCoordinator(store, token="leader-a")
+        caplog.set_level(logging.WARNING, logger="investai.market_data")
+
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await Provider._coordinated_loop(
+                    coordinator,
+                    on_real_prices=spy_price_sync,
+                    on_connector_attempt=None,
+                    on_real_bars=failing_bars_sink,
+                )
+
+            # Ticks 1 (exception) and 2 (timeout) did NOT stop quotes publication or MarketPriceSync,
+            # loop reached tick 3, and CancelledError propagated cleanly.
+            assert tick_count == 3
+            assert len(price_sync_calls) == 3
+            stored = await store.load_snapshot()
+            assert stored is not None
+            assert stored.real_prices["GGAL"]["price"] == 7003.0
+
+            warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+            assert any("market_real_bars_sink_failed" in w for w in warnings)
+            assert any("market_real_bars_sink_timeout" in w for w in warnings)
+            assert not any("supersecret" in w for w in warnings)
+            # Failed ticks must NOT advance watermark
+            assert Provider._LAST_PERSISTED_BAR_TS == {}
+        finally:
+            await client.aclose()
+
+    async def test_get_real_bars_never_writes_directly_and_cache_or_redis_hits_do_not_reenqueue(
+        self,
+        server: fakeredis.FakeServer,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client = fakeredis.FakeAsyncRedis(server=server)
+        store = RedisMarketStateStore(client)
+        # Tue 15:00 UTC = 12:00 ART (BYMA CORE)
+        clock = {"now": datetime(2026, 12, 22, 15, 0, tzinfo=UTC)}
+        http, _ = _isolated_leader(monkeypatch, clock, store=store)
+        _reset_bar_persist_state(monkeypatch)
+
+        t1 = datetime(2026, 12, 22, 13, 30, tzinfo=UTC)
+        t2 = datetime(2026, 12, 22, 13, 35, tzinfo=UTC)
+        http.routes["GGAL.BA"] = _FakeHttpResponse(
+            200,
+            _yahoo_chart_payload(
+                [
+                    (t1, 5000.0, 5050.0, 4980.0, 5020.0, 1000),
+                    (t2, 5020.0, 5060.0, 5010.0, 5040.0, 1500),
+                ]
+            ),
+        )
+
+        try:
+            # 1. Leader fresh download -> enqueues pending bars, writes nothing to DB
+            bars1 = await Provider.fetch_live_historical_bars("GGAL", "1D", as_leader=True)
+            assert len(bars1) >= 2
+            assert len(Provider._PENDING_PERSIST_BARS) == 2
+
+            # Drain and verify local _BARS_CACHE hit does NOT re-enqueue
+            Provider._PENDING_PERSIST_BARS.clear()
+            bars2 = await Provider.fetch_live_historical_bars("GGAL", "1D", as_leader=True)
+            assert len(bars2) >= 2
+            assert Provider._PENDING_PERSIST_BARS == []
+
+            # Clear local cache so Redis store.get_bars hits -> must NOT re-enqueue
+            Provider._BARS_CACHE.clear()
+            bars3 = await Provider.fetch_live_historical_bars("GGAL", "1D", as_leader=True)
+            assert len(bars3) >= 2
+            assert Provider._PENDING_PERSIST_BARS == []
+
+            # Non-leader on-demand download (KO) -> must NOT enqueue
+            http.routes["KO.BA"] = _FakeHttpResponse(
+                200,
+                _yahoo_chart_payload(
+                    [
+                        (t1, 16000.0, 16100.0, 15950.0, 16050.0, 500),
+                        (t2, 16050.0, 16150.0, 16020.0, 16100.0, 600),
+                    ]
+                ),
+            )
+            ko_bars = await Provider.fetch_live_historical_bars("KO", "1D", as_leader=False)
+            assert len(ko_bars) >= 2
+            assert Provider._PENDING_PERSIST_BARS == []
+        finally:
+            await client.aclose()
+
+    async def test_watermark_advances_only_after_commit_never_past_unclosed_bar(
+        self,
+        server: fakeredis.FakeServer,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.infrastructure.cache.market_sync_coordinator import MarketSyncCoordinator
+
+        client = fakeredis.FakeAsyncRedis(server=server)
+        store = RedisMarketStateStore(client)
+        # 14:14 ART = 17:14 UTC: bar at 13:35 ART (16:35 UTC) is closed (+35m = 17:10 <= 17:14),
+        # bar at 13:40 ART (16:40 UTC) is NOT closed (+35m = 17:15 > 17:14).
+        bar_closed = datetime(2026, 12, 22, 16, 35, tzinfo=UTC)
+        bar_pending = datetime(2026, 12, 22, 16, 40, tzinfo=UTC)
+        clock = {"now": datetime(2026, 12, 22, 17, 14, tzinfo=UTC)}
+        universe = [
+            {
+                "ticker": "GGAL",
+                "name": "Galicia",
+                "asset_type": "STOCK",
+                "currency": "ARS",
+                "yahoo_symbol": "GGAL.BA",
+                "target_price": 5000.0,
+            }
+        ]
+        http, _ = _isolated_leader(monkeypatch, clock, store=store, universe=universe)
+        _reset_bar_persist_state(monkeypatch)
+        monkeypatch.setattr(Provider, "PREWARM_TICKERS", ("GGAL",))
+        monkeypatch.setattr(Provider, "PREWARM_TIMEFRAMES", ("1D",))
+        http.routes["GGAL.BA"] = _FakeHttpResponse(
+            200,
+            _yahoo_chart_payload(
+                [
+                    (bar_closed, 5000.0, 5020.0, 4990.0, 5010.0, 100),
+                    (bar_pending, 5010.0, 5030.0, 5000.0, 5025.0, 200),
+                ]
+            ),
+        )
+        coordinator = MarketSyncCoordinator(store, token="leader-wm")
+        committed_batches: list[list[datetime]] = []
+        should_fail = {"flag": True}
+
+        async def controlled_bars_sink(bars: Any) -> int:
+            if should_fail["flag"]:
+                raise RuntimeError("db commit failed")
+            committed_batches.append([b.timestamp for b in bars])
+            return len(bars)
+
+        try:
+            # Tick 1: sink fails -> watermark MUST NOT advance
+            await Provider._run_coordinated_tick(
+                coordinator,
+                on_real_prices=None,
+                on_connector_attempt=None,
+                on_real_bars=controlled_bars_sink,
+            )
+            assert committed_batches == []
+            assert Provider._LAST_PERSISTED_BAR_TS == {}
+
+            # Tick 2: expire cache (25s later -> 17:14:25 UTC, still before 17:15!), sink succeeds
+            clock["now"] = datetime(2026, 12, 22, 17, 14, 25, tzinfo=UTC)
+            Provider._BARS_CACHE.clear()
+            await client.flushdb()
+            should_fail["flag"] = False
+            await Provider._run_coordinated_tick(
+                coordinator,
+                on_real_prices=None,
+                on_connector_attempt=None,
+                on_real_bars=controlled_bars_sink,
+            )
+            assert len(committed_batches) == 1
+            assert [ts.astimezone(UTC) for ts in committed_batches[0]] == [bar_closed]
+            assert Provider._LAST_PERSISTED_BAR_TS[("GGAL", "5m")] == bar_closed
+
+            # Tick 3: advance clock to 17:15:00 UTC -> bar_pending is now closed (+35m = 17:15)!
+            clock["now"] = datetime(2026, 12, 22, 17, 15, 0, tzinfo=UTC)
+            Provider._BARS_CACHE.clear()
+            await client.flushdb()
+            await Provider._run_coordinated_tick(
+                coordinator,
+                on_real_prices=None,
+                on_connector_attempt=None,
+                on_real_bars=controlled_bars_sink,
+            )
+            assert len(committed_batches) == 2
+            assert [ts.astimezone(UTC) for ts in committed_batches[1]] == [bar_pending]
+            assert Provider._LAST_PERSISTED_BAR_TS[("GGAL", "5m")] == bar_pending
+        finally:
+            await client.aclose()
+
+    async def test_yahoo_closing_marker_is_not_queued_as_a_5m_bar(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # After the close Yahoo appends the day's last price as a flat zero-volume 17:00 ART
+        # point, and removes it the next day: it is not a candle.
+        clock = {"now": datetime(2026, 12, 22, 21, 40, tzinfo=UTC)}
+        http, _ = _isolated_leader(monkeypatch, clock)
+        _reset_bar_persist_state(monkeypatch)
+        quiet = datetime(2026, 12, 22, 19, 50, tzinfo=UTC)
+        last = datetime(2026, 12, 22, 19, 55, tzinfo=UTC)
+        marker = datetime(2026, 12, 22, 20, 0, tzinfo=UTC)
+        http.routes["range=1d&interval=5m"] = _FakeHttpResponse(
+            200,
+            _yahoo_chart_payload(
+                [
+                    (quiet, 5490.0, 5490.0, 5490.0, 5490.0, 0),
+                    (last, 5490.0, 5495.0, 5485.0, 5495.0, 14527),
+                    (marker, 5480.0, 5480.0, 5480.0, 5480.0, 0),
+                ]
+            ),
+        )
+
+        await Provider.fetch_live_historical_bars("GGAL", "1D", as_leader=True)
+
+        queued = [b.timestamp.astimezone(UTC) for b in Provider._PENDING_PERSIST_BARS]
+        assert queued == [quiet, last]
+
+    async def test_persisted_bars_keep_original_yahoo_values_unaffected_by_display_mutations(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        clock = {"now": datetime(2026, 12, 22, 16, 0, tzinfo=UTC)}
+        http, _ = _isolated_leader(monkeypatch, clock)
+        _reset_bar_persist_state(monkeypatch)
+
+        # Real price differs wildly from Yahoo bar close -> _anchor_last_bar modifies display bar
+        Provider._REAL_PRICES["GGAL"] = {
+            "price": 5300.0,
+            "previous_close": 4950.0,
+            "source": "YAHOO_LIVE",
+            "observed_at": clock["now"].isoformat(),
+        }
+        t1 = datetime(2026, 12, 22, 13, 30, tzinfo=UTC)
+        t2 = datetime(2026, 12, 22, 13, 35, tzinfo=UTC)
+        # meta.regularMarketOpen = 5200.0 -> _download_intraday_session modifies first display bar!
+        http.routes["range=1d&interval=5m"] = _FakeHttpResponse(
+            200,
+            _yahoo_chart_payload(
+                [
+                    (t1, 5000.1234, 5010.0, 4990.0, 5005.0, 1100),
+                    (t2, 5005.0, 5020.0, 5000.0, 5015.0, 1200),
+                ],
+                meta={"regularMarketOpen": 5200.0, "currency": "ARS"},
+            ),
+        )
+        day_prev = datetime(2026, 12, 21, 13, 30, tzinfo=UTC)
+        http.routes["range=1mo&interval=1d"] = _FakeHttpResponse(
+            200,
+            _yahoo_chart_payload(
+                [(day_prev, 4900.0, 4960.0, 4880.0, 4950.0, 90000)],
+                meta={"currency": "ARS"},
+            ),
+        )
+
+        # 1D (5m)
+        display_1d = await Provider.fetch_live_historical_bars("GGAL", "1D", as_leader=True)
+        # Display response keeps existing mutation behavior (official open + anchored close)
+        assert display_1d[0]["open"] == 5200.0
+        assert display_1d[0]["high"] == 5200.0
+        assert display_1d[-1]["close"] == 5300.0
+
+        # Pending raw bars preserve ORIGINAL Yahoo values!
+        raw_5m = [b for b in Provider._PENDING_PERSIST_BARS if b.timeframe == "5m"]
+        assert len(raw_5m) == 2
+        assert raw_5m[0].open == 5000.1234
+        assert raw_5m[0].high == 5010.0
+        assert raw_5m[0].low == 4990.0
+        assert raw_5m[0].close == 5005.0
+        assert raw_5m[1].close == 5015.0
+
+        # 1M (1d)
+        display_1m = await Provider.fetch_live_historical_bars("GGAL", "1M", as_leader=True)
+        assert display_1m[-1]["close"] == 5300.0  # anchored for display
+        raw_1d = [b for b in Provider._PENDING_PERSIST_BARS if b.timeframe == "1d"]
+        assert len(raw_1d) == 1
+        assert raw_1d[0].close == 4950.0  # untouched original Yahoo close
+
+    async def test_parse_yahoo_chart_null_fill_mark_stays_internal_and_excludes_only_filled_bars(
+        self,
+        server: fakeredis.FakeServer,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.infrastructure.cache.market_sync_coordinator import MarketSyncCoordinator
+
+        client = fakeredis.FakeAsyncRedis(server=server)
+        store = RedisMarketStateStore(client)
+        clock = {"now": datetime(2026, 12, 22, 17, 0, tzinfo=UTC)}
+        universe = [
+            {
+                "ticker": "GGAL",
+                "name": "Galicia",
+                "asset_type": "STOCK",
+                "currency": "ARS",
+                "yahoo_symbol": "GGAL.BA",
+                "target_price": 5000.0,
+            }
+        ]
+        http, _ = _isolated_leader(monkeypatch, clock, store=store, universe=universe)
+        _reset_bar_persist_state(monkeypatch)
+        monkeypatch.setattr(Provider, "PREWARM_TICKERS", ("GGAL",))
+        monkeypatch.setattr(Provider, "PREWARM_TIMEFRAMES", ("1D",))
+
+        t1 = datetime(2026, 12, 22, 13, 30, tzinfo=UTC)
+        t2 = datetime(2026, 12, 22, 13, 35, tzinfo=UTC)
+        t3 = datetime(2026, 12, 22, 13, 40, tzinfo=UTC)
+        payload = _yahoo_chart_payload(
+            [
+                # Valid bar with volume == 0 (reported by Yahoo -> NOT null!)
+                (t1, 5000.0, 5020.0, 4990.0, 5010.0, 0),
+                # Null volume -> filled with 10000 for display, MUST NOT be persisted
+                (t2, 5010.0, 5030.0, 5000.0, 5020.0, None),
+                # Null open -> filled with close for display, MUST NOT be persisted
+                (t3, None, 5040.0, 5010.0, 5030.0, 500),
+            ]
+        )
+        http.routes["GGAL.BA"] = _FakeHttpResponse(200, payload)
+
+        expected_public_keys = {
+            "timestamp",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "vwap",
+            "is_market_open",
+            "data_source",
+        }
+        # Direct _parse_yahoo_chart keeps exact public keys and volume=10000 display fill
+        _, parsed_display = Provider._parse_yahoo_chart(payload, UTC)
+        assert len(parsed_display) == 3
+        assert parsed_display[0]["volume"] == 0
+        assert parsed_display[1]["volume"] == 10000
+        assert parsed_display[2]["open"] == 5030.0
+        for bar in parsed_display:
+            assert set(bar.keys()) == expected_public_keys
+
+        sent_to_sink: list[Any] = []
+
+        async def capture_sink(bars: Any) -> int:
+            sent_to_sink.extend(bars)
+            return len(bars)
+
+        coordinator = MarketSyncCoordinator(store, token="leader-nulls")
+        try:
+            await Provider._run_coordinated_tick(
+                coordinator,
+                on_real_prices=None,
+                on_connector_attempt=None,
+                on_real_bars=capture_sink,
+            )
+
+            # Only t1 (volume == 0, no null-filled fields) reaches the sink
+            assert len(sent_to_sink) == 1
+            assert sent_to_sink[0].timestamp.astimezone(UTC) == t1
+            assert sent_to_sink[0].volume == 0
+
+            # Local cache AND Redis cache contain ZERO internal mark keys and decode cleanly
+            cached_bars = Provider._BARS_CACHE["GGAL:1D"][2]
+            for bar in cached_bars:
+                assert set(bar.keys()) == expected_public_keys
+            redis_entry = await store.get_bars("GGAL", "1D")
+            assert redis_entry is not None
+            for bar in redis_entry.bars:
+                assert set(bar.keys()) == expected_public_keys
+            assert codec.decode_bars(codec.encode_bars(redis_entry)) == redis_entry
+        finally:
+            await client.aclose()
+
+    async def test_us_usd_bars_are_never_enqueued_or_sent_to_bars_sink(
+        self,
+        server: fakeredis.FakeServer,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.infrastructure.cache.market_sync_coordinator import MarketSyncCoordinator
+
+        client = fakeredis.FakeAsyncRedis(server=server)
+        store = RedisMarketStateStore(client)
+        # Outside BYMA CORE (22:00 UTC = 19:00 ART = 17:00 ET US POST_MARKET) so US 5m fetch runs
+        clock = {"now": datetime(2026, 12, 22, 22, 0, tzinfo=UTC)}
+        universe = [
+            {
+                "ticker": "AAPL",
+                "name": "Apple CEDEAR",
+                "asset_type": "CEDEAR",
+                "currency": "ARS",
+                "yahoo_symbol": "AAPL.BA",
+                "target_price": 15120.0,
+            }
+        ]
+        http, _ = _isolated_leader(monkeypatch, clock, store=store, universe=universe)
+        _reset_bar_persist_state(monkeypatch)
+        monkeypatch.setattr(Provider, "PREWARM_TICKERS", ("AAPL",))
+        monkeypatch.setattr(Provider, "PREWARM_TIMEFRAMES", ("1D",))
+
+        us_pt = datetime(2026, 12, 22, 21, 55, tzinfo=UTC)
+        http.routes["includePrePost=true"] = _FakeHttpResponse(
+            200,
+            _yahoo_chart_payload(
+                [(us_pt, 230.0, 231.0, 229.5, 230.5, 50000)],
+                meta={"currency": "USD"},
+            ),
+        )
+        t1 = datetime(2026, 12, 22, 13, 30, tzinfo=UTC)
+        t2 = datetime(2026, 12, 22, 13, 35, tzinfo=UTC)
+        http.routes["AAPL.BA?range=1d&interval=5m"] = _FakeHttpResponse(
+            200,
+            _yahoo_chart_payload(
+                [
+                    (t1, 15100.0, 15150.0, 15080.0, 15120.0, 1000),
+                    (t2, 15120.0, 15160.0, 15100.0, 15140.0, 1200),
+                ],
+                meta={"currency": "ARS"},
+            ),
+        )
+        http.routes["AAPL.BA?range=5d&interval=1d"] = _FakeHttpResponse(
+            200,
+            _yahoo_chart_payload(
+                [(t1, 15100.0, 15160.0, 15080.0, 15140.0, 2200)],
+                meta={"regularMarketPrice": 15140.0, "currency": "ARS"},
+            ),
+        )
+
+        sent_to_sink: list[Any] = []
+
+        async def capture_sink(bars: Any) -> int:
+            sent_to_sink.extend(bars)
+            return len(bars)
+
+        coordinator = MarketSyncCoordinator(store, token="leader-us")
+        try:
+            await Provider._run_coordinated_tick(
+                coordinator,
+                on_real_prices=None,
+                on_connector_attempt=None,
+                on_real_bars=capture_sink,
+            )
+            # US quote was fetched, but ONLY BYMA ARS bars (AAPL.BA, ~15120 ARS) reached the sink
+            assert Provider._US_PRICES["AAPL"]["price"] == 230.5
+            assert len(sent_to_sink) == 2
+            assert all(b.open > 10000.0 for b in sent_to_sink)
+            assert all(b.currency != "USD" for b in sent_to_sink)
+        finally:
+            await client.aclose()

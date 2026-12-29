@@ -42,6 +42,7 @@ from app.infrastructure.realtime.ws_market_hub import (
     build_pubsub_client,
 )
 from app.schemas.envelope import APIErrorResponse, ErrorDetail, ResponseMeta, SubErrorDetail
+from app.services.market_bar_sync import MarketBarSync
 from app.services.market_price_sync import MarketPriceSync
 
 logger = logging.getLogger("investai.api")
@@ -92,10 +93,12 @@ async def lifespan(app: FastAPI):
     prewarm_enabled = _market_prewarm_enabled()
     if prewarm_enabled:
         # Warm live quotes and main series without delaying startup. Every worker runs the
-        # loop; only the lease holder calls providers and persists (real prices only)
+        # loop; only the lease holder calls providers and persists (real prices and closed bars)
         price_sync = MarketPriceSync(AsyncSessionLocal)
+        bar_sync = MarketBarSync(AsyncSessionLocal)
         PublicMarket10YProvider.start_background_sync(
             on_real_prices=price_sync.persist,
+            on_real_bars=bar_sync.persist_bars,
             on_connector_attempt=default_metrics.record_connector_call,
         )
     try:
