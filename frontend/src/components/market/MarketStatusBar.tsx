@@ -5,9 +5,10 @@
  * refresh trigger with auto-sync feedback.
  */
 
-import { AlertTriangle, Clock, Radio, RefreshCw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, Radio, RefreshCw } from "lucide-react";
 import type React from "react";
 import { useEffect, useState } from "react";
+import { deriveMarketVisualState } from "@/lib/marketStateLabel";
 import type { DataFreshness, MarketStatusInfo } from "@/types/api";
 
 interface MarketStatusBarProps {
@@ -20,6 +21,24 @@ interface MarketStatusBarProps {
   mepRate?: number | null;
   marketOpenTime?: string;
   marketCloseTime?: string;
+  isDegraded?: boolean;
+  isOffline?: boolean;
+  hasRealQuotes?: boolean;
+}
+
+function formatArtClock(now: Date): string {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const rawHour = parts.find((p) => p.type === "hour")?.value ?? "00";
+  const minute = parts.find((p) => p.type === "minute")?.value ?? "00";
+  const second = parts.find((p) => p.type === "second")?.value ?? "00";
+  const hour = rawHour === "24" ? "00" : rawHour;
+  return `${hour}:${minute}:${second} ART`;
 }
 
 export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
@@ -32,20 +51,16 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
   mepRate,
   marketOpenTime = "10:30",
   marketCloseTime = "18:00",
+  isDegraded = false,
+  isOffline = false,
+  hasRealQuotes,
 }) => {
   const [artTime, setArtTime] = useState<string>("");
 
   // Live seconds ticker in America/Argentina/Buenos_Aires (ART)
   useEffect(() => {
     const updateTime = () => {
-      const formatter = new Intl.DateTimeFormat("es-AR", {
-        timeZone: "America/Argentina/Buenos_Aires",
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        hour12: false,
-      });
-      setArtTime(`${formatter.format(new Date())} ART`);
+      setArtTime(formatArtClock(new Date()));
     };
 
     updateTime();
@@ -54,30 +69,28 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
   }, []);
 
   const isOpen = status?.is_open ?? false;
-  const isLive = dataFreshness === "LIVE";
-  const isDelayed = dataFreshness === "DELAYED";
-  const isStale = dataFreshness === "STALE";
+  const visualState = deriveMarketVisualState({
+    isOpen,
+    dataFreshness,
+    isDegraded,
+    isOffline,
+    hasRealQuotes,
+  });
+
   const isFxStale = fxDataFreshness === "STALE";
   const parsedCcl = cclRate !== null && cclRate !== undefined ? Number(cclRate) : Number.NaN;
   const parsedMep = mepRate !== null && mepRate !== undefined ? Number(mepRate) : Number.NaN;
   const safeCcl = Number.isFinite(parsedCcl) && parsedCcl > 0 ? parsedCcl : null;
   const safeMep = Number.isFinite(parsedMep) && parsedMep > 0 ? parsedMep : null;
 
-  const feedBadgeStyle = isLive
-    ? "bg-slate-950 border-emerald-500/40 text-emerald-300"
-    : isDelayed
-      ? "bg-amber-950 border-amber-500/70 text-amber-50"
-      : isStale
-        ? "bg-rose-950 border-rose-500/70 text-rose-50"
-        : "bg-slate-950 border-slate-700 text-slate-200";
-
-  const feedBadgeLabel = isLive
-    ? "COTIZACIONES EN VIVO (AUTO-SYNC 5s)"
-    : isDelayed
-      ? "COTIZACIONES DEMORADAS (AUTO-SYNC 5s)"
-      : isStale
-        ? "COTIZACIONES DESACTUALIZADAS"
-        : "SINCRONIZANDO COTIZACIONES...";
+  const feedBadgeStyle =
+    visualState.feedTone === "live"
+      ? "bg-slate-950 border-emerald-500/40 text-emerald-300"
+      : visualState.feedTone === "delayed"
+        ? "bg-amber-950 border-amber-500/70 text-amber-50"
+        : visualState.feedTone === "danger"
+          ? "bg-rose-950 border-rose-500/70 text-rose-50"
+          : "bg-slate-950 border-slate-700 text-slate-200";
 
   return (
     <div className="w-full rounded-2xl bg-slate-900 border border-slate-800 p-4 shadow-xl flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
@@ -85,20 +98,18 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
       <div className="flex items-center gap-3 flex-wrap min-w-0">
         <div
           className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-mono font-bold uppercase tracking-wider shadow-sm transition-all max-w-full break-words ${
-            isOpen
+            visualState.sessionTone === "open"
               ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30 shadow-emerald-500/10"
               : "bg-amber-950 text-amber-100 border-amber-500/40 shadow-amber-500/10"
           }`}
         >
           <span
             className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-              isOpen ? "bg-emerald-400 animate-pulse" : "bg-amber-400"
+              visualState.sessionTone === "open" ? "bg-emerald-400 animate-pulse" : "bg-amber-400"
             }`}
             aria-hidden="true"
           />
-          <span className="min-w-0 break-words">
-            {isOpen ? "MERCADO ABIERTO" : "MERCADO CERRADO (MODO CONTINUO / AFTER-HOURS ACTIVO)"}
-          </span>
+          <span className="min-w-0 break-words">{visualState.sessionBadgeLabel}</span>
         </div>
 
         {/* Official trading window currently in force */}
@@ -109,20 +120,24 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
           </span>
         </div>
 
-        {/* Freshness Feed Badge driven exclusively by data_freshness */}
+        {/* Freshness Feed Badge distinguishing closed healthy close vs source outage */}
         <div
           className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border font-mono text-xs shadow-sm max-w-full break-words ${feedBadgeStyle}`}
         >
-          {isLive ? (
+          {visualState.kind === "MARKET_OPEN_LIVE" ? (
             <Radio className="h-3.5 w-3.5 shrink-0 text-emerald-300" aria-hidden="true" />
-          ) : isDelayed ? (
+          ) : visualState.kind === "MARKET_OPEN_DELAYED" ? (
             <Clock className="h-3.5 w-3.5 shrink-0 text-amber-200" aria-hidden="true" />
-          ) : isStale ? (
+          ) : visualState.kind === "SOURCE_UNAVAILABLE" ? (
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-200" aria-hidden="true" />
+          ) : visualState.kind === "MARKET_CLOSED_HEALTHY" ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-slate-300" aria-hidden="true" />
           ) : (
             <RefreshCw className="h-3.5 w-3.5 shrink-0 text-slate-300" aria-hidden="true" />
           )}
-          <span className="font-semibold tracking-wide min-w-0 break-words">{feedBadgeLabel}</span>
+          <span className="font-semibold tracking-wide min-w-0 break-words">
+            {visualState.feedBadgeLabel}
+          </span>
         </div>
 
         {/* Real-time FX Rates (CCL & MEP) */}
@@ -158,9 +173,9 @@ export const MarketStatusBar: React.FC<MarketStatusBarProps> = ({
       </div>
 
       {/* Right: Live ART Clock & Refresh Button */}
-      <div className="flex items-center gap-3 w-full lg:w-auto justify-between lg:justify-end">
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800/80 font-mono text-xs text-sky-300 tabular-nums">
-          <Clock className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+      <div className="flex items-center gap-3 w-full lg:w-auto justify-between lg:justify-end shrink-0">
+        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800/80 font-mono text-xs text-sky-300 tabular-nums whitespace-nowrap shrink-0">
+          <Clock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
           <span>{artTime || "Cargando hora ART..."}</span>
         </div>
 

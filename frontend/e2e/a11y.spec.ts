@@ -138,6 +138,12 @@ function buildLiveQuotesPayload(overrides: Record<string, unknown>) {
       mep_rate: 1550,
       data_source: "YAHOO_LIVE",
       updated_at: "2026-01-02T15:00:00Z",
+      is_market_open: true,
+      sessions: {
+        BYMA_EQUITY: { state: "CORE", is_trading_active: true },
+        BYMA_FIXED_INCOME: { state: "CORE", is_trading_active: true },
+        US_EQUITIES_23X5: { state: "CORE", is_trading_active: true },
+      },
       stale_after_seconds: 300,
       delayed_after_seconds: 60,
       ...overrides,
@@ -229,12 +235,12 @@ test("market monitor STALE and FX STALE banner passes a11y", async ({ page }, te
   await signIn(page);
   await page.goto("/#market");
 
-  await expect(page.getByText("COTIZACIONES DESACTUALIZADAS")).toBeVisible();
+  await expect(page.getByText("FUENTE NO DISPONIBLE")).toBeVisible();
   await expect(page.getByText(/COTIZACIONES EN VIVO/i)).toHaveCount(0);
   const alertBanner = page.getByRole("alert");
   await expect(alertBanner).toBeVisible();
   await expect(alertBanner).toContainText(
-    "Datos desactualizados: última cotización real hace 12 min.",
+    "Fuente de cotizaciones caída o sin respuesta: última cotización real hace 12 min.",
   );
   await expect(alertBanner).toContainText("Tipo de cambio CCL/MEP desactualizado");
   await expect(page.getByText("Desactualizado", { exact: true })).toBeVisible();
@@ -262,7 +268,7 @@ test("market monitor STALE with null timestamp renders fallback copy", async ({
   const alertBanner = page.getByRole("alert");
   await expect(alertBanner).toBeVisible();
   await expect(alertBanner).toContainText(
-    "Datos desactualizados: sin cotizaciones reales desde el inicio.",
+    "Fuente de cotizaciones caída o sin respuesta: sin cotizaciones reales desde el inicio.",
   );
   await expect(alertBanner).toContainText(
     "Tipo de cambio CCL/MEP desactualizado: sin cotizaciones FX reales desde el inicio.",
@@ -400,5 +406,187 @@ test("portfolio FX_UNAVAILABLE and PARTIAL_STALE banners pass a11y", async ({ pa
     "Valuación parcial con precios de referencia (sin cotización real vigente: AL30D).",
   );
   await expect(page.getByLabel("Sin cotización real vigente")).toBeVisible();
+  await expectNoBlockingViolations(page, testInfo);
+});
+
+test("market monitor closed state with CEDEAR overnight gap, no-feed overnight, and bond without source passes a11y", async ({
+  page,
+}, testInfo) => {
+  await page.route("**/api/v1/market/live-quotes**", (route) =>
+    route.fulfill({
+      json: buildLiveQuotesPayload({
+        is_market_open: false,
+        data_freshness: "DELAYED",
+        last_real_update_at: "2026-12-26T21:25:00Z",
+        age_seconds: 240,
+        fx_data_freshness: "LIVE",
+        fx_last_real_update_at: "2026-12-27T01:28:00Z",
+        sessions: {
+          BYMA_EQUITY: { state: "CLOSED", is_trading_active: false },
+          BYMA_FIXED_INCOME: { state: "CLOSED", is_trading_active: false },
+          US_EQUITIES_23X5: { state: "OVERNIGHT", is_trading_active: false },
+        },
+        quotes: [
+          {
+            ticker: "SPY",
+            name: "SPDR S&P 500 ETF Trust (CEDEAR 60:1)",
+            asset_type: "CEDEAR",
+            currency: "ARS",
+            market_calendar: "BYMA_EQUITY",
+            session_state: "CLOSED",
+            market_open: false,
+            last_price: 21680,
+            change_pct: 0.84,
+            change_nominal: 180,
+            high_price: 21750,
+            low_price: 21450,
+            volume_shares: 410400,
+            updated_at: "2026-12-26T21:25:00Z",
+            data_source: "YAHOO_LIVE",
+            data_freshness: "DELAYED",
+            last_real_update_at: "2026-12-26T21:25:00Z",
+            overnight_gap: {
+              ticker: "SPY",
+              ratio: 60,
+              theoretical_price_ars: 21606.08,
+              gap_nominal_ars: -73.92,
+              gap_pct: -0.34,
+              byma_close_ars: 21680,
+              byma_close_at: "2026-12-26T21:00:00Z",
+              us_price_usd: 740.23,
+              us_price_at: "2026-12-27T00:55:00Z",
+              us_price_session: "POST_MARKET",
+              us_current_session: "OVERNIGHT",
+              ccl_rate: 1751.3,
+              ccl_observed_at: "2026-12-27T01:28:00Z",
+              overnight_source_available: false,
+              gap_reason: null,
+              informational_only: true,
+            },
+          },
+          {
+            ticker: "GGAL",
+            name: "Grupo Financiero Galicia",
+            asset_type: "STOCK",
+            currency: "ARS",
+            market_calendar: "BYMA_EQUITY",
+            session_state: "CLOSED",
+            market_open: false,
+            last_price: 5000,
+            change_pct: 1.5,
+            change_nominal: 75,
+            high_price: 5100,
+            low_price: 4900,
+            volume_shares: 1000,
+            updated_at: "2026-12-26T21:25:00Z",
+            data_source: "YAHOO_LIVE",
+            data_freshness: "DELAYED",
+            last_real_update_at: "2026-12-26T21:25:00Z",
+          },
+          {
+            ticker: "AL30",
+            name: "Bono República Argentina Step Up 2030 (ARS)",
+            asset_type: "BOND",
+            currency: "ARS",
+            market_calendar: "BYMA_FIXED_INCOME",
+            session_state: "CLOSED",
+            market_open: false,
+            last_price: 83870,
+            change_pct: 0,
+            change_nominal: 0,
+            high_price: 83870,
+            low_price: 83870,
+            volume_shares: 0,
+            updated_at: "2026-12-26T21:25:00Z",
+            data_source: "CACHE_FALLBACK",
+            data_freshness: "STALE",
+            last_real_update_at: null,
+          },
+        ],
+      }),
+    }),
+  );
+
+  await signIn(page);
+  await page.goto("/#market");
+
+  await expect(page.getByText("MERCADO CERRADO")).toBeVisible();
+  await expect(page.getByText("ÚLTIMO CIERRE VERIFICADO")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByText(/AFTER-HOURS/i)).toHaveCount(0);
+  await expect(page.getByText("Demorado")).toHaveCount(0);
+  await expect(page.getByText("-0.34%")).toBeVisible();
+  await expect(page.getByText("Sin feed nocturno (20–04 ET)")).toBeVisible();
+  await expect(page.getByText("Sin precio real")).toBeVisible();
+  await expectNoBlockingViolations(page, testInfo);
+});
+
+test("market monitor closed state with STALE source hides CEDEAR gap and passes a11y", async ({
+  page,
+}, testInfo) => {
+  await page.route("**/api/v1/market/live-quotes**", (route) =>
+    route.fulfill({
+      json: buildLiveQuotesPayload({
+        is_market_open: false,
+        data_freshness: "STALE",
+        last_real_update_at: "2026-12-26T20:00:00Z",
+        age_seconds: 1800,
+        fx_data_freshness: "LIVE",
+        fx_last_real_update_at: "2026-12-26T20:29:00Z",
+        sessions: {
+          BYMA_EQUITY: { state: "CLOSED", is_trading_active: false },
+        },
+        quotes: [
+          {
+            ticker: "SPY",
+            name: "SPDR S&P 500 ETF Trust (CEDEAR 60:1)",
+            asset_type: "CEDEAR",
+            currency: "ARS",
+            market_calendar: "BYMA_EQUITY",
+            session_state: "CLOSED",
+            market_open: false,
+            last_price: 21680,
+            change_pct: 0.84,
+            change_nominal: 180,
+            high_price: 21750,
+            low_price: 21450,
+            volume_shares: 410400,
+            updated_at: "2026-12-26T20:00:00Z",
+            data_source: "YAHOO_LIVE",
+            data_freshness: "STALE",
+            last_real_update_at: "2026-12-26T20:00:00Z",
+            overnight_gap: {
+              ticker: "SPY",
+              ratio: 60,
+              theoretical_price_ars: 21606.08,
+              gap_nominal_ars: -73.92,
+              gap_pct: -0.34,
+              byma_close_ars: 21680,
+              byma_close_at: "2026-12-26T21:00:00Z",
+              us_price_usd: 740.23,
+              us_price_at: "2026-12-27T00:55:00Z",
+              us_price_session: "POST_MARKET",
+              us_current_session: "POST_MARKET",
+              ccl_rate: 1751.3,
+              ccl_observed_at: "2026-12-27T00:58:00Z",
+              overnight_source_available: true,
+              gap_reason: null,
+              informational_only: true,
+            },
+          },
+        ],
+      }),
+    }),
+  );
+
+  await signIn(page);
+  await page.goto("/#market");
+
+  await expect(page.getByText("FUENTE NO DISPONIBLE")).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText(
+    "Fuente de cotizaciones caída o sin respuesta",
+  );
+  await expect(page.getByText("Sin datos vigentes")).toBeVisible();
+  await expect(page.getByText("-0.34%")).toHaveCount(0);
   await expectNoBlockingViolations(page, testInfo);
 });

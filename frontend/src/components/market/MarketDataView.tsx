@@ -188,14 +188,34 @@ export const MarketDataView: React.FC = () => {
     historyQuery.isError || (historyQuery.data === undefined && historyQuery.errorUpdateCount > 0);
   const isOffline =
     feedQuery.data?.quotes.length === 0 && feedQuery.data.data_source === "CACHE_FALLBACK";
+  const isDegraded = feedQuery.data?.is_degraded === true;
+  const hasRealQuotes = useMemo(() => {
+    if (!feedQuery.data) return undefined;
+    return feedQuery.data.quotes.some(
+      (q) => q.data_source !== "CACHE_FALLBACK" && q.last_real_update_at !== null,
+    );
+  }, [feedQuery.data]);
 
   // The backend schedule (single source of truth) overrides the client-side clock estimate
   const marketStatus = useMemo(() => {
     const base = statusQuery.data;
-    const backendIsOpen = feedQuery.data?.is_market_open;
-    if (!base || typeof backendIsOpen !== "boolean") return base;
+    const backendIsOpen =
+      feedQuery.data?.sessions?.BYMA_EQUITY?.is_trading_active ?? feedQuery.data?.is_market_open;
+    if (!base) {
+      return typeof backendIsOpen === "boolean"
+        ? {
+            is_open: backendIsOpen,
+            market_name: "BYMA — Bolsas y Mercados Argentinos",
+            timezone: "America/Argentina/Buenos_Aires (ART / UTC-3)",
+            current_time: "",
+            next_change: "",
+            message: "",
+          }
+        : undefined;
+    }
+    if (typeof backendIsOpen !== "boolean") return base;
     return { ...base, is_open: backendIsOpen };
-  }, [statusQuery.data, feedQuery.data?.is_market_open]);
+  }, [statusQuery.data, feedQuery.data?.is_market_open, feedQuery.data?.sessions]);
 
   const marketOpenTime = feedQuery.data?.market_open_time || "10:30";
   const marketCloseTime = feedQuery.data?.market_close_time || "18:00";
@@ -255,6 +275,9 @@ export const MarketDataView: React.FC = () => {
         mepRate={feedQuery.data?.mep_rate}
         marketOpenTime={marketOpenTime}
         marketCloseTime={marketCloseTime}
+        isDegraded={isDegraded}
+        isOffline={isOffline}
+        hasRealQuotes={hasRealQuotes}
       />
 
       {/* 1.5. Market & FX Data Freshness Warning Banner / Delayed Badge */}
@@ -265,6 +288,10 @@ export const MarketDataView: React.FC = () => {
         receivedAt={feedQuery.data?.received_at}
         fxDataFreshness={feedQuery.data?.fx_data_freshness}
         fxLastRealUpdateAt={feedQuery.data?.fx_last_real_update_at}
+        isMarketOpen={marketStatus?.is_open ?? false}
+        isDegraded={isDegraded}
+        isOffline={isOffline}
+        hasRealQuotes={hasRealQuotes}
       />
 
       {/* 2. Interactive SVG Financial Time Series Chart with Error Boundary */}
@@ -460,6 +487,8 @@ export const MarketDataView: React.FC = () => {
         onTradeTicker={(q) => setTradeModalQuote(q)}
         isLoading={feedQuery.isLoading}
         isOffline={isOffline}
+        isDegraded={isDegraded}
+        isMarketOpen={marketStatus?.is_open}
         dataFreshness={feedQuery.data?.data_freshness}
       />
 

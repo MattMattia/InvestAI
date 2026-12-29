@@ -2,11 +2,14 @@
  * Reusable DataFreshnessBanner Component for InvestAI Enterprise.
  * Surfaces STALE (`role="alert"`) and DELAYED (`role="status"`) market and FX
  * freshness telemetry with icon + text indicators and high WCAG AA contrast.
+ * When optional market-session props are omitted (portfolio views), preserves
+ * legacy MTM copy and semantics unchanged.
  */
 
 import { AlertTriangle, Clock } from "lucide-react";
 import type React from "react";
 import { useEffect, useState } from "react";
+import { deriveMarketVisualState } from "@/lib/marketStateLabel";
 import type { DataFreshness } from "@/types/api";
 
 export interface DataFreshnessBannerProps {
@@ -19,6 +22,11 @@ export interface DataFreshnessBannerProps {
   fxLastRealUpdateAt?: string | null;
   variant?: "banner" | "compact";
   contextLabel?: string;
+  /** Optional market-session props used by MarketDataView; omitted by portfolio views. */
+  isMarketOpen?: boolean;
+  isDegraded?: boolean;
+  isOffline?: boolean;
+  hasRealQuotes?: boolean;
 }
 
 /**
@@ -70,10 +78,35 @@ export const DataFreshnessBanner: React.FC<DataFreshnessBannerProps> = ({
   fxLastRealUpdateAt,
   variant = "banner",
   contextLabel,
+  isMarketOpen,
+  isDegraded,
+  isOffline,
+  hasRealQuotes,
 }) => {
-  const isStale = dataFreshness === "STALE";
-  const isDelayed = dataFreshness === "DELAYED";
+  const hasMarketSessionContext =
+    isMarketOpen !== undefined ||
+    isDegraded !== undefined ||
+    isOffline !== undefined ||
+    hasRealQuotes !== undefined;
+
   const isFxStale = fxDataFreshness === "STALE";
+
+  const marketState = hasMarketSessionContext
+    ? deriveMarketVisualState({
+        isOpen: isMarketOpen ?? false,
+        dataFreshness,
+        isDegraded,
+        isOffline,
+        hasRealQuotes,
+      })
+    : null;
+
+  const isStale = marketState
+    ? marketState.bannerMode === "source_unavailable"
+    : dataFreshness === "STALE";
+  const isDelayed = marketState
+    ? marketState.bannerMode === "delayed"
+    : dataFreshness === "DELAYED";
 
   const isVisible = isStale || isDelayed || isFxStale;
 
@@ -128,10 +161,13 @@ export const DataFreshnessBanner: React.FC<DataFreshnessBannerProps> = ({
 
   if (isStale || isFxStale) {
     const prefix = contextLabel ? `${contextLabel}: ` : "";
+    const staleHeadline = marketState
+      ? "Fuente de cotizaciones caída o sin respuesta"
+      : "Datos desactualizados";
     const primaryMessage = isStale
       ? priceAge
-        ? `${prefix}Datos desactualizados: última cotización real ${priceAge}.`
-        : `${prefix}Datos desactualizados: sin cotizaciones reales desde el inicio.`
+        ? `${prefix}${staleHeadline}: última cotización real ${priceAge}.`
+        : `${prefix}${staleHeadline}: sin cotizaciones reales desde el inicio.`
       : priceAge
         ? `${prefix}Datos demorados: última cotización real ${priceAge}.`
         : `${prefix}Datos demorados: sin cotizaciones reales desde el inicio.`;

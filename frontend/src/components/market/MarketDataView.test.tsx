@@ -180,7 +180,7 @@ describe("MarketDataView market data integrity", () => {
         "No se pudo conectar con el servidor de cotizaciones. Sin precios disponibles.",
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText("COTIZACIONES DESACTUALIZADAS")).toBeInTheDocument();
+    expect(screen.getByText("FUENTE NO DISPONIBLE")).toBeInTheDocument();
     expect(screen.getByText("Mostrando 0 especies de BYMA")).toBeInTheDocument();
     expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByRole("button", { name: "USD (CCL)" })).toBeDisabled();
@@ -200,7 +200,7 @@ describe("MarketDataView market data integrity", () => {
     await advance(5_500);
 
     expect(screen.getAllByText(formatMoney(5600, "ARS")).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("COTIZACIONES DESACTUALIZADAS")).toBeInTheDocument();
+    expect(screen.getByText("FUENTE NO DISPONIBLE")).toBeInTheDocument();
     expect(screen.getByText("Desactualizado")).toBeInTheDocument();
   });
 
@@ -338,5 +338,101 @@ describe("MarketDataView market data integrity", () => {
       screen.getByText("Métricas de referencia calibradas (no descargadas en vivo)"),
     ).toBeInTheDocument();
     window.location.hash = "";
+  });
+
+  it("L-09: hides previous CEDEAR gap on subsequent outage and never preloads theoretical_price_ars in OrderExecutionModal", async () => {
+    vi.setSystemTime(new Date("2026-12-27T01:30:00Z"));
+    vi.spyOn(apiClient, "get").mockImplementation(async (url: string) => {
+      if (!backendUp) throw new Error("backend down");
+      if (url === "/market/live-quotes") {
+        return {
+          data: {
+            data: {
+              ...livePayload(),
+              is_market_open: false,
+              sessions: {
+                BYMA_EQUITY: { state: "CLOSED", is_trading_active: false },
+                US_EQUITIES_23X5: { state: "POST_MARKET", is_trading_active: false },
+              },
+              quotes: [
+                {
+                  ticker: "SPY",
+                  name: "SPDR S&P 500 ETF Trust (CEDEAR 60:1)",
+                  asset_type: "CEDEAR",
+                  currency: "ARS",
+                  market_calendar: "BYMA_EQUITY",
+                  session_state: "CLOSED",
+                  market_open: false,
+                  last_price: 21680,
+                  previous_close: 21500,
+                  change_pct: 0.84,
+                  change_nominal: 180,
+                  updated_at: "2026-12-26T21:25:00Z",
+                  data_source: "YAHOO_LIVE",
+                  data_freshness: "LIVE",
+                  last_real_update_at: "2026-12-26T21:25:00Z",
+                  overnight_gap: {
+                    ticker: "SPY",
+                    ratio: 60,
+                    theoretical_price_ars: 21606.08,
+                    gap_nominal_ars: -73.92,
+                    gap_pct: -0.34,
+                    byma_close_ars: 21680,
+                    byma_close_at: "2026-12-26T21:00:00Z",
+                    us_price_usd: 740.23,
+                    us_price_at: "2026-12-27T00:55:00Z",
+                    us_price_session: "POST_MARKET",
+                    us_current_session: "POST_MARKET",
+                    ccl_rate: 1751.3,
+                    ccl_observed_at: "2026-12-27T00:58:00Z",
+                    overnight_source_available: true,
+                    gap_reason: null,
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (url === "/portfolios") {
+        return { data: [] };
+      }
+      return { data: { data: [] } };
+    });
+
+    renderWithProviders(<MarketDataView />);
+    await advance(100);
+
+    expect(screen.getByText("MERCADO CERRADO")).toBeInTheDocument();
+    expect(screen.getByText("ÚLTIMO CIERRE VERIFICADO")).toBeInTheDocument();
+    expect(screen.getByText("-0.34%")).toBeInTheDocument();
+    expect(screen.getByText(/Teór\.\s+\$ 21\.606,08/)).toBeInTheDocument();
+
+    // Open trade modal and switch to LIMIT to verify initialPrice is last_price, never theoretical_price_ars
+    const tradeBtn = screen.getByRole("button", { name: "Operar" });
+    await act(async () => {
+      tradeBtn.click();
+    });
+    const limitBtn = screen.getByRole("button", { name: /Límite/i });
+    await act(async () => {
+      limitBtn.click();
+    });
+    const priceInput = screen.getByLabelText(/Precio Límite/i) as HTMLInputElement;
+    expect(Number(priceInput.value)).toBe(21680);
+    expect(Number(priceInput.value)).not.toBe(21606.08);
+
+    // Close modal and simulate outage: old gap must disappear completely
+    const closeBtn = screen.getByRole("button", { name: /Cancelar/i });
+    await act(async () => {
+      closeBtn.click();
+    });
+
+    backendUp = false;
+    await advance(5_500);
+
+    expect(screen.getByText("FUENTE NO DISPONIBLE")).toBeInTheDocument();
+    expect(screen.getByText("Sin datos vigentes")).toBeInTheDocument();
+    expect(screen.queryByText("-0.34%")).not.toBeInTheDocument();
+    expect(screen.queryByText(/21\.606,08/)).not.toBeInTheDocument();
   });
 });

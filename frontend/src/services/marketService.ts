@@ -5,13 +5,21 @@
  */
 
 import { apiClient } from "@/lib/apiClient";
+import {
+  isMarketCalendarId,
+  isSessionState,
+  parseSessionsMap,
+  sanitizeCedearOvernightGap,
+} from "@/lib/marketStream";
 import type {
   APIResponse,
   AssetFundamentalQuantMetrics,
   DataFreshness,
   HistoricalBar,
+  MarketCalendarId,
   MarketDataFreshness,
   MarketQuote,
+  MarketSessionSummary,
   MarketStatusInfo,
 } from "@/types/api";
 
@@ -28,6 +36,7 @@ export interface LiveMarketFeedPayload {
   is_market_open?: boolean;
   market_open_time?: string;
   market_close_time?: string;
+  sessions?: Partial<Record<MarketCalendarId, MarketSessionSummary>>;
   data_freshness?: DataFreshness;
   last_real_update_at?: string | null;
   stale_after_seconds?: number;
@@ -59,27 +68,35 @@ function sanitizeQuote(raw: RawQuote): MarketQuote {
     Number(raw.change_pct) || (prevClose > 0 ? Number(((chgNom / prevClose) * 100).toFixed(2)) : 0);
   const freshness = parseDataFreshness(raw.data_freshness);
   const priceUnit = raw.price_unit === 100 ? 100 : raw.price_unit === 1 ? 1 : undefined;
+  const marketCalendar = isMarketCalendarId(raw.market_calendar) ? raw.market_calendar : undefined;
+  const sessionState = isSessionState(raw.session_state) ? raw.session_state : undefined;
+  const overnightGap =
+    raw.overnight_gap !== undefined ? sanitizeCedearOvernightGap(raw.overnight_gap) : undefined;
+  const parsedHigh = Number(raw.high_price);
+  const parsedLow = Number(raw.low_price);
+  const parsedVol = Number(raw.volume_shares);
+  const volumeShares = Number.isFinite(parsedVol) && parsedVol >= 0 ? parsedVol : 0;
   return {
     ticker: String(raw.ticker || "").toUpperCase(),
     name: String(raw.name || raw.ticker || ""),
     asset_type: (raw.asset_type as MarketQuote["asset_type"]) || "STOCK",
     currency: raw.currency === "USD" ? "USD" : "ARS",
     ...(priceUnit ? { price_unit: priceUnit } : {}),
+    ...(marketCalendar ? { market_calendar: marketCalendar } : {}),
+    ...(sessionState ? { session_state: sessionState } : {}),
     ...(typeof raw.market_open === "boolean" ? { market_open: raw.market_open } : {}),
     ...(typeof raw.price_in_session === "boolean"
       ? { price_in_session: raw.price_in_session }
       : {}),
     last_price: lastPrice,
     open_price: Number(raw.open_price) || lastPrice,
-    high_price: Number(raw.high_price) || lastPrice,
-    low_price: Number(raw.low_price) || lastPrice,
+    high_price: Number.isFinite(parsedHigh) && parsedHigh > 0 ? parsedHigh : lastPrice,
+    low_price: Number.isFinite(parsedLow) && parsedLow > 0 ? parsedLow : lastPrice,
     previous_close: prevClose,
     change_pct: chgPct,
     change_nominal: chgNom,
-    volume_shares: Number(raw.volume_shares) || 0,
-    volume_amount:
-      Number(raw.volume_amount) ||
-      Number((lastPrice * (Number(raw.volume_shares) || 0)).toFixed(2)),
+    volume_shares: volumeShares,
+    volume_amount: Number(raw.volume_amount) || Number((lastPrice * volumeShares).toFixed(2)),
     updated_at: String(raw.updated_at || new Date().toISOString()),
     ...(typeof raw.data_source === "string" && raw.data_source.trim()
       ? { data_source: raw.data_source.trim() }
@@ -91,6 +108,7 @@ function sanitizeQuote(raw: RawQuote): MarketQuote {
             typeof raw.last_real_update_at === "string" ? raw.last_real_update_at : null,
         }
       : {}),
+    ...(overnightGap !== undefined ? { overnight_gap: overnightGap } : {}),
   };
 }
 
@@ -488,6 +506,8 @@ export const marketService = {
         const cclRate = hasRealFx && Number.isFinite(parsedCcl) && parsedCcl > 0 ? parsedCcl : null;
         const mepRate = hasRealFx && Number.isFinite(parsedMep) && parsedMep > 0 ? parsedMep : null;
 
+        const sessions = parseSessionsMap(data.sessions);
+
         return {
           quotes: data.quotes.map(sanitizeQuote),
           ccl_rate: cclRate,
@@ -502,6 +522,7 @@ export const marketService = {
             typeof data.is_market_open === "boolean" ? data.is_market_open : undefined,
           market_open_time: data.market_open_time || undefined,
           market_close_time: data.market_close_time || undefined,
+          ...(sessions ? { sessions } : {}),
           ...(dataFreshness ? { data_freshness: dataFreshness } : {}),
           ...(data.last_real_update_at !== undefined
             ? {

@@ -349,6 +349,61 @@ export interface BrokerReportUploadResponse {
 // Market Data & Real-Time BYMA Contracts
 export type DataFreshness = "LIVE" | "DELAYED" | "STALE";
 
+export type MarketCalendarId =
+  | "BYMA_EQUITY"
+  | "BYMA_FIXED_INCOME"
+  | "US_EQUITIES_23X5"
+  | "CRYPTO_24X7";
+
+export type SessionState =
+  | "CORE"
+  | "PRE_MARKET"
+  | "POST_MARKET"
+  | "OVERNIGHT"
+  | "MAINTENANCE"
+  | "CLOSED"
+  | "CONTINUOUS_24X7";
+
+export interface MarketSessionSummary {
+  state: SessionState;
+  is_trading_active: boolean;
+}
+
+export type CedearGapReason =
+  | "BYMA_MARKET_OPEN"
+  | "UNCONFIRMED_RATIO"
+  | "NO_REAL_BYMA_CLOSE"
+  | "STALE_BYMA_CLOSE"
+  | "NO_REAL_CCL"
+  | "STALE_CCL"
+  | "NO_US_PRICE"
+  | "US_PRICE_NOT_AFTER_BYMA_CLOSE"
+  | "STALE_US_PRICE"
+  | "RATIO_SUSPECT";
+
+export interface CedearOvernightGap {
+  ticker?: string;
+  underlying_ticker?: string | null;
+  ratio: number | null;
+  theoretical_price_ars: number | null;
+  gap_nominal_ars: number | null;
+  gap_pct: number | null;
+  byma_close_ars: number | null;
+  byma_close_at: string | null;
+  us_price_usd: number | null;
+  us_price_at: string | null;
+  us_price_session: SessionState | null;
+  us_current_session: SessionState;
+  ccl_rate: number | null;
+  ccl_observed_at: string | null;
+  ccl_source?: string | null;
+  overnight_source_available: boolean;
+  gap_reason: CedearGapReason | (string & {}) | null;
+  informational_only?: boolean;
+  theoretical_currency?: string;
+  us_currency?: string;
+}
+
 export interface MarketDataFreshness {
   data_freshness: DataFreshness;
   last_real_update_at: string | null;
@@ -365,6 +420,8 @@ export interface MarketQuote {
   asset_type: "STOCK" | "CEDEAR" | "BOND" | "OTHER";
   currency: "ARS" | "USD";
   price_unit?: 1 | 100;
+  market_calendar?: MarketCalendarId;
+  session_state?: SessionState;
   market_open?: boolean;
   price_in_session?: boolean;
   last_price: number;
@@ -380,6 +437,7 @@ export interface MarketQuote {
   data_source?: string;
   data_freshness?: DataFreshness;
   last_real_update_at?: string | null;
+  overnight_gap?: CedearOvernightGap | null;
 }
 
 export interface MarketStatusInfo {
